@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -14,7 +15,8 @@ import './src/server/credentialPolicy';
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+  const parsedPort = process.env.PORT ? Number.parseInt(process.env.PORT, 10) : 3000;
+  const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
   const isProd = process.env.NODE_ENV === 'production';
 
   // Ensure Bot-to-API shared secret is provisioned on startup
@@ -42,6 +44,26 @@ async function startServer() {
       service: 'Moon Studio Cloud Windows',
       version: 'BETA',
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Ensure unknown /api/* routes return JSON 404 instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      success: false,
+      code: 'NOT_FOUND',
+      error: 'API endpoint not found.',
+    });
+  });
+
+  // JSON error handler for /api routes (including Multer upload size/validation errors)
+  app.use('/api', (err: Error & { status?: number; code?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : err.status && err.status >= 400 ? err.status : 500;
+    serverLogger.error('API', `Unhandled API error (${status}): ${err.message}`);
+    res.status(status).json({
+      success: false,
+      code: err.code || 'INTERNAL_ERROR',
+      error: status >= 500 ? 'Internal server error.' : err.message,
     });
   });
 
@@ -91,10 +113,16 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    if (fs.existsSync(distPath)) {
+    const distIndex = path.join(distPath, 'index.html');
+    if (fs.existsSync(distPath) && fs.existsSync(distIndex)) {
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+        res.sendFile(distIndex);
+      });
+    } else {
+      serverLogger.error('Server', `Production build missing at ${distIndex}. Run "npm run build" before starting in production.`);
+      app.get('*', (_req, res) => {
+        res.status(503).send('Application build missing. Run "npm run build" before starting in production.');
       });
     }
   }
@@ -129,6 +157,16 @@ async function startServer() {
     serverLogger.info('Server', `Moon Studio Cloud Windows server listening on 0.0.0.0:${PORT}`);
     console.log(`Moon Studio Cloud Windows (BETA) active on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = (signal: string) => {
+    serverLogger.info('Server', `Received ${signal}, shutting down HTTP server gracefully...`);
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

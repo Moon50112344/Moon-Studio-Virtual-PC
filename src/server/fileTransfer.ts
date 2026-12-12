@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { exec, execSync } from 'node:child_process';
+import { exec, execFileSync } from 'node:child_process';
 import { serverLogger } from './logger';
 
 export interface UploadedFileInfo {
@@ -51,7 +51,11 @@ export class FileTransferService {
       if (!fs.existsSync(dir)) {
         try {
           fs.mkdirSync(dir, { recursive: true });
-          execSync(`chown -R Administrator:Administrator "${dir}" 2>/dev/null || true`);
+          try {
+            execFileSync('chown', ['-R', 'Administrator:Administrator', dir], { stdio: 'ignore' });
+          } catch {
+            // ignore
+          }
         } catch {
           // ignore
         }
@@ -72,8 +76,9 @@ export class FileTransferService {
    */
   public detectActiveDisplay(): string {
     try {
-      const output = execSync(
-        `ps aux | grep -E "Xorg|Xvnc|xrdp" | grep -oE ":[0-9]+(\.[0-9]+)?" | head -n 1`,
+      const output = execFileSync(
+        'sh',
+        ['-c', 'ps aux | grep -E "Xorg|Xvnc|xrdp" | grep -oE ":[0-9]+(\\.[0-9]+)?" | head -n 1'],
         { encoding: 'utf8' }
       ).trim();
       if (output) return output;
@@ -81,6 +86,16 @@ export class FileTransferService {
       // ignore
     }
     return ':10.0';
+  }
+
+  private isInsideAllowedBase(candidatePath: string): boolean {
+    const resolved = path.resolve(candidatePath);
+    return (
+      resolved === '/home/Administrator' ||
+      resolved.startsWith('/home/Administrator/') ||
+      resolved === '/tmp' ||
+      resolved.startsWith('/tmp/')
+    );
   }
 
   /**
@@ -92,19 +107,23 @@ export class FileTransferService {
       return defaultDir;
     }
 
-    if (requestedDir.includes('..') || requestedDir.startsWith('/proc') || requestedDir.startsWith('/sys')) {
+    if (requestedDir.includes('..') || requestedDir.includes('\0')) {
       return defaultDir;
     }
 
-    const clean = path.normalize(requestedDir.trim());
-    if (clean.startsWith('/proc') || clean.startsWith('/sys')) {
+    const clean = path.resolve(requestedDir.trim());
+    if (!this.isInsideAllowedBase(clean)) {
       return defaultDir;
     }
 
     if (!fs.existsSync(clean)) {
       try {
         fs.mkdirSync(clean, { recursive: true });
-        execSync(`chown -R Administrator:Administrator "${clean}" 2>/dev/null || true`);
+        try {
+          execFileSync('chown', ['-R', 'Administrator:Administrator', clean], { stdio: 'ignore' });
+        } catch {
+          // ignore if Administrator user not present
+        }
       } catch {
         return defaultDir;
       }
@@ -123,7 +142,8 @@ export class FileTransferService {
     mode: 'folder' | 'install';
   }): Promise<UploadedFileInfo> {
     const { tempFilePath, originalFileName, mode } = options;
-    const ext = path.extname(originalFileName).toLowerCase();
+    const safeFileName = path.basename(String(originalFileName || 'upload.bin')).replace(/[\r\n\0\/\\]/g, '_') || 'upload.bin';
+    const ext = path.extname(safeFileName).toLowerCase();
 
     // Mode 'install' prefers Downloads folder or Desktop
     const targetDir = mode === 'install'
@@ -134,7 +154,11 @@ export class FileTransferService {
       fs.mkdirSync(targetDir, { recursive: true });
     }
 
-    const destFilePath = path.join(targetDir, originalFileName);
+    const destFilePath = path.resolve(targetDir, safeFileName);
+    if (!this.isInsideAllowedBase(destFilePath)) {
+      throw new Error('Đường dẫn tệp tải lên không hợp lệ.');
+    }
+
     fs.copyFileSync(tempFilePath, destFilePath);
     try {
       fs.unlinkSync(tempFilePath);
@@ -144,8 +168,8 @@ export class FileTransferService {
 
     // Set ownership and permissions
     try {
-      execSync(`chmod 755 "${destFilePath}"`);
-      execSync(`chown Administrator:Administrator "${destFilePath}"`);
+      fs.chmodSync(destFilePath, 0o755);
+      execFileSync('chown', ['Administrator:Administrator', destFilePath], { stdio: 'ignore' });
     } catch {
       // ignore
     }
@@ -154,8 +178,8 @@ export class FileTransferService {
     const isExe = ['.exe', '.msi', '.deb', '.sh', '.run', '.bin', '.py'].includes(ext);
 
     const result: UploadedFileInfo = {
-      fileName: originalFileName,
-      originalName: originalFileName,
+      fileName: safeFileName,
+      originalName: safeFileName,
       filePath: destFilePath,
       fileSize: stat.size,
       fileSizeFormatted: this.formatBytes(stat.size),
@@ -215,14 +239,18 @@ export class FileTransferService {
           '',
         ].join('\n');
         fs.writeFileSync(desktopShortcutPath, desktopEntry, { encoding: 'utf8', mode: 0o755 });
-        execSync(`chown Administrator:Administrator "${desktopShortcutPath}" 2>/dev/null || true`);
+        try {
+          execFileSync('chown', ['Administrator:Administrator', desktopShortcutPath], { stdio: 'ignore' });
+        } catch {
+          // ignore
+        }
       } catch (err) {
         serverLogger.warn('FileTransfer', `Could not create desktop shortcut: ${err}`);
       }
 
       const isMsi = ext === '.msi';
       const wineCmd = isMsi ? `wine msiexec /i "${filePath}"` : `wine "${filePath}"`;
-      const fullCmd = `DISPLAY=${display} su - Administrator -c "${wineCmd}"`;
+      const fullCmd = `DISPLAY=${display} su - Administrator -c "${wineCmd.replace(/"/g, '\\"')}"`;
 
       return new Promise((resolve) => {
         const child = exec(fullCmd, { timeout: 15000 }, (error, stdout, stderr) => {
@@ -267,12 +295,15 @@ export class FileTransferService {
     // 2. Debian Package (.deb) -> Install via apt-get
     if (ext === '.deb') {
       try {
-        const cmd = `DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${filePath}"`;
-        const stdout = execSync(cmd, { encoding: 'utf8', timeout: 60000 });
+        const stdout = execFileSync(
+          'apt-get',
+          ['install', '-y', '--no-install-recommends', filePath],
+          { encoding: 'utf8', timeout: 60000, env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' } }
+        );
         return {
           success: true,
           output: `Gói phần mềm ${fileName} đã được cài đặt thành công vào hệ thống!\n\n${stdout.slice(-500)}`,
-          command: cmd,
+          command: `apt-get install -y --no-install-recommends ${filePath}`,
         };
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -286,8 +317,8 @@ export class FileTransferService {
     // 3. Linux Shell Script (.sh / .run)
     if (ext === '.sh' || ext === '.run' || ext === '.bin') {
       try {
-        execSync(`chmod +x "${filePath}"`);
-        const cmd = `DISPLAY=${display} su - Administrator -c "bash '${filePath}'" &`;
+        fs.chmodSync(filePath, 0o755);
+        const cmd = `DISPLAY=${display} su - Administrator -c "bash '${filePath.replace(/'/g, "'\\''")}'" &`;
         exec(cmd);
         return {
           success: true,

@@ -90,8 +90,7 @@ FROM node:22-bookworm-slim AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-ENV NODE_ENV=production \
-    PORT=3000 \
+ENV PORT=3000 \
     KVM=N \
     ACCEL=tcg
 
@@ -135,14 +134,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY package.json bun.lock* package-lock.json* ./
-RUN npm install --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 COPY . .
 COPY --from=iso-downloader /usr/local/bin/download-windows-iso.sh /usr/local/bin/download-windows-iso.sh
 COPY --from=iso-downloader /app/data/iso /app/data/iso
 
-RUN npm run build && mkdir -p /app/data/disks /app/data/tpm /app/data/provisioning /app/data/iso
+RUN npm run build \
+  && npm prune --omit=dev \
+  && npm cache clean --force \
+  && mkdir -p /app/data/disks /app/data/tpm /app/data/provisioning /app/data/iso
+
+ENV NODE_ENV=production
 
 EXPOSE 3000 3389
 
