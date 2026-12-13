@@ -129,6 +129,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     desktop-file-utils \
     fonts-liberation \
     fonts-noto-color-emoji \
+    ffmpeg \
     dbus-x11 \
   && rm -rf /var/lib/apt/lists/*
 

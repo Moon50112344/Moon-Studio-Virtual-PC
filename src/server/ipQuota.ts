@@ -133,3 +133,31 @@ export function checkIpMachineQuota(
     maxMachines,
   };
 }
+
+/**
+ * Resolves the unique VM owned by a client IP address so different IPs never share the same VM.
+ */
+export function getOwnedVmForIp<T extends IpQuotaVmLike>(vms: T[], rawClientIp: string): T | undefined {
+  const clientIp = normalizeClientIp(rawClientIp);
+  const owned = vms.find((vm) => vm.ownerIp && normalizeClientIp(vm.ownerIp) === clientIp);
+  if (owned) return owned;
+
+  // Legacy/default unowned primary VM is strictly restricted to local loopback only
+  if (clientIp === '127.0.0.1') {
+    return vms.find((vm) => vm.id === 'vm-moon-win-01' && !vm.ownerIp);
+  }
+  return undefined;
+}
+
+/**
+ * Checks whether the given VM belongs to the requesting client IP.
+ */
+export function isVmOwnedByIp(vm: IpQuotaVmLike | undefined | null, rawClientIp: string): boolean {
+  if (!vm) return false;
+  const clientIp = normalizeClientIp(rawClientIp);
+  if (vm.ownerIp) {
+    return normalizeClientIp(vm.ownerIp) === clientIp;
+  }
+  return clientIp === '127.0.0.1';
+}
+

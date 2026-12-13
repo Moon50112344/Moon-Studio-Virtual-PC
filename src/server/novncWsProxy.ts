@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { serverLogger } from './logger';
+import { vmAudioService } from './audioService';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -95,13 +96,19 @@ export interface NovncVncTarget {
   port: number;
 }
 
+export interface NovncAudioTarget {
+  vmId: string;
+  homeDir: string;
+}
+
 /**
  * Attaches an RFC 6455 WebSocket-to-TCP RFB/VNC proxy at `/ws/novnc?vmId=<id>` on the HTTP server.
- * Enables browser noVNC clients over HTTPS/WSS (`wss://<host>/ws/novnc?vmId=...`) without opening raw TCP ports.
+ * Enforces optional per-IP ownership authorization before completing upgrade.
  */
 export function attachNovncWsUpgrade(
   httpServer: http.Server,
-  resolveTarget: (vmId: string) => NovncVncTarget | null | Promise<NovncVncTarget | null>
+  resolveTarget: (vmId: string, req: http.IncomingMessage) => NovncVncTarget | null | Promise<NovncVncTarget | null>,
+  isAllowed?: (vmId: string, req: http.IncomingMessage) => boolean | Promise<boolean>
 ): void {
   httpServer.on('upgrade', async (req, clientSocket, head) => {
     const rawUrl = req.url || '/';
@@ -131,9 +138,23 @@ export function attachNovncWsUpgrade(
       return;
     }
 
+    if (isAllowed) {
+      let ok = false;
+      try {
+        ok = await Promise.resolve(isAllowed(vmId, req));
+      } catch {
+        ok = false;
+      }
+      if (clientSocket.destroyed) return;
+      if (!ok) {
+        clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nIP ownership mismatch');
+        return;
+      }
+    }
+
     let target: NovncVncTarget | null = null;
     try {
-      target = await Promise.resolve(resolveTarget(vmId));
+      target = await Promise.resolve(resolveTarget(vmId, req));
     } catch {
       target = null;
     }
@@ -200,7 +221,6 @@ export function attachNovncWsUpgrade(
           rxBuffer = rxBuffer.subarray(frame.bytesConsumed);
 
           if (frame.opcode === 0x8) {
-            // Close frame
             try {
               clientSocket.write(encodeWsFrame(0x8, frame.payload.subarray(0, 2)));
             } catch {
@@ -210,7 +230,6 @@ export function attachNovncWsUpgrade(
             return;
           }
           if (frame.opcode === 0x9) {
-            // Ping -> Pong
             clientSocket.write(encodeWsFrame(0x0a, frame.payload));
             continue;
           }
@@ -265,5 +284,138 @@ export function attachNovncWsUpgrade(
 
     clientSocket.on('error', () => cleanup());
     clientSocket.on('close', () => cleanup());
+  });
+}
+
+/**
+ * Attaches a live PCM audio WebSocket stream at `/ws/audio?vmId=<id>` on the HTTP server.
+ * Streams raw 44100 Hz, 2-channel, S16_LE PCM bytes from the VM's isolated ALSA FIFO.
+ */
+export function attachAudioWsUpgrade(
+  httpServer: http.Server,
+  resolveAudioTarget: (vmId: string, req: http.IncomingMessage) => NovncAudioTarget | null | Promise<NovncAudioTarget | null>,
+  isAllowed?: (vmId: string, req: http.IncomingMessage) => boolean | Promise<boolean>
+): void {
+  httpServer.on('upgrade', async (req, clientSocket, head) => {
+    const rawUrl = req.url || '/';
+    let pathname = '/';
+    let vmId = '';
+    try {
+      const parsed = new URL(rawUrl, 'http://localhost');
+      pathname = parsed.pathname;
+      vmId = parsed.searchParams.get('vmId')?.trim() || '';
+    } catch {
+      return;
+    }
+
+    if (pathname !== '/ws/audio') {
+      return;
+    }
+
+    const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
+    const wsKey = req.headers['sec-websocket-key'];
+    if (upgradeHeader !== 'websocket' || typeof wsKey !== 'string' || !wsKey.trim()) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      return;
+    }
+
+    if (!vmId) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nMissing vmId');
+      return;
+    }
+
+    if (isAllowed) {
+      let ok = false;
+      try {
+        ok = await Promise.resolve(isAllowed(vmId, req));
+      } catch {
+        ok = false;
+      }
+      if (clientSocket.destroyed) return;
+      if (!ok) {
+        clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nIP ownership mismatch');
+        return;
+      }
+    }
+
+    let target: NovncAudioTarget | null = null;
+    try {
+      target = await Promise.resolve(resolveAudioTarget(vmId, req));
+    } catch {
+      target = null;
+    }
+
+    if (clientSocket.destroyed) return;
+    if (!target) {
+      clientSocket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nAudio target unavailable');
+      return;
+    }
+
+    const acceptKey = computeWebSocketAccept(wsKey);
+    clientSocket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${acceptKey}`,
+        '',
+        '',
+      ].join('\r\n')
+    );
+
+    let closed = false;
+    let rxBuffer: Buffer = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+
+    const unsubscribe = vmAudioService.subscribe(target.vmId, target.homeDir, (pcmChunk) => {
+      if (closed || clientSocket.destroyed) return;
+      try {
+        clientSocket.write(encodeWsFrame(0x2, pcmChunk));
+      } catch {
+        cleanup();
+      }
+    });
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      try {
+        clientSocket.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const drainFrames = () => {
+      if (closed) return;
+      try {
+        while (rxBuffer.length > 0) {
+          const frame = decodeWsFrame(rxBuffer);
+          if (!frame) break;
+          rxBuffer = rxBuffer.subarray(frame.bytesConsumed);
+          if (frame.opcode === 0x8) {
+            try {
+              clientSocket.write(encodeWsFrame(0x8, frame.payload.subarray(0, 2)));
+            } catch {}
+            cleanup();
+            return;
+          }
+          if (frame.opcode === 0x9) {
+            clientSocket.write(encodeWsFrame(0x0a, frame.payload));
+          }
+        }
+      } catch {
+        cleanup();
+      }
+    };
+
+    drainFrames();
+    clientSocket.on('data', (chunk: Buffer) => {
+      if (closed) return;
+      rxBuffer = Buffer.concat([rxBuffer, chunk]);
+      drainFrames();
+    });
+    clientSocket.on('error', cleanup);
+    clientSocket.on('close', cleanup);
   });
 }

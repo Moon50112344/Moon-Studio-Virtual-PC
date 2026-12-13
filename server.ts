@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import { apiRouter } from './src/server/api';
 import { vmManager } from './src/server/vmManager';
 import { hypervisor } from './src/server/hypervisor';
-import { attachNovncWsUpgrade } from './src/server/novncWsProxy';
+import { attachNovncWsUpgrade, attachAudioWsUpgrade } from './src/server/novncWsProxy';
 import { vncDesktopService } from './src/server/vncService';
+import { extractClientIp, isVmOwnedByIp } from './src/server/ipQuota';
 import { serverLogger } from './src/server/logger';
 import { getBotApiSecret } from './src/server/botAuth';
 import './src/server/credentialPolicy';
@@ -78,10 +79,12 @@ async function startServer() {
     serverLogger.warn('Server', `VNC bridge initialization notice: ${err}`);
   });
 
-  // Ensure real TigerVNC + XFCE4 graphical desktop is ready for browser noVNC
-  vncDesktopService.ensureDebianVncDesktop().catch((err) => {
-    serverLogger.warn('noVNC', `TigerVNC startup notice: ${err}`);
-  });
+  // Ensure real TigerVNC + XFCE4 graphical desktop is warmed for default localhost VM if present
+  if (vmManager.getVm('vm-moon-win-01')?.osId === 'debian-12') {
+    vncDesktopService.ensureDebianVncDesktop('vm-moon-win-01').catch((err) => {
+      serverLogger.warn('noVNC', `TigerVNC startup notice: ${err}`);
+    });
+  }
 
   // Start real-time RDP session & event monitor
   const { rdpSessionMonitor } = await import('./src/server/rdpSessionMonitor');
@@ -128,30 +131,57 @@ async function startServer() {
   }
 
   const httpServer = http.createServer(app);
-  attachNovncWsUpgrade(httpServer, async (vmId) => {
-    const proc = hypervisor.getVmProcess(vmId);
-    if (proc && proc.vncPort) {
-      return {
-        vmId,
-        host: '127.0.0.1',
-        port: proc.vncPort,
-      };
-    }
-
+  const checkWsVmOwnership = (vmId: string, req: http.IncomingMessage) => {
     const vm = vmManager.getVm(vmId);
-    if (vm && vm.osId === 'debian-12' && vm.status !== 'Stopped' && vm.status !== 'Failed') {
-      const vncStatus = await vncDesktopService.ensureDebianVncDesktop();
-      if (vncStatus.running) {
+    if (!vm) return false;
+    const clientIp = extractClientIp(req);
+    return isVmOwnedByIp(vm, clientIp);
+  };
+
+  attachNovncWsUpgrade(
+    httpServer,
+    async (vmId) => {
+      const proc = hypervisor.getVmProcess(vmId);
+      if (proc && proc.vncPort) {
         return {
           vmId,
-          host: vncStatus.host,
-          port: vncStatus.port,
+          host: '127.0.0.1',
+          port: proc.vncPort,
         };
       }
-    }
 
-    return null;
-  });
+      const vm = vmManager.getVm(vmId);
+      if (vm && vm.osId === 'debian-12' && vm.status !== 'Stopped' && vm.status !== 'Failed') {
+        const vncStatus = await vncDesktopService.ensureDebianVncDesktop(vmId);
+        if (vncStatus.running) {
+          return {
+            vmId,
+            host: vncStatus.host,
+            port: vncStatus.port,
+          };
+        }
+      }
+
+      return null;
+    },
+    checkWsVmOwnership
+  );
+
+  attachAudioWsUpgrade(
+    httpServer,
+    async (vmId) => {
+      const vm = vmManager.getVm(vmId);
+      if (!vm || vm.status === 'Stopped' || vm.status === 'Failed') {
+        return null;
+      }
+      const slot = vncDesktopService.getVncSlot(vmId);
+      return {
+        vmId,
+        homeDir: slot?.homeDir || vncDesktopService.getHomeDirForVm(vmId),
+      };
+    },
+    checkWsVmOwnership
+  );
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     serverLogger.info('Server', `Moon Studio Cloud Windows server listening on 0.0.0.0:${PORT}`);

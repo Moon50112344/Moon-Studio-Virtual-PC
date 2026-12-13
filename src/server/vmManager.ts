@@ -27,6 +27,9 @@ import {
   getLifecycleDisplayInfo,
   calculateSafeVmMemoryBudget,
 } from './win7Lifecycle';
+import { getOwnedVmForIp } from './ipQuota';
+import { vncDesktopService } from './vncService';
+import { vmAudioService } from './audioService';
 
 export type VmExtendedStatus =
   | 'Queued'
@@ -165,6 +168,9 @@ export class VmManager {
                 item.statusMessage = 'Đang tự động khởi động lại tiến trình QEMU...';
               }
             }
+            if (item.id === this.primaryVmId && !item.ownerIp) {
+              item.ownerIp = '127.0.0.1';
+            }
             this.vms.set(item.id, item);
             if (typeof item.localPort === 'number' && item.localPort > 0) {
               networkManager.reservePort(item.localPort, item.id);
@@ -224,6 +230,7 @@ export class VmManager {
         memoryMb: 2048,
         diskGb: 40,
         username: 'Administrator',
+        ownerIp: '127.0.0.1',
       });
     } else {
       serverLogger.info('VMManager', `Loaded existing VM: ${vm.id} (${vm.osId} - ${vm.status})`);
@@ -1358,6 +1365,8 @@ export class VmManager {
       }
       await hypervisor.forceStop(vmId);
       hypervisor.cleanupVmArtifacts(vmId);
+      vncDesktopService.stopVncDesktopForVm(vmId);
+      vmAudioService.stopVmAudio(vmId);
       tunnelManager.stop(vmId);
       networkManager.releasePort(vm.localPort, vmId);
       this.runtimePasswords.delete(vmId);
@@ -1702,7 +1711,7 @@ export class VmManager {
     return vm;
   }
 
-  public getPublicConnectionInfo(): {
+  public getPublicConnectionInfo(clientIp?: string): {
     ipAddress: string;
     realEgressIp: string;
     ingressHost: string;
@@ -1732,7 +1741,7 @@ export class VmManager {
     statusMessage?: string;
     networkNotice: string;
   } | null {
-    const vm = this.getPrimaryVm();
+    const vm = clientIp ? getOwnedVmForIp(this.getAllVms(), clientIp) : this.getPrimaryVm();
     if (!vm) return null;
     this.syncVmLifecycle(vm, vm.lifecycleState);
 

@@ -14,8 +14,10 @@ import { appStoreService } from './appStoreService';
 import { registryStore } from './registryStore';
 import { createManagementRouter } from './managementApi';
 import { sanitizePublicRecord } from './credentialPolicy';
-import { extractClientIp, checkIpMachineQuota } from './ipQuota';
+import { extractClientIp, checkIpMachineQuota, isVmOwnedByIp, getOwnedVmForIp } from './ipQuota';
 import { vncDesktopService } from './vncService';
+import { vmAudioService } from './audioService';
+import { getBotApiSecret, timingSafeStringEqual } from './botAuth';
 
 const upload = multer({
   dest: '/tmp/uploads/',
@@ -32,24 +34,67 @@ apiRouter.use(
   })
 );
 
+function hasValidBotCredentials(req: Request): boolean {
+  const authHeader = req.headers.authorization;
+  const headerSecret = req.headers['x-bot-secret'];
+  let provided = '';
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    provided = authHeader.slice(7).trim();
+  } else if (typeof headerSecret === 'string') {
+    provided = headerSecret.trim();
+  }
+  if (!provided) return false;
+  return timingSafeStringEqual(provided, getBotApiSecret());
+}
+
+function requireOwnedVm(req: Request, res: Response, vmId: string) {
+  const vm = vmManager.getVm(vmId);
+  if (!vm) {
+    res.status(404).json({ success: false, error: 'VM not found' });
+    return null;
+  }
+  const clientIp = extractClientIp(req);
+  if (!hasValidBotCredentials(req) && !isVmOwnedByIp(vm, clientIp)) {
+    res.status(403).json({
+      success: false,
+      code: 'IP_OWNERSHIP_FORBIDDEN',
+      clientIp,
+      ownerIp: vm.ownerIp || '127.0.0.1',
+      error: `Địa chỉ IP ${clientIp} không có quyền truy cập máy ảo '${vm.name}' [${vm.id}] của IP khác (1 IP / 1 máy riêng).`,
+    });
+    return null;
+  }
+  return vm;
+}
+
 /**
  * Main User Connection Endpoint (Section VIII & VI)
- * Website calls this to obtain the required fields: IP:Port, Username, Password, OS Info
+ * Strictly isolated per client IP: 1 IP / 1 dedicated machine.
  */
 apiRouter.get('/connection', async (req: Request, res: Response) => {
-  const info = vmManager.getPublicConnectionInfo();
+  const clientIp = extractClientIp(req);
+  const ipQuota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
+  const info = vmManager.getPublicConnectionInfo(clientIp);
   if (!info) {
-    return res.status(503).json({
-      success: false,
-      error: 'Chưa có máy ảo nào hoạt động trên hệ thống.',
+    return res.json({
+      success: true,
+      hasMachine: false,
+      clientIp,
+      ipQuota,
+      ipAddress: '',
+      port: 3389,
+      username: '',
+      password: '',
+      status: 'Unallocated',
+      novncUrl: '/novnc.html',
+      networkNotice: `IP ${clientIp} hiện chưa có máy ảo riêng (0/1). Hãy khởi tạo máy ảo riêng cho IP này.`,
     });
   }
 
-  const clientIp = extractClientIp(req);
-  const ipQuota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
-
   return res.json({
     success: true,
+    hasMachine: true,
+    clientIp,
     ipAddress: info.ipAddress,
     realEgressIp: info.realEgressIp,
     ingressHost: info.ingressHost,
@@ -318,10 +363,11 @@ apiRouter.get('/system-info', async (_req: Request, res: Response) => {
 /**
  * Genuine RDP Connection Profile (.rdp file)
  */
-apiRouter.get('/rdp-download', (_req: Request, res: Response) => {
-  const info = vmManager.getPublicConnectionInfo();
+apiRouter.get('/rdp-download', (req: Request, res: Response) => {
+  const clientIp = extractClientIp(req);
+  const info = vmManager.getPublicConnectionInfo(clientIp);
   if (!info) {
-    return res.status(404).send('VM not available');
+    return res.status(404).send('VM not available for your IP');
   }
 
   const rdpContent = [
@@ -356,11 +402,16 @@ apiRouter.get('/rdp-download', (_req: Request, res: Response) => {
 /**
  * VM Management Endpoints (Section IV & V)
  */
-apiRouter.get('/vms', (_req: Request, res: Response) => {
-  const vms = vmManager.getAllVms().map((vm) =>
-    vm.isPolicyManaged || vm.isApiManaged ? sanitizePublicRecord(vm as unknown as Record<string, unknown>) : vm
-  );
-  return res.json({ success: true, vms });
+apiRouter.get('/vms', (req: Request, res: Response) => {
+  const clientIp = extractClientIp(req);
+  const isBot = hasValidBotCredentials(req);
+  const vms = vmManager
+    .getAllVms()
+    .filter((vm) => isBot || isVmOwnedByIp(vm, clientIp))
+    .map((vm) =>
+      vm.isPolicyManaged || vm.isApiManaged ? sanitizePublicRecord(vm as unknown as Record<string, unknown>) : vm
+    );
+  return res.json({ success: true, clientIp, vms });
 });
 
 apiRouter.post('/vms', async (req: Request, res: Response) => {
@@ -424,8 +475,9 @@ apiRouter.post('/vms', async (req: Request, res: Response) => {
       diskGb: parsedDiskGb,
       ownerIp: quota.clientIp,
     });
-    // Auto select newly created VM
-    vmManager.setPrimaryVm(vm.id);
+    if (quota.clientIp === '127.0.0.1') {
+      vmManager.setPrimaryVm(vm.id);
+    }
     return res.status(201).json({ success: true, vm, clientIp: quota.clientIp });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -434,8 +486,8 @@ apiRouter.post('/vms', async (req: Request, res: Response) => {
 });
 
 apiRouter.get('/vms/:id', (req: Request, res: Response) => {
-  const vm = vmManager.getVm(req.params.id);
-  if (!vm) return res.status(404).json({ success: false, error: 'VM not found' });
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
   const safeVm =
     vm.isPolicyManaged || vm.isApiManaged
       ? sanitizePublicRecord(vm as unknown as Record<string, unknown>)
@@ -444,67 +496,75 @@ apiRouter.get('/vms/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/vms/:id/select', (req: Request, res: Response) => {
-  const ok = vmManager.setPrimaryVm(req.params.id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = vmManager.setPrimaryVm(vm.id);
   if (!ok) return res.status(404).json({ success: false, error: 'VM not found' });
   return res.json({ success: true });
 });
 
 apiRouter.post('/vms/:id/start', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.startVm(req.params.id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.startVm(vm.id);
   return res.json({ success: ok });
 });
 
 apiRouter.post('/vms/:id/shutdown', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.shutdownVm(req.params.id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.shutdownVm(vm.id);
   return res.json({ success: ok });
 });
 
 apiRouter.post('/vms/:id/restart', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.restartVm(req.params.id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.restartVm(vm.id);
   return res.json({ success: ok });
 });
 
 apiRouter.post('/vms/:id/stop', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.stopVm(req.params.id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.stopVm(vm.id);
   return res.json({ success: ok });
 });
 
 apiRouter.post('/vms/:id/force-stop', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.forceStopVm(req.params.id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.forceStopVm(vm.id);
   return res.json({ success: ok });
 });
 
 apiRouter.post('/vms/:id/delete', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.deleteVm(req.params.id);
-  return res.json({ success: ok, deletedVmId: req.params.id });
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.deleteVm(vm.id);
+  return res.json({ success: ok, deletedVmId: vm.id });
 });
 
 apiRouter.delete('/vms/:id', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const ok = await vmManager.deleteVm(req.params.id);
-  return res.json({ success: ok, deletedVmId: req.params.id });
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const ok = await vmManager.deleteVm(vm.id);
+  return res.json({ success: ok, deletedVmId: vm.id });
 });
 
 /**
- * noVNC Console Transport Discovery Endpoint
+ * noVNC Console & Isolated Audio Transport Discovery Endpoint
  */
 apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
-  const vm = vmManager.getVm(req.params.id);
-  if (!vm) {
-    return res.status(404).json({ success: false, error: 'VM not found' });
-  }
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
 
   const proc = hypervisor.getVmProcess(vm.id);
   let resolvedVncPort: number | undefined = proc?.vncPort;
   let vncAvailable = false;
   let vncSource: 'qemu' | 'tigervnc-xfce4' | null = null;
   let desktopName: string | null = null;
+  let resolvedDisplay: string | null = null;
 
   if (resolvedVncPort && Number.isInteger(resolvedVncPort)) {
     vncAvailable = await vncDesktopService.isPortOpen(resolvedVncPort, '127.0.0.1', 600);
@@ -514,16 +574,20 @@ apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
     }
   }
 
+  let homeDir = vncDesktopService.getHomeDirForVm(vm.id);
   if (!vncAvailable && vm.osId === 'debian-12' && vm.status !== 'Stopped' && vm.status !== 'Failed') {
-    const vncStatus = await vncDesktopService.ensureDebianVncDesktop();
+    const vncStatus = await vncDesktopService.ensureDebianVncDesktop(vm.id);
+    homeDir = vncStatus.homeDir;
     if (vncStatus.running) {
       vncAvailable = true;
       resolvedVncPort = vncStatus.port;
+      resolvedDisplay = vncStatus.display;
       vncSource = 'tigervnc-xfce4';
       desktopName = vncStatus.desktop;
     }
   }
 
+  vmAudioService.ensureVmAudioSetup(vm.id, homeDir);
   const qmpSocket = proc?.qmpSocketPath || `/tmp/qmp-${vm.id}.sock`;
   const qmpAvailable = Boolean(proc?.pid && fs.existsSync(qmpSocket));
   const clientIp = extractClientIp(req);
@@ -538,19 +602,38 @@ apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
     lifecycleState: vm.lifecycleState,
     vncAvailable,
     vncPort: resolvedVncPort || null,
+    vncDisplay: resolvedDisplay,
     vncSource,
     desktopName,
     qmpAvailable,
     wsPath: `/ws/novnc?vmId=${encodeURIComponent(vm.id)}`,
+    audioAvailable: vmAudioService.isAudioPipelineAvailable(),
+    audioWsPath: `/ws/audio?vmId=${encodeURIComponent(vm.id)}`,
+    audioSampleRate: 44100,
+    audioChannels: 2,
     novncUrl: `/novnc.html?vmId=${encodeURIComponent(vm.id)}`,
     clientIp,
     ownerIp: vm.ownerIp || null,
   });
 });
 
+apiRouter.post('/vms/:id/audio-test', async (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const slot = vncDesktopService.getVncSlot(vm.id);
+  const homeDir = slot?.homeDir || vncDesktopService.getHomeDirForVm(vm.id);
+  const result = await vmAudioService.playVerificationChime(vm.id, homeDir);
+  return res.json({
+    success: result.success,
+    vmId: vm.id,
+    message: result.message,
+  });
+});
+
 apiRouter.post('/vms/:id/rebuild', async (req: Request, res: Response) => {
-  if (!vmManager.getVm(req.params.id)) return res.status(404).json({ success: false, error: 'VM not found' });
-  const vm = await vmManager.rebuildVm(req.params.id);
+  const vmRecord = requireOwnedVm(req, res, req.params.id);
+  if (!vmRecord) return;
+  const vm = await vmManager.rebuildVm(vmRecord.id);
   return res.json({ success: !!vm, vm });
 });
 
@@ -559,10 +642,29 @@ apiRouter.post('/vms/:id/rebuild', async (req: Request, res: Response) => {
  * Rotates public IP/port via tunnel reload and updates VM state
  */
 apiRouter.post('/reload-ip', async (req: Request, res: Response) => {
-  const vmId = (req.body?.vmId as string) || undefined;
+  const requestedVmId = (req.body?.vmId as string) || undefined;
   const preferBackup = Boolean(req.body?.preferBackup);
+  const clientIp = extractClientIp(req);
+  const isBot = hasValidBotCredentials(req);
+
+  let resolvedVmId = requestedVmId;
+  if (requestedVmId) {
+    const vm = requireOwnedVm(req, res, requestedVmId);
+    if (!vm) return;
+    resolvedVmId = vm.id;
+  } else if (!isBot) {
+    const owned = getOwnedVmForIp(vmManager.getAllVms(), clientIp);
+    if (!owned) {
+      return res.status(404).json({
+        success: false,
+        error: `IP ${clientIp} hiện chưa có máy ảo nào để đổi cổng/IP.`,
+      });
+    }
+    resolvedVmId = owned.id;
+  }
+
   try {
-    const result = await vmManager.reloadIp(vmId, { preferBackup });
+    const result = await vmManager.reloadIp(resolvedVmId, { preferBackup });
     return res.json({
       success: true,
       mode: result.mode,
@@ -589,9 +691,11 @@ apiRouter.post('/reload-ip', async (req: Request, res: Response) => {
 });
 
 apiRouter.post('/vms/:id/reload-ip', async (req: Request, res: Response) => {
+  const ownedVm = requireOwnedVm(req, res, req.params.id);
+  if (!ownedVm) return;
   const preferBackup = Boolean(req.body?.preferBackup);
   try {
-    const result = await vmManager.reloadIp(req.params.id, { preferBackup });
+    const result = await vmManager.reloadIp(ownedVm.id, { preferBackup });
     return res.json({
       success: true,
       mode: result.mode,
@@ -621,10 +725,9 @@ apiRouter.post('/vms/:id/reload-ip', async (req: Request, res: Response) => {
  * Real VM Framebuffer Screenshot Endpoint (QMP Screendump -> Fast In-Memory PNG)
  */
 apiRouter.get('/vms/:id/screenshot', async (req: Request, res: Response) => {
-  const { id } = req.params;
-  if (!vmManager.getVm(id)) {
-    return res.status(404).json({ success: false, error: 'VM not found' });
-  }
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const id = vm.id;
   const shot = await hypervisor.takeScreenshotBuffer(id);
   if (!shot) {
     return res.status(404).json({ success: false, error: 'Framebuffer not available or VM not running' });
@@ -642,11 +745,9 @@ apiRouter.get('/vms/:id/screenshot', async (req: Request, res: Response) => {
  * Real QMP VM Status Endpoint
  */
 apiRouter.get('/vms/:id/qmp-status', async (req: Request, res: Response) => {
-  const { id } = req.params;
-  if (!vmManager.getVm(id)) {
-    return res.status(404).json({ success: false, error: 'VM not found' });
-  }
-  const status = await hypervisor.queryStatus(id);
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const status = await hypervisor.queryStatus(vm.id);
   return res.json({ success: !!status, status });
 });
 
@@ -654,10 +755,9 @@ apiRouter.get('/vms/:id/qmp-status', async (req: Request, res: Response) => {
  * Full Interactive Mouse, Keyboard Combo, Text & Legacy Key Injection via QMP
  */
 apiRouter.post('/vms/:id/input', async (req: Request, res: Response) => {
-  const { id } = req.params;
-  if (!vmManager.getVm(id)) {
-    return res.status(404).json({ success: false, error: 'VM not found' });
-  }
+  const ownedVm = requireOwnedVm(req, res, req.params.id);
+  if (!ownedVm) return;
+  const id = ownedVm.id;
   const body = req.body || {};
   const inputType = typeof body.type === 'string' ? body.type : undefined;
 

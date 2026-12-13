@@ -3,11 +3,27 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import express from 'express';
 import { apiRouter } from './api';
 import { vmManager } from './vmManager';
-import { normalizeClientIp, extractClientIp, checkIpMachineQuota } from './ipQuota';
-import { computeWebSocketAccept, encodeWsFrame, decodeWsFrame, attachNovncWsUpgrade } from './novncWsProxy';
+import {
+  normalizeClientIp,
+  extractClientIp,
+  checkIpMachineQuota,
+  getOwnedVmForIp,
+  isVmOwnedByIp,
+} from './ipQuota';
+import {
+  computeWebSocketAccept,
+  encodeWsFrame,
+  decodeWsFrame,
+  attachNovncWsUpgrade,
+  attachAudioWsUpgrade,
+} from './novncWsProxy';
+import { vmAudioService } from './audioService';
 
 describe('IP Single-Machine Quota Utilities', () => {
   it('normalizes IPv6-mapped IPv4, ports, brackets, and loopback', () => {
@@ -63,6 +79,24 @@ describe('IP Single-Machine Quota Utilities', () => {
     const afterDelete = checkIpMachineQuota([vms[0]], '66.96.19.1', 1);
     assert.equal(afterDelete.allowed, true);
     assert.equal(afterDelete.activeCount, 0);
+  });
+
+  it('strictly isolates owned VMs by client IP so different IPs never share a machine', () => {
+    const vms = [
+      { id: 'vm-moon-win-01', name: 'Loopback Primary', osId: 'debian-12', status: 'Ready' },
+      { id: 'vm-ip-a', name: 'Machine A', osId: 'debian-12', status: 'Ready', ownerIp: '66.96.19.1' },
+      { id: 'vm-ip-b', name: 'Machine B', osId: 'debian-12', status: 'Ready', ownerIp: '203.0.113.55' },
+    ];
+
+    assert.equal(getOwnedVmForIp(vms, '127.0.0.1')?.id, 'vm-moon-win-01');
+    assert.equal(getOwnedVmForIp(vms, '66.96.19.1')?.id, 'vm-ip-a');
+    assert.equal(getOwnedVmForIp(vms, '203.0.113.55')?.id, 'vm-ip-b');
+    assert.equal(getOwnedVmForIp(vms, '198.51.100.44'), undefined);
+
+    assert.equal(isVmOwnedByIp(vms[1], '66.96.19.1'), true);
+    assert.equal(isVmOwnedByIp(vms[1], '203.0.113.55'), false);
+    assert.equal(isVmOwnedByIp(vms[0], '203.0.113.55'), false);
+    assert.equal(isVmOwnedByIp(vms[0], '127.0.0.1'), true);
   });
 });
 
@@ -218,9 +252,100 @@ describe('noVNC RFC 6455 WebSocket-to-TCP RFB Proxy', () => {
       for (const s of mockSockets) {
         s.destroy();
       }
+      httpServer.close();
       httpServer.closeAllConnections?.();
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-      await new Promise<void>((resolve) => rfbMockServer.close(() => resolve()));
+      rfbMockServer.close();
+    }
+  });
+
+  it('rejects cross-IP WebSocket upgrades with 403 and streams isolated VM audio PCM over /ws/audio', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'moon-audio-test-'));
+    const vmId = 'vm-audio-ws-test';
+    const httpServer = http.createServer((_req, res) => {
+      res.statusCode = 200;
+      res.end('ok');
+    });
+
+    attachNovncWsUpgrade(
+      httpServer,
+      () => null,
+      (_id, req) => extractClientIp(req) === '66.96.19.1'
+    );
+    attachAudioWsUpgrade(
+      httpServer,
+      (id) => (id === vmId ? { vmId, homeDir: tmpHome } : null),
+      (_id, req) => extractClientIp(req) === '66.96.19.1'
+    );
+
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const httpAddr = httpServer.address() as net.AddressInfo;
+
+    try {
+      // Unauthorized IP gets 403 on both /ws/novnc and /ws/audio
+      for (const wsPath of [`/ws/novnc?vmId=${vmId}`, `/ws/audio?vmId=${vmId}`]) {
+        const status = await new Promise<number>((resolve, reject) => {
+          const sock = net.connect(httpAddr.port, '127.0.0.1', () => {
+            const key = crypto.randomBytes(16).toString('base64');
+            sock.write(
+              `GET ${wsPath} HTTP/1.1\r\nHost: 127.0.0.1:${httpAddr.port}\r\nX-Forwarded-For: 203.0.113.88\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+            );
+          });
+          sock.once('data', (chunk) => {
+            const code = Number(chunk.toString('utf8').split('\r\n')[0].split(' ')[1]);
+            sock.destroy();
+            resolve(code);
+          });
+          sock.once('error', reject);
+        });
+        assert.equal(status, 403);
+      }
+
+      // Authorized IP upgrades /ws/audio and receives PCM audio from playVerificationChime
+      const audioBytes = await new Promise<number>((resolve, reject) => {
+        const key = crypto.randomBytes(16).toString('base64');
+        const sock = net.connect(httpAddr.port, '127.0.0.1', () => {
+          sock.write(
+            `GET /ws/audio?vmId=${vmId} HTTP/1.1\r\nHost: 127.0.0.1:${httpAddr.port}\r\nX-Forwarded-For: 66.96.19.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+          );
+        });
+        let upgraded = false;
+        let wsBuf = Buffer.alloc(0);
+        let totalPcm = 0;
+
+        sock.on('data', (chunk) => {
+          wsBuf = Buffer.concat([wsBuf, chunk]);
+          if (!upgraded) {
+            const headerEnd = wsBuf.indexOf('\r\n\r\n');
+            if (headerEnd === -1) return;
+            const headerText = wsBuf.subarray(0, headerEnd).toString('utf8');
+            assert.ok(headerText.includes('101 Switching Protocols'));
+            upgraded = true;
+            wsBuf = wsBuf.subarray(headerEnd + 4);
+            void vmAudioService.playVerificationChime(vmId, tmpHome);
+          }
+
+          while (wsBuf.length > 0) {
+            const frame = decodeWsFrame(wsBuf);
+            if (!frame) break;
+            wsBuf = wsBuf.subarray(frame.bytesConsumed);
+            if (frame.opcode === 0x2) {
+              totalPcm += frame.payload.length;
+              if (totalPcm >= 4096) {
+                sock.destroy();
+                resolve(totalPcm);
+                return;
+              }
+            }
+          }
+        });
+        sock.once('error', reject);
+      });
+      assert.ok(audioBytes >= 4096);
+    } finally {
+      vmAudioService.stopVmAudio(vmId);
+      httpServer.close();
+      httpServer.closeAllConnections?.();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });
@@ -252,9 +377,9 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
       }
     }
     vmManager.setPrimaryVm('vm-moon-win-01');
+    server?.close();
     server?.closeAllConnections?.();
-    await new Promise<void>((resolve) => server?.close(() => resolve()));
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 200));
   });
 
   it('allows 1 VM for IP 66.96.19.1, rejects 2nd with 409, and unlocks after DELETE', async () => {
@@ -309,7 +434,7 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     assert.equal(c2.code, 'IP_MACHINE_LIMIT_REACHED');
     assert.equal(c2.existingVm.id, c1.vm.id);
 
-    // 4. novnc-info returns real TigerVNC XFCE4 metadata, HTTPS/WS paths, and ownerIp metadata
+    // 4. novnc-info returns real isolated TigerVNC XFCE4 + audio metadata and ownerIp metadata
     const novncRes = await fetch(`${baseUrl}/vms/${c1.vm.id}/novnc-info`, {
       headers: { 'X-Forwarded-For': testIp },
     });
@@ -318,14 +443,58 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     assert.equal(novnc.success, true);
     assert.equal(novnc.vncAvailable, true);
     assert.equal(novnc.vncSource, 'tigervnc-xfce4');
-    assert.equal(novnc.vncPort, 5901);
+    assert.ok(Number.isInteger(novnc.vncPort) && novnc.vncPort >= 5901);
     assert.equal(novnc.wsPath, `/ws/novnc?vmId=${encodeURIComponent(c1.vm.id)}`);
+    assert.equal(novnc.audioWsPath, `/ws/audio?vmId=${encodeURIComponent(c1.vm.id)}`);
     assert.equal(novnc.novncUrl, `/novnc.html?vmId=${encodeURIComponent(c1.vm.id)}`);
     assert.equal(novnc.clientIp, testIp);
     assert.equal(novnc.ownerIp, testIp);
 
+    // 4b. Different IP (203.0.113.55) cannot see, access, or delete IP A's VM, and gets its own distinct VM + VNC port!
+    const otherIp = '203.0.113.55';
+    const preOther = await (await fetch(`${baseUrl}/ip-quota`, { headers: { 'X-Forwarded-For': otherIp } })).json();
+    if (preOther?.existingVm?.id) {
+      await fetch(`${baseUrl}/vms/${preOther.existingVm.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Forwarded-For': otherIp },
+      });
+    }
+
+    const otherConn = await (await fetch(`${baseUrl}/connection`, { headers: { 'X-Forwarded-For': otherIp } })).json();
+    assert.equal(otherConn.hasMachine, false);
+
+    const otherList = await (await fetch(`${baseUrl}/vms`, { headers: { 'X-Forwarded-For': otherIp } })).json();
+    assert.equal(otherList.vms.length, 0);
+
+    const forbidNovnc = await fetch(`${baseUrl}/vms/${c1.vm.id}/novnc-info`, {
+      headers: { 'X-Forwarded-For': otherIp },
+    });
+    assert.equal(forbidNovnc.status, 403);
+
+    const forbidDel = await fetch(`${baseUrl}/vms/${c1.vm.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Forwarded-For': otherIp },
+    });
+    assert.equal(forbidDel.status, 403);
+
+    const cOtherRes = await fetch(`${baseUrl}/vms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': otherIp },
+      body: JSON.stringify({ osId: 'debian-12', name: 'Isolated IP B' }),
+    });
+    assert.equal(cOtherRes.status, 201);
+    const cOther = await cOtherRes.json();
+    createdVmIds.push(cOther.vm.id);
+    const novncOther = await (
+      await fetch(`${baseUrl}/vms/${cOther.vm.id}/novnc-info`, {
+        headers: { 'X-Forwarded-For': otherIp },
+      })
+    ).json();
+    assert.equal(novncOther.vncAvailable, true);
+    assert.notEqual(novncOther.vncPort, novnc.vncPort, 'Each client IP must run on its own isolated VNC display/port');
+
     const rfbBanner = await new Promise<string>((resolve, reject) => {
-      const sock = net.connect(5901, '127.0.0.1');
+      const sock = net.connect(novnc.vncPort, '127.0.0.1');
       sock.setTimeout(2000);
       sock.once('data', (chunk) => {
         const text = chunk.toString('ascii');
@@ -334,11 +503,18 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
       });
       sock.once('timeout', () => {
         sock.destroy();
-        reject(new Error('Timed out reading RFB banner from 127.0.0.1:5901'));
+        reject(new Error(`Timed out reading RFB banner from 127.0.0.1:${novnc.vncPort}`));
       });
       sock.once('error', reject);
     });
     assert.ok(rfbBanner.startsWith('RFB 003.'), `Expected RFB banner, got: ${rfbBanner}`);
+
+    // Cleanup IP B's isolated machine
+    const delOther = await fetch(`${baseUrl}/vms/${cOther.vm.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Forwarded-For': otherIp },
+    });
+    assert.equal(delOther.status, 200);
 
     // 5. Deleting the VM unlocks quota back to 0/1
     const delRes = await fetch(`${baseUrl}/vms/${c1.vm.id}`, {
@@ -366,6 +542,9 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     assert.equal(c3Res.status, 201);
     const c3 = await c3Res.json();
     createdVmIds.push(c3.vm.id);
-    await fetch(`${baseUrl}/vms/${c3.vm.id}`, { method: 'DELETE' });
+    await fetch(`${baseUrl}/vms/${c3.vm.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Forwarded-For': testIp },
+    });
   });
 });

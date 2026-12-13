@@ -41,6 +41,8 @@ import { VmDisplayViewer } from './components/VmDisplayViewer';
 import { FileUploadManager } from './components/FileUploadManager';
 
 interface ConnectionInfo {
+  hasMachine?: boolean;
+  clientIp?: string;
   ipAddress: string;
   realEgressIp?: string;
   ingressHost?: string;
@@ -157,18 +159,22 @@ export default function App() {
       }
       const json = await res.json();
       if (json.success) {
+        const hasMachine = json.hasMachine !== false && Boolean(json.vmId);
         const port = json.port || 3389;
-        const endpoint = json.publicEndpoint || json.connectionAddress || `${json.ipAddress}:${port}`;
+        const ipAddr = json.ipAddress || '';
+        const endpoint = json.publicEndpoint || json.connectionAddress || (ipAddr ? `${ipAddr}:${port}` : '');
         setData({
-          ipAddress: json.ipAddress,
+          hasMachine,
+          clientIp: json.clientIp || json.ipQuota?.clientIp,
+          ipAddress: ipAddr,
           realEgressIp: json.realEgressIp,
           ingressHost: json.ingressHost,
           port,
           publicEndpoint: endpoint,
           connectionAddress: endpoint,
-          username: json.username,
-          password: json.password,
-          status: json.status,
+          username: json.username || '',
+          password: json.password || '',
+          status: json.status || (hasMachine ? 'Ready' : 'Unallocated'),
           lifecycleState: json.lifecycleState,
           lifecycleLabel: json.lifecycleLabel,
           vmId: json.vmId,
@@ -215,6 +221,7 @@ export default function App() {
   useEffect(() => {
     if (
       data &&
+      data.hasMachine !== false &&
       (data.ipAddress.includes('...') ||
         data.status === 'Queued' ||
         data.status === 'Preparing' ||
@@ -239,6 +246,25 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, [data]);
+
+  const handleProvisionDedicatedDebian = async () => {
+    setActionLoading(true);
+    try {
+      const res = await fetch('/api/v1/vms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          osId: 'debian-12',
+          name: `Cloud Linux (${data?.clientIp || data?.ipQuota?.clientIp || 'My IP'})`,
+        }),
+      });
+      if (res.ok) {
+        await Promise.all([fetchConnection(), fetchVms()]);
+      }
+    } finally {
+      setActionLoading(false);
+    }
+  };
 
   // VM Lifecycle Handlers
   const handleSelectVm = async (vmId: string) => {
@@ -554,13 +580,13 @@ export default function App() {
                 <span>{isReloadingIp ? 'Đang đổi...' : 'Đổi IP / Cổng'}</span>
               </button>
 
-              {data?.vmId && data.vmId !== 'vm-moon-win-01' && (
+              {data?.vmId && (
                 <button
                   type="button"
                   disabled={actionLoading}
                   onClick={() => handleVmAction('delete')}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
-                  title="Xóa máy ảo phụ này"
+                  title="Xóa máy ảo riêng của IP này"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Xóa VM</span>
@@ -651,8 +677,42 @@ export default function App() {
             </div>
           )}
 
+          {/* Unallocated IP State (1 IP / 1 Dedicated VM) */}
+          {data && data.hasMachine === false && (
+            <div className="p-5 rounded-xl bg-[#070b14] border border-[#2f8bff]/40 space-y-4">
+              <div className="space-y-1">
+                <h4 className="text-sm font-bold text-white">
+                  IP của bạn ({data.clientIp || data.ipQuota?.clientIp || 'Unknown'}) chưa có máy ảo riêng (0/1)
+                </h4>
+                <p className="text-xs text-[#8a99ad]">
+                  Mỗi địa chỉ IP được cấp <strong>1 máy ảo hoàn toàn riêng biệt</strong> (không dùng chung màn hình, tệp hay âm thanh với IP khác). Hãy khởi tạo máy riêng cho IP của bạn ngay:
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  disabled={actionLoading}
+                  onClick={handleProvisionDedicatedDebian}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Server className="w-4 h-4" />
+                  {actionLoading ? 'Đang khởi tạo...' : 'Khởi tạo Debian 12 riêng (noVNC + Audio)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={actionLoading}
+                  onClick={() => setIsCreateModalOpen(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#1e2a44] hover:bg-[#2a3b60] text-white text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Chọn Windows 10 / Windows 7
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 3 Main Connection Fields & Metrics Section */}
-          {data && (
+          {data && data.hasMachine !== false && (
             <div className="space-y-6">
               {/* PRIMARY PUBLIC IP:PORT TO CONNECT */}
               <div className="p-4 bg-gradient-to-r from-[#2f8bff]/15 via-[#2f8bff]/10 to-[#42d6a0]/10 border-2 border-[#2f8bff]/40 rounded-xl space-y-2.5 shadow-xl shadow-[#2f8bff]/5">
