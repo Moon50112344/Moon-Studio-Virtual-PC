@@ -3401,24 +3401,24 @@ RFB.cursors = {
         const w = 14;
         const h = 20;
         const rows = [
-            'B.............',
-            'BW............',
-            'BWW...........',
-            'BWWW..........',
-            'BWWWW.........',
-            'BWWWWW........',
-            'BWWWWWW.......',
-            'BWWWWWWW......',
-            'BWWWWWWWW.....',
-            'BWWWWWWWWW....',
-            'BWWWWWWWWWW...',
-            'BWWWWWWBBBB...',
-            'BWWWBWWB......',
-            'BWWB.BWWB.....',
-            'BWB..BWWB.....',
-            'BB....BWWB....',
-            'B.....BWWB....',
-            '.......BB.....',
+            'W.............',
+            'WB............',
+            'WBB...........',
+            'WBBB..........',
+            'WBBBB.........',
+            'WBBBBB........',
+            'WBBBBBB.......',
+            'WBBBBBBB......',
+            'WBBBBBBBB.....',
+            'WBBBBBBBBB....',
+            'WBBBBBBBBBB...',
+            'WBBBBBBWWWW...',
+            'WBBBWBBW......',
+            'WBBW.WBBW.....',
+            'WBW..WBBW.....',
+            'WW....WBBW....',
+            'W.....WBBW....',
+            '.......WW.....',
             '..............',
             '..............',
         ];
@@ -3429,9 +3429,9 @@ RFB.cursors = {
                 const ch = row[x] || '.';
                 const idx = (y * w + x) * 4;
                 if (ch === 'B') {
-                    rgbaPixels[idx] = 15;
-                    rgbaPixels[idx + 1] = 23;
-                    rgbaPixels[idx + 2] = 42;
+                    rgbaPixels[idx] = 0;
+                    rgbaPixels[idx + 1] = 0;
+                    rgbaPixels[idx + 2] = 0;
                     rgbaPixels[idx + 3] = 255;
                 } else if (ch === 'W') {
                     rgbaPixels[idx] = 255;

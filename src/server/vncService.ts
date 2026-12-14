@@ -687,13 +687,38 @@ ${panel1PluginIds}
       ];
 
       // Keep desktop uncluttered with ONLY classic application icons (system settings & power live in Applications + top bar)
+      let removedAnyExtraDesktop = false;
       for (const extraDesktop of ['settings-manager.desktop', 'audio-mixer.desktop', 'power-session.desktop']) {
         const extraPath = path.join(desktopDir, extraDesktop);
         if (fs.existsSync(extraPath)) {
           try {
             fs.unlinkSync(extraPath);
+            removedAnyExtraDesktop = true;
           } catch {}
         }
+      }
+
+      // Clear stale icon coordinate cache if it references deleted icons so xfdesktop packs icons without gaps
+      const desktopIconCacheDir = path.join(xfceConfigDir, 'desktop');
+      if (fs.existsSync(desktopIconCacheDir)) {
+        try {
+          const rcFiles = fs.readdirSync(desktopIconCacheDir);
+          const hasStaleLayout =
+            force ||
+            removedAnyExtraDesktop ||
+            rcFiles.some((f) => {
+              if (!f.endsWith('.rc')) return false;
+              const raw = fs.readFileSync(path.join(desktopIconCacheDir, f), 'utf8');
+              return (
+                raw.includes('settings-manager.desktop') ||
+                raw.includes('audio-mixer.desktop') ||
+                raw.includes('power-session.desktop')
+              );
+            });
+          if (hasStaleLayout) {
+            fs.rmSync(desktopIconCacheDir, { recursive: true, force: true });
+          }
+        } catch {}
       }
 
       for (const item of launchers) {

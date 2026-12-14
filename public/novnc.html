@@ -676,19 +676,6 @@
         cursor: default !important;
       }
 
-      #vnc-touch-cursor {
-        position: fixed;
-        top: 0;
-        left: 0;
-        width: 20px;
-        height: 26px;
-        z-index: 58;
-        pointer-events: none;
-        display: none;
-        transform: translate(-1px, -1px);
-        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
-      }
-
       #vnc-canvas {
         display: none;
         max-width: 100%;
@@ -1412,11 +1399,6 @@
 
       <!-- Real noVNC RFB Surface -->
       <div id="vnc-screen" aria-label="noVNC Graphical Desktop Display"></div>
-      <div id="vnc-touch-cursor" aria-hidden="true">
-        <svg viewBox="0 0 20 26" width="20" height="26" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M2 2L2 21L6.8 16.5L10.3 23.8L13.1 22.4L9.6 15.2L16.5 15.2L2 2Z" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8" stroke-linejoin="round" />
-        </svg>
-      </div>
       <canvas id="vnc-canvas" tabindex="0" aria-label="QMP Fallback Display Canvas"></canvas>
 
       <!-- Fallback Web Shell Panel (hidden unless user switches in Settings or desktop unavailable) -->
@@ -1654,7 +1636,6 @@
       const vncAuthPanel = document.getElementById('vnc-auth-panel');
       const vncPasswordInput = document.getElementById('vnc-password-input');
       const vncScreen = document.getElementById('vnc-screen');
-      const vncTouchCursor = document.getElementById('vnc-touch-cursor');
       const canvas = document.getElementById('vnc-canvas');
       const ctx = canvas.getContext('2d', { alpha: false });
       const nativeShellPanel = document.getElementById('native-shell-panel');
@@ -2202,45 +2183,6 @@
         }
       }
 
-      let touchCursorVisible = false;
-      let touchCursorNorm = { x: 0.5, y: 0.5 };
-      const isCoarsePointerDevice = () =>
-        window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0;
-
-      function positionTouchCursorFromNorm() {
-        if (!vncTouchCursor) return;
-        const innerCanvas = vncScreen.querySelector('canvas');
-        if (!touchCursorVisible || !innerCanvas || vncScreen.style.display === 'none') {
-          vncTouchCursor.style.display = 'none';
-          return;
-        }
-        const bounds = innerCanvas.getBoundingClientRect();
-        if (bounds.width <= 0 || bounds.height <= 0) {
-          vncTouchCursor.style.display = 'none';
-          return;
-        }
-        const cx = bounds.left + Math.max(0, Math.min(1, touchCursorNorm.x)) * bounds.width;
-        const cy = bounds.top + Math.max(0, Math.min(1, touchCursorNorm.y)) * bounds.height;
-        vncTouchCursor.style.left = `${Math.round(cx)}px`;
-        vncTouchCursor.style.top = `${Math.round(cy)}px`;
-        vncTouchCursor.style.display = 'block';
-      }
-
-      function updateTouchCursorAtClient(clientX, clientY, show = true) {
-        const innerCanvas = vncScreen.querySelector('canvas');
-        if (!innerCanvas) return;
-        const bounds = innerCanvas.getBoundingClientRect();
-        if (bounds.width <= 0 || bounds.height <= 0) return;
-        touchCursorNorm = {
-          x: Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width)),
-          y: Math.max(0, Math.min(1, (clientY - bounds.top) / bounds.height)),
-        };
-        if (show) {
-          touchCursorVisible = true;
-        }
-        positionTouchCursorFromNorm();
-      }
-
       function enforceVisibleVncCursor() {
         const targets = [vncScreen, ...vncScreen.querySelectorAll('div, canvas')];
         for (const el of targets) {
@@ -2252,7 +2194,6 @@
         if (rfb && rfb.showDotCursor !== true) {
           rfb.showDotCursor = true;
         }
-        positionTouchCursorFromNorm();
       }
 
       function setupCursorVisibilityGuard() {
@@ -2286,8 +2227,6 @@
           vncCursorObserver.disconnect();
           vncCursorObserver = null;
         }
-        touchCursorVisible = false;
-        if (vncTouchCursor) vncTouchCursor.style.display = 'none';
         stopAudioStream();
         audioPermissionBar.style.display = 'none';
         if (rfb) {
@@ -2394,10 +2333,6 @@
           vncAuthPanel.style.display = 'none';
           connectDlg.style.display = 'none';
           vncScreen.style.display = 'block';
-          if (isCoarsePointerDevice()) {
-            touchCursorNorm = { x: 0.5, y: 0.5 };
-            touchCursorVisible = true;
-          }
           enforceVisibleVncCursor();
           setStatus(`Connected (unencrypted) — ${sourceTag}`, 'ok', 10000);
           syncVncCanvasResolution();
@@ -3161,55 +3096,7 @@
         lastVncPointerPos = computeClientToElement(clientX, clientY, bounds);
       }
 
-      vncScreen.addEventListener(
-        'pointermove',
-        (e) => {
-          rememberVncPointer(e.clientX, e.clientY);
-          if (e.pointerType === 'touch' || e.pointerType === 'pen') {
-            updateTouchCursorAtClient(e.clientX, e.clientY, true);
-          } else if (e.pointerType === 'mouse') {
-            // Desktop mouse already renders hardware/X11 cursor; keep virtual touch cursor hidden unless zoomed/touch
-            if (!isCoarsePointerDevice() && (!window.visualViewport || window.visualViewport.scale <= 1.05)) {
-              touchCursorVisible = false;
-              if (vncTouchCursor) vncTouchCursor.style.display = 'none';
-            } else {
-              updateTouchCursorAtClient(e.clientX, e.clientY, true);
-            }
-          }
-        },
-        true
-      );
-      vncScreen.addEventListener(
-        'pointerdown',
-        (e) => {
-          rememberVncPointer(e.clientX, e.clientY);
-          if (e.pointerType === 'touch' || e.pointerType === 'pen' || (window.visualViewport && window.visualViewport.scale > 1.05)) {
-            updateTouchCursorAtClient(e.clientX, e.clientY, true);
-          }
-        },
-        true
-      );
-      vncScreen.addEventListener(
-        'touchstart',
-        (e) => {
-          if (e.touches?.[0]) {
-            updateTouchCursorAtClient(e.touches[0].clientX, e.touches[0].clientY, true);
-          }
-        },
-        { capture: true, passive: true }
-      );
-      vncScreen.addEventListener(
-        'touchmove',
-        (e) => {
-          if (e.touches?.[0]) {
-            updateTouchCursorAtClient(e.touches[0].clientX, e.touches[0].clientY, true);
-          }
-        },
-        { capture: true, passive: true }
-      );
-      window.addEventListener('resize', positionTouchCursorFromNorm);
-      window.visualViewport?.addEventListener('resize', positionTouchCursorFromNorm);
-      window.visualViewport?.addEventListener('scroll', positionTouchCursorFromNorm);
+      vncScreen.addEventListener('pointermove', (e) => rememberVncPointer(e.clientX, e.clientY), true);
 
       function triggerVncScroll(direction, ticks = 3) {
         const isUp = direction === 'up';
