@@ -248,6 +248,63 @@ esac
           );
         }
       }
+      // Ensure .exe / .msi files launch with Wine (never Engrampa archive manager)
+      const wineLauncherPath = '/usr/local/bin/wine-launcher';
+      if (fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/bin/wine64')) {
+        fs.writeFileSync(
+          wineLauncherPath,
+          `#!/bin/sh
+TARGET="$1"
+[ -z "$TARGET" ] && exit 1
+shift
+export WINEDLLOVERRIDES="\${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
+export WINEDEBUG="\${WINEDEBUG:--all}"
+if [ -z "$WINEPREFIX" ]; then
+  export WINEPREFIX="\${HOME}/.wine"
+fi
+case "$TARGET" in
+  *.msi|*.MSI)
+    exec /usr/bin/wine msiexec /i "$TARGET" "$@"
+    ;;
+  *)
+    exec /usr/bin/wine "$TARGET" "$@"
+    ;;
+esac
+`,
+          { mode: 0o755 }
+        );
+
+        const wineDesktopPath = '/usr/share/applications/wine-exe-runner.desktop';
+        fs.writeFileSync(
+          wineDesktopPath,
+          `[Desktop Entry]
+Type=Application
+Name=Run Windows Application (Wine)
+Comment=Launch Windows .exe or .msi software with Wine
+Exec=/usr/local/bin/wine-launcher %f
+Icon=wine
+Terminal=false
+NoDisplay=false
+MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;application/x-msdownload;
+Categories=System;Utility;
+`,
+          'utf8'
+        );
+
+        const engrampaDesktop = '/usr/share/applications/engrampa.desktop';
+        if (fs.existsSync(engrampaDesktop)) {
+          const curEng = fs.readFileSync(engrampaDesktop, 'utf8');
+          const cleanedEng = curEng
+            .replace(/application\/x-ms-dos-executable;/g, '')
+            .replace(/;application\/x-ms-dos-executable/g, '');
+          if (cleanedEng !== curEng) {
+            fs.writeFileSync(engrampaDesktop, cleanedEng, 'utf8');
+          }
+        }
+        try {
+          spawnSync('update-desktop-database', ['/usr/share/applications'], { stdio: 'ignore', timeout: 2500 });
+        } catch {}
+      }
     } catch (err) {
       serverLogger.warn('noVNC', `Desktop utility setup notice: ${err}`);
     }
@@ -327,7 +384,8 @@ TerminalEmulator=xfce4-terminal
       fs.mkdirSync(xfconfDir, { recursive: true });
 
       const xsettingsXmlPath = path.join(xfconfDir, 'xsettings.xml');
-      if (force || !fs.existsSync(xsettingsXmlPath)) {
+      const curXsettings = fs.existsSync(xsettingsXmlPath) ? fs.readFileSync(xsettingsXmlPath, 'utf8') : '';
+      if (force || !curXsettings || !curXsettings.includes('CursorThemeName')) {
         fs.writeFileSync(
           xsettingsXmlPath,
           `<?xml version="1.0" encoding="UTF-8"?>
@@ -335,11 +393,15 @@ TerminalEmulator=xfce4-terminal
   <property name="Net" type="empty">
     <property name="ThemeName" type="string" value="Adwaita-dark"/>
     <property name="IconThemeName" type="string" value="Tango"/>
+    <property name="CursorThemeName" type="string" value="Adwaita"/>
+    <property name="CursorThemeSize" type="int" value="24"/>
     <property name="EnableAnimations" type="bool" value="false"/>
   </property>
   <property name="Gtk" type="empty">
     <property name="ButtonImages" type="bool" value="true"/>
     <property name="MenuImages" type="bool" value="true"/>
+    <property name="CursorThemeName" type="string" value="Adwaita"/>
+    <property name="CursorThemeSize" type="int" value="24"/>
   </property>
 </channel>
 `,
@@ -347,28 +409,66 @@ TerminalEmulator=xfce4-terminal
         );
       }
 
-      // Clean panel layout containing ONLY installed working plugins + audio + session power actions
+      // Disable xfce4-session saving & purge stale .cache/sessions so xfwm4 + xfdesktop ALWAYS launch cleanly
+      const sessionXmlPath = path.join(xfconfDir, 'xfce4-session.xml');
+      const curSessionXml = fs.existsSync(sessionXmlPath) ? fs.readFileSync(sessionXmlPath, 'utf8') : '';
+      if (force || !curSessionXml || !curSessionXml.includes('SaveOnExit')) {
+        fs.writeFileSync(
+          sessionXmlPath,
+          `<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-session" version="1.0">
+  <property name="general" type="empty">
+    <property name="SaveOnExit" type="bool" value="false"/>
+    <property name="AutoSave" type="bool" value="false"/>
+    <property name="PromptOnLogout" type="bool" value="false"/>
+  </property>
+</channel>
+`,
+          'utf8'
+        );
+      }
+      const cacheSessionsDir = path.join(homeDir, '.cache', 'sessions');
+      if (fs.existsSync(cacheSessionsDir)) {
+        try {
+          fs.rmSync(cacheSessionsDir, { recursive: true, force: true });
+        } catch {}
+      }
+
+      // Classic XFCE4 Panel 1 (top bar) + Panel 2 (bottom dock) matching clean reference layout (no systray X11 selection race)
       const hasPulsePlugin = fs.existsSync('/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libpulseaudio-plugin.so');
       const panelXmlPath = path.join(xfconfDir, 'xfce4-panel.xml');
+      const curPanelXml = fs.existsSync(panelXmlPath) ? fs.readFileSync(panelXmlPath, 'utf8') : '';
       if (
         force ||
-        !fs.existsSync(panelXmlPath) ||
-        !fs.readFileSync(panelXmlPath, 'utf8').includes('applicationsmenu') ||
-        !fs.readFileSync(panelXmlPath, 'utf8').includes('actions')
+        !curPanelXml ||
+        !curPanelXml.includes('applicationsmenu') ||
+        !curPanelXml.includes('panel-2') ||
+        !curPanelXml.includes('actions') ||
+        curPanelXml.includes('systray')
       ) {
-        const pluginIds = hasPulsePlugin
+        const panel1PluginIds = hasPulsePlugin
           ? `        <value type="int" value="1"/>
         <value type="int" value="2"/>
         <value type="int" value="3"/>
-        <value type="int" value="5"/>
         <value type="int" value="4"/>
-        <value type="int" value="6"/>`
+        <value type="int" value="5"/>
+        <value type="int" value="8"/>
+        <value type="int" value="11"/>
+        <value type="int" value="12"/>
+        <value type="int" value="13"/>
+        <value type="int" value="14"/>`
           : `        <value type="int" value="1"/>
         <value type="int" value="2"/>
         <value type="int" value="3"/>
         <value type="int" value="4"/>
-        <value type="int" value="6"/>`;
-        const pulseXml = hasPulsePlugin ? `\n    <property name="plugin-5" type="string" value="pulseaudio"/>` : '';
+        <value type="int" value="5"/>
+        <value type="int" value="11"/>
+        <value type="int" value="12"/>
+        <value type="int" value="13"/>
+        <value type="int" value="14"/>`;
+        const pulseXml = hasPulsePlugin
+          ? `\n    <property name="plugin-8" type="string" value="pulseaudio">\n      <property name="enable-keyboard-shortcuts" type="bool" value="true"/>\n      <property name="show-notifications" type="bool" value="false"/>\n    </property>`
+          : '';
         fs.writeFileSync(
           panelXmlPath,
           `<?xml version="1.0" encoding="UTF-8"?>
@@ -376,25 +476,80 @@ TerminalEmulator=xfce4-terminal
   <property name="configver" type="int" value="2"/>
   <property name="panels" type="array">
     <value type="int" value="1"/>
+    <value type="int" value="2"/>
     <property name="panel-1" type="empty">
       <property name="position" type="string" value="p=6;x=0;y=0"/>
       <property name="length" type="uint" value="100"/>
       <property name="position-locked" type="bool" value="true"/>
-      <property name="size" type="uint" value="28"/>
+      <property name="icon-size" type="uint" value="16"/>
+      <property name="size" type="uint" value="26"/>
       <property name="plugin-ids" type="array">
-${pluginIds}
+${panel1PluginIds}
+      </property>
+    </property>
+    <property name="panel-2" type="empty">
+      <property name="autohide-behavior" type="uint" value="0"/>
+      <property name="position" type="string" value="p=10;x=0;y=0"/>
+      <property name="length" type="uint" value="1"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="44"/>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="15"/>
+        <value type="int" value="16"/>
+        <value type="int" value="17"/>
+        <value type="int" value="18"/>
+        <value type="int" value="19"/>
+        <value type="int" value="20"/>
+        <value type="int" value="21"/>
+        <value type="int" value="22"/>
       </property>
     </property>
   </property>
   <property name="plugins" type="empty">
     <property name="plugin-1" type="string" value="applicationsmenu"/>
-    <property name="plugin-2" type="string" value="tasklist"/>
+    <property name="plugin-2" type="string" value="tasklist">
+      <property name="grouping" type="uint" value="1"/>
+    </property>
     <property name="plugin-3" type="string" value="separator">
       <property name="expand" type="bool" value="true"/>
       <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-4" type="string" value="pager"/>
+    <property name="plugin-5" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
     </property>${pulseXml}
-    <property name="plugin-4" type="string" value="clock"/>
-    <property name="plugin-6" type="string" value="actions"/>
+    <property name="plugin-11" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-12" type="string" value="clock"/>
+    <property name="plugin-13" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-14" type="string" value="actions"/>
+    <property name="plugin-15" type="string" value="showdesktop"/>
+    <property name="plugin-16" type="string" value="separator"/>
+    <property name="plugin-17" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="xfce4-terminal-emulator.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-18" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="xfce4-file-manager.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-19" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="xfce4-web-browser.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-20" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="xfce4-appfinder.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-21" type="string" value="separator"/>
+    <property name="plugin-22" type="string" value="directorymenu"/>
   </property>
 </channel>
 `,
@@ -529,31 +684,17 @@ ${pluginIds}
           comment: 'Open command-line terminal',
           bin: '/usr/bin/xfce4-terminal',
         },
-        {
-          file: 'settings-manager.desktop',
-          name: 'System Settings',
-          exec: 'xfce4-settings-manager',
-          icon: 'preferences-system',
-          comment: 'Display, keyboard, mouse, audio & XFCE system settings',
-          bin: '/usr/bin/xfce4-settings-manager',
-        },
-        {
-          file: 'audio-mixer.desktop',
-          name: 'Volume Control (Audio)',
-          exec: 'pavucontrol',
-          icon: 'audio-volume-high',
-          comment: 'Adjust VM audio mixer & monitor output',
-          bin: '/usr/bin/pavucontrol',
-        },
-        {
-          file: 'power-session.desktop',
-          name: 'Power & Session',
-          exec: 'xfce4-session-logout',
-          icon: 'system-shutdown',
-          comment: 'Shutdown, Restart, or Log Out desktop session',
-          bin: '/usr/bin/xfce4-session-logout',
-        },
       ];
+
+      // Keep desktop uncluttered with ONLY classic application icons (system settings & power live in Applications + top bar)
+      for (const extraDesktop of ['settings-manager.desktop', 'audio-mixer.desktop', 'power-session.desktop']) {
+        const extraPath = path.join(desktopDir, extraDesktop);
+        if (fs.existsSync(extraPath)) {
+          try {
+            fs.unlinkSync(extraPath);
+          } catch {}
+        }
+      }
 
       for (const item of launchers) {
         if (!fs.existsSync(item.bin)) continue;
@@ -576,25 +717,54 @@ StartupNotify=true
         }
       }
 
+      // Per-VM user MIME defaults so .exe / .msi always open with Wine
+      const mimeAppsPath = path.join(homeDir, '.config', 'mimeapps.list');
+      fs.writeFileSync(
+        mimeAppsPath,
+        `[Default Applications]
+application/x-ms-dos-executable=wine-exe-runner.desktop
+application/vnd.microsoft.portable-executable=wine-exe-runner.desktop
+application/x-msdownload=wine-exe-runner.desktop
+application/x-msi=wine-exe-runner.desktop
+x-scheme-handler/http=moon-chromium.desktop
+x-scheme-handler/https=moon-chromium.desktop
+`,
+        'utf8'
+      );
+
       const desktopXmlPath = path.join(xfconfDir, 'xfce4-desktop.xml');
-      if (force || !fs.existsSync(desktopXmlPath) || !fs.readFileSync(desktopXmlPath, 'utf8').includes('backdrop')) {
+      const classicWallpaper = fs.existsSync('/usr/share/backgrounds/xfce/xfce-shapes.svg')
+        ? '/usr/share/backgrounds/xfce/xfce-shapes.svg'
+        : '/usr/share/backgrounds/xfce/xfce-teal.jpg';
+      const curDesktopXml = fs.existsSync(desktopXmlPath) ? fs.readFileSync(desktopXmlPath, 'utf8') : '';
+      if (force || !curDesktopXml || !curDesktopXml.includes(classicWallpaper) || !curDesktopXml.includes('workspace3')) {
+        const makeWorkspaceXml = (idx: number) => `        <property name="workspace${idx}" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="5"/>
+          <property name="last-image" type="string" value="${classicWallpaper}"/>
+        </property>`;
+        const allWorkspacesXml = [0, 1, 2, 3].map(makeWorkspaceXml).join('\n');
         fs.writeFileSync(
           desktopXmlPath,
           `<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
   <property name="backdrop" type="empty">
+    <property name="single-workspace-mode" type="bool" value="true"/>
+    <property name="single-workspace-number" type="int" value="0"/>
     <property name="screen0" type="empty">
+      <property name="monitor0" type="empty">
+        <property name="image-path" type="string" value="${classicWallpaper}"/>
+        <property name="image-show" type="bool" value="true"/>
+        <property name="last-image" type="string" value="${classicWallpaper}"/>
+        <property name="last-single-image" type="string" value="${classicWallpaper}"/>
+${allWorkspacesXml}
+      </property>
       <property name="monitorVNC-0" type="empty">
-        <property name="workspace0" type="empty">
-          <property name="color-style" type="int" value="0"/>
-          <property name="image-style" type="int" value="0"/>
-          <property name="rgba1" type="array">
-            <value type="double" value="0.0588"/>
-            <value type="double" value="0.0902"/>
-            <value type="double" value="0.1647"/>
-            <value type="double" value="1.0"/>
-          </property>
-        </property>
+        <property name="image-path" type="string" value="${classicWallpaper}"/>
+        <property name="image-show" type="bool" value="true"/>
+        <property name="last-image" type="string" value="${classicWallpaper}"/>
+        <property name="last-single-image" type="string" value="${classicWallpaper}"/>
+${allWorkspacesXml}
       </property>
     </property>
   </property>
@@ -736,13 +906,13 @@ StartupNotify=true
       };
     }
 
-    if (!slot.desktopConfigured) {
+    const alreadyUp = await this.isPortOpen(slot.port, '127.0.0.1', 350);
+    if (!slot.desktopConfigured || !alreadyUp) {
       this.configureXfceDesktopEnvironment(slot.homeDir);
       slot.desktopConfigured = true;
     }
     vmAudioService.ensureVmAudioSetup(vmId, slot.homeDir);
 
-    const alreadyUp = await this.isPortOpen(slot.port, '127.0.0.1', 350);
     if (alreadyUp) {
       this.writeDisplayOwner(slot.displayNum, vmId);
       this.ensureXfceSessionRunning(slot);
@@ -785,7 +955,8 @@ StartupNotify=true
           '-AlwaysShared',
           '-AcceptSetDesktopSize=1',
           '-CompareFB=1',
-          '-FrameRate=30',
+          '-FrameRate=24',
+          '-ZlibLevel=4',
           '-deferglyphs',
           '16',
           '-desktop',
@@ -837,7 +1008,7 @@ StartupNotify=true
 
       if (fs.existsSync('/usr/bin/xsetroot')) {
         try {
-          spawnSync('/usr/bin/xsetroot', ['-solid', '#0f172a'], {
+          spawnSync('/usr/bin/xsetroot', ['-cursor_name', 'left_ptr', '-solid', '#0f172a'], {
             env: { ...process.env, DISPLAY: slot.display, HOME: slot.homeDir },
             timeout: 1000,
           });
@@ -883,14 +1054,128 @@ StartupNotify=true
     }
   }
 
+  private isXfceSessionLiveForHome(homeDir: string): boolean {
+    try {
+      const entries = fs.readdirSync('/proc');
+      for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid || pid <= 1) continue;
+        try {
+          const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+          if (comm !== 'xfce4-session' && comm !== 'xfce4-panel') continue;
+          const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+          if (envRaw.includes(`HOME=${homeDir}`)) {
+            return true;
+          }
+        } catch {}
+      }
+    } catch {}
+    return false;
+  }
+
+  private repairMissingXfceCoreApps(slot: VncDesktopSlot): void {
+    try {
+      let hasWm = false;
+      let hasDesktop = false;
+      let dbusAddr = '';
+      let xdgRuntime = '';
+      const entries = fs.readdirSync('/proc');
+      for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid || pid <= 1) continue;
+        try {
+          const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+          if (comm !== 'xfwm4' && comm !== 'xfdesktop' && comm !== 'xfce4-session') continue;
+          const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+          if (!envRaw.includes(`HOME=${slot.homeDir}`)) continue;
+          if (comm === 'xfwm4') hasWm = true;
+          if (comm === 'xfdesktop') hasDesktop = true;
+          if (comm === 'xfce4-session') {
+            for (const item of envRaw.split('\0')) {
+              if (item.startsWith('DBUS_SESSION_BUS_ADDRESS=')) {
+                dbusAddr = item.slice('DBUS_SESSION_BUS_ADDRESS='.length);
+              } else if (item.startsWith('XDG_RUNTIME_DIR=')) {
+                xdgRuntime = item.slice('XDG_RUNTIME_DIR='.length);
+              }
+            }
+          }
+        } catch {}
+      }
+
+      if (fs.existsSync('/usr/bin/xsetroot')) {
+        try {
+          spawnSync('/usr/bin/xsetroot', ['-cursor_name', 'left_ptr'], {
+            env: { ...process.env, DISPLAY: slot.display, HOME: slot.homeDir },
+            timeout: 800,
+          });
+        } catch {}
+      }
+
+      if (hasWm && hasDesktop) return;
+
+      const safeId = vmAudioService.sanitizeVmId(slot.vmId);
+      const audioEnv = vmAudioService.getAudioEnv(slot.vmId, slot.homeDir);
+      const wmLog = fs.openSync(`/tmp/xfce-vnc-${safeId}.log`, 'a');
+      const repairEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...audioEnv,
+        DISPLAY: slot.display,
+        HOME: slot.homeDir,
+        USER: process.env.USER || 'root',
+        XDG_SESSION_TYPE: 'x11',
+        XDG_CURRENT_DESKTOP: 'XFCE',
+      };
+      if (dbusAddr) repairEnv.DBUS_SESSION_BUS_ADDRESS = dbusAddr;
+      if (xdgRuntime) repairEnv.XDG_RUNTIME_DIR = xdgRuntime;
+
+      if (!hasWm && fs.existsSync('/usr/bin/xfwm4')) {
+        this.ensureXfwmNoCompositor(slot.homeDir);
+        const wm = spawn('/usr/bin/xfwm4', ['--display', slot.display], {
+          env: repairEnv,
+          detached: true,
+          stdio: ['ignore', wmLog, wmLog],
+        });
+        wm.unref();
+        serverLogger.info('noVNC', `Restored missing xfwm4 window manager for VM ${slot.vmId} on ${slot.display}`, slot.vmId);
+      }
+
+      if (!hasDesktop && fs.existsSync('/usr/bin/xfdesktop')) {
+        const dt = spawn('/usr/bin/xfdesktop', ['--display', slot.display], {
+          env: repairEnv,
+          detached: true,
+          stdio: ['ignore', wmLog, wmLog],
+        });
+        dt.unref();
+        serverLogger.info('noVNC', `Restored missing xfdesktop icons & wallpaper for VM ${slot.vmId} on ${slot.display}`, slot.vmId);
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   private ensureXfceSessionRunning(slot: VncDesktopSlot): void {
     if (!slot.desktopConfigured) {
       this.configureXfceDesktopEnvironment(slot.homeDir);
       slot.desktopConfigured = true;
     }
 
+    if (this.isXfceSessionLiveForHome(slot.homeDir)) {
+      this.repairMissingXfceCoreApps(slot);
+      return;
+    }
+
     if (slot.wmProc && !slot.wmProc.killed && slot.wmProc.exitCode === null) {
       return;
+    }
+
+    // Purge any stale saved XFCE session cache before starting so xfwm4 + xfdesktop always boot
+    const cacheSessionsDir = path.join(slot.homeDir, '.cache', 'sessions');
+    if (fs.existsSync(cacheSessionsDir)) {
+      try {
+        fs.rmSync(cacheSessionsDir, { recursive: true, force: true });
+      } catch {}
     }
 
     const startwm = fs.existsSync('/usr/bin/startxfce4') ? '/usr/bin/startxfce4' : null;
@@ -918,7 +1203,7 @@ StartupNotify=true
         XDG_CURRENT_DESKTOP: 'XFCE',
         DESKTOP_SESSION: 'xfce',
         WINEPREFIX: path.join(slot.homeDir, '.wine'),
-        WINEDLLOVERRIDES: 'mscoree,mshtml=',
+        WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
       };
       delete env.DBUS_SESSION_BUS_ADDRESS;
 
@@ -952,6 +1237,18 @@ StartupNotify=true
     this.slots.delete(vmId);
     vmAudioService.stopVmAudio(vmId);
 
+    const safeId = vmAudioService.sanitizeVmId(vmId);
+    const homeDir = slot?.homeDir || this.getHomeDirForVm(vmId);
+
+    // Gracefully stop any Wine daemon tied to this VM prefix so rundll32/wineserver never leaks CPU
+    try {
+      spawnSync('wineserver', ['-k'], {
+        env: { ...process.env, HOME: homeDir, WINEPREFIX: path.join(homeDir, '.wine') },
+        timeout: 800,
+        stdio: 'ignore',
+      });
+    } catch {}
+
     if (slot) {
       if (slot.wmProc && !slot.wmProc.killed) {
         try {
@@ -973,10 +1270,29 @@ StartupNotify=true
       setTimeout(() => this.cleanStaleXLock(slot.displayNum), 500).unref();
     }
 
-    const homeDir = slot?.homeDir || this.getHomeDirForVm(vmId);
+    // Kill any leftover XFCE / wrapper / panel processes referencing this VM's homeDir or safeId
+    try {
+      const entries = fs.readdirSync('/proc');
+      for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid || pid <= 1) continue;
+        try {
+          const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+          if (envRaw.includes(`HOME=${homeDir}`) || envRaw.includes(`moon-xdg-${safeId}`)) {
+            process.kill(pid, 'SIGKILL');
+          }
+        } catch {}
+      }
+    } catch {}
+
     try {
       if (fs.existsSync(homeDir)) {
         fs.rmSync(homeDir, { recursive: true, force: true });
+      }
+      const xdgDir = `/tmp/moon-xdg-${safeId}`;
+      if (fs.existsSync(xdgDir)) {
+        fs.rmSync(xdgDir, { recursive: true, force: true });
       }
     } catch {
       // ignore cleanup failures

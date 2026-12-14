@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileTransferService } from './fileTransfer';
 
 test('FileTransferService resolves target directory safely', () => {
@@ -95,6 +96,15 @@ test('FileTransferService isolates uploads per vmId and creates software icon & 
     assert.equal(listedExe.isExecutable, true);
     assert.ok(listedExe.appIconUrl?.includes('/api/v1/files/icon?'));
   } finally {
+    try {
+      execFileSync('wineserver', ['-k'], {
+        env: { ...process.env, WINEPREFIX: path.join(vmHome, '.wine') },
+        stdio: 'ignore',
+        timeout: 2000,
+      });
+    } catch {
+      // ignore if wineserver already exited
+    }
     fs.rmSync(vmHome, { recursive: true, force: true });
   }
 });

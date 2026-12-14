@@ -451,8 +451,8 @@ export class FileTransferService {
       const isMsi = ext === '.msi';
       const wineBin = fs.existsSync('/usr/bin/wine') ? 'wine' : 'wine64';
       const execLine = isMsi
-        ? `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml=" ${wineBin} msiexec /i "${filePath}"`
-        : `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml=" ${wineBin} "${filePath}"`;
+        ? `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" ${wineBin} msiexec /i "${filePath}"`
+        : `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" ${wineBin} "${filePath}"`;
 
       try {
         const desktopEntry = [
@@ -498,7 +498,8 @@ export class FileTransferService {
         DISPLAY: display,
         HOME: baseHome,
         WINEPREFIX: winePrefix,
-        WINEDLLOVERRIDES: 'mscoree,mshtml=',
+        WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
+        WINEDEBUG: '-all',
       };
 
       return new Promise((resolve) => {

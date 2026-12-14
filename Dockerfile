@@ -154,7 +154,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-color-emoji \
     ffmpeg \
     dbus-x11 \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && cat <<'WINE_WRAPPER' > /usr/local/bin/wine-launcher
+#!/usr/bin/env bash
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+exec wine "$@"
+WINE_WRAPPER
+  && chmod 755 /usr/local/bin/wine-launcher \
+  && cat <<'WINE_DESKTOP' > /usr/share/applications/wine-exe-runner.desktop
+[Desktop Entry]
+Type=Application
+Name=Wine Windows Program Loader
+Comment=Run Windows executable (.exe / .msi) via Wine
+Exec=/usr/local/bin/wine-launcher %f
+Terminal=false
+Categories=System;Emulator;
+MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;
+NoDisplay=true
+WINE_DESKTOP
+  && sed -i 's/application\/x-ms-dos-executable;//g' /usr/share/applications/engrampa.desktop || true \
+  && update-desktop-database /usr/share/applications || true
 
 WORKDIR /app
 

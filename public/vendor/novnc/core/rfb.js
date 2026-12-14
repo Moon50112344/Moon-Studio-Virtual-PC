@@ -3397,15 +3397,50 @@ RFB.cursors = {
         hotx: 0, hoty: 0,
     },
 
-    dot: {
-        /* eslint-disable indent */
-        rgbaPixels: new Uint8Array([
-            255, 255, 255, 255,   0,   0,   0, 255, 255, 255, 255, 255,
-              0,   0,   0, 255,   0,   0,   0,   0,   0,   0,  0,  255,
-            255, 255, 255, 255,   0,   0,   0, 255, 255, 255, 255, 255,
-        ]),
-        /* eslint-enable indent */
-        w: 3, h: 3,
-        hotx: 1, hoty: 1,
-    }
+    dot: (() => {
+        const w = 14;
+        const h = 20;
+        const rows = [
+            'B.............',
+            'BW............',
+            'BWW...........',
+            'BWWW..........',
+            'BWWWW.........',
+            'BWWWWW........',
+            'BWWWWWW.......',
+            'BWWWWWWW......',
+            'BWWWWWWWW.....',
+            'BWWWWWWWWW....',
+            'BWWWWWWWWWW...',
+            'BWWWWWWBBBB...',
+            'BWWWBWWB......',
+            'BWWB.BWWB.....',
+            'BWB..BWWB.....',
+            'BB....BWWB....',
+            'B.....BWWB....',
+            '.......BB.....',
+            '..............',
+            '..............',
+        ];
+        const rgbaPixels = new Uint8Array(w * h * 4);
+        for (let y = 0; y < h; y++) {
+            const row = rows[y] || '';
+            for (let x = 0; x < w; x++) {
+                const ch = row[x] || '.';
+                const idx = (y * w + x) * 4;
+                if (ch === 'B') {
+                    rgbaPixels[idx] = 15;
+                    rgbaPixels[idx + 1] = 23;
+                    rgbaPixels[idx + 2] = 42;
+                    rgbaPixels[idx + 3] = 255;
+                } else if (ch === 'W') {
+                    rgbaPixels[idx] = 255;
+                    rgbaPixels[idx + 1] = 255;
+                    rgbaPixels[idx + 2] = 255;
+                    rgbaPixels[idx + 3] = 255;
+                }
+            }
+        }
+        return { rgbaPixels, w, h, hotx: 0, hoty: 0 };
+    })()
 };
