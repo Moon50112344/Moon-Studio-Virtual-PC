@@ -200,20 +200,33 @@ test('VmManager.reloadIp falls back cleanly to real local egress endpoint when b
   });
 
   const mgr = new VmManager();
+  let createdVmId: string | null = null;
   try {
-    const primary = mgr.getPrimaryVm();
-    assert.ok(primary, 'Expected primary Debian 12 VM to exist');
+    let target = mgr.getPrimaryVm();
+    if (!target) {
+      target = await mgr.createVm({
+        id: `vm-test-reload-${Date.now().toString(36)}`,
+        name: 'Test Reload IP VM',
+        osId: 'debian-12',
+        ownerIp: '198.51.100.205',
+      });
+      createdVmId = target.id;
+    }
 
-    const result = await mgr.reloadIp(primary.id);
+    const result = await mgr.reloadIp(target.id);
     assert.equal(result.success, true);
     assert.equal(result.mode, 'local_egress_fallback');
     assert.equal(result.relayAvailable, false);
     assert.ok(result.relayNotice && result.relayNotice.length > 0);
-    assert.equal(result.port, primary.localPort);
-    assert.ok(result.newEndpoint.endsWith(`:${primary.localPort}`));
+    assert.equal(result.port, target.localPort);
+    assert.ok(result.newEndpoint.endsWith(`:${target.localPort}`));
     assert.equal(result.vm.status, 'Ready');
   } finally {
     tunnelManager.reloadTunnel = originalReloadTunnel;
+    if (createdVmId) {
+      await mgr.deleteVm(createdVmId).catch(() => {});
+      tunnelManager.stop(createdVmId);
+    }
     if (hadOriginalState && originalStateRaw !== null) {
       fs.writeFileSync(statePath, originalStateRaw, { encoding: 'utf8', mode: 0o600 });
     }

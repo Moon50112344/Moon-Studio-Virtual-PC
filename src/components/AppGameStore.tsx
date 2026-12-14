@@ -15,6 +15,7 @@ import {
   Zap,
   Info,
   Terminal,
+  X,
 } from 'lucide-react';
 
 export interface AppCatalogItem {
@@ -336,9 +337,10 @@ export function AppGameStore() {
           <button
             type="button"
             onClick={() => setNotification(null)}
-            className="text-[#8a99ad] hover:text-white text-xs px-2 py-0.5"
+            aria-label="Đóng thông báo"
+            className="text-[#8a99ad] hover:text-white p-1 rounded cursor-pointer"
           >
-            ✕
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
@@ -404,7 +406,7 @@ export function AppGameStore() {
                     className="flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs sm:text-sm transition-all shadow-lg shadow-emerald-600/30 cursor-pointer"
                   >
                     <Play className="w-4 h-4 fill-white" />
-                    <span>{launchingAppId === 'roblox' ? 'Đang mở Roblox...' : '▶ Khởi chạy Roblox'}</span>
+                    <span>{launchingAppId === 'roblox' ? 'Đang mở Roblox...' : 'Khởi chạy Roblox'}</span>
                   </button>
 
                   <button

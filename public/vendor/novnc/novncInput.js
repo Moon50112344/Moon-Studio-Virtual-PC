@@ -77,7 +77,8 @@ export const PC_KEYBOARD_ROWS = Object.freeze([
     { id: 'equal', label: '=', shiftLabel: '+', char: '=', shiftChar: '+', code: 'Equal' },
     {
       id: 'backspace',
-      label: '⌫ Xóa',
+      label: 'Xóa',
+      icon: 'backspace',
       keysym: VNC_KEYSYMS.BackSpace,
       code: 'Backspace',
       qmp: 'backspace',
@@ -86,7 +87,7 @@ export const PC_KEYBOARD_ROWS = Object.freeze([
     },
   ],
   [
-    { id: 'tab', label: 'Tab ⇥', keysym: VNC_KEYSYMS.Tab, code: 'Tab', qmp: 'tab', wide: 1.5, kind: 'mod' },
+    { id: 'tab', label: 'Tab', icon: 'tab', keysym: VNC_KEYSYMS.Tab, code: 'Tab', qmp: 'tab', wide: 1.5, kind: 'mod' },
     { id: 'q', label: 'q', shiftLabel: 'Q', char: 'q', shiftChar: 'Q', code: 'KeyQ', isLetter: true },
     { id: 'w', label: 'w', shiftLabel: 'W', char: 'w', shiftChar: 'W', code: 'KeyW', isLetter: true },
     { id: 'e', label: 'e', shiftLabel: 'E', char: 'e', shiftChar: 'E', code: 'KeyE', isLetter: true },
@@ -116,7 +117,8 @@ export const PC_KEYBOARD_ROWS = Object.freeze([
     { id: 'quote', label: "'", shiftLabel: '"', char: "'", shiftChar: '"', code: 'Quote' },
     {
       id: 'enter',
-      label: '↵ Enter',
+      label: 'Enter',
+      icon: 'enter',
       keysym: VNC_KEYSYMS.Return,
       code: 'Enter',
       qmp: 'ret',
@@ -125,7 +127,7 @@ export const PC_KEYBOARD_ROWS = Object.freeze([
     },
   ],
   [
-    { id: 'shift', label: '⇧ Shift', modToggle: 'shift', keysym: VNC_KEYSYMS.Shift_L, code: 'ShiftLeft', wide: 2.2, kind: 'mod' },
+    { id: 'shift', label: 'Shift', icon: 'shift', modToggle: 'shift', keysym: VNC_KEYSYMS.Shift_L, code: 'ShiftLeft', wide: 2.2, kind: 'mod' },
     { id: 'z', label: 'z', shiftLabel: 'Z', char: 'z', shiftChar: 'Z', code: 'KeyZ', isLetter: true },
     { id: 'x', label: 'x', shiftLabel: 'X', char: 'x', shiftChar: 'X', code: 'KeyX', isLetter: true },
     { id: 'c', label: 'c', shiftLabel: 'C', char: 'c', shiftChar: 'C', code: 'KeyC', isLetter: true },
@@ -136,18 +138,18 @@ export const PC_KEYBOARD_ROWS = Object.freeze([
     { id: 'comma', label: ',', shiftLabel: '<', char: ',', shiftChar: '<', code: 'Comma' },
     { id: 'period', label: '.', shiftLabel: '>', char: '.', shiftChar: '>', code: 'Period' },
     { id: 'slash', label: '/', shiftLabel: '?', char: '/', shiftChar: '?', code: 'Slash' },
-    { id: 'up', label: '↑', keysym: VNC_KEYSYMS.Up, code: 'ArrowUp', qmp: 'up', kind: 'nav' },
+    { id: 'up', label: 'Up', icon: 'arrow-up', ariaLabel: 'Up Arrow', keysym: VNC_KEYSYMS.Up, code: 'ArrowUp', qmp: 'up', kind: 'nav' },
     { id: 'home', label: 'Home', keysym: VNC_KEYSYMS.Home, code: 'Home', qmp: 'home', kind: 'nav' },
   ],
   [
     { id: 'ctrl', label: 'Ctrl', modToggle: 'ctrl', keysym: VNC_KEYSYMS.Control_L, code: 'ControlLeft', wide: 1.4, kind: 'mod' },
-    { id: 'win', label: 'Win', keysym: VNC_KEYSYMS.Super_L, code: 'MetaLeft', qmp: 'meta_l', wide: 1.2, kind: 'mod' },
+    { id: 'win', label: 'Win', icon: 'win', modToggle: 'win', keysym: VNC_KEYSYMS.Super_L, code: 'MetaLeft', qmp: 'meta_l', wide: 1.25, kind: 'mod' },
     { id: 'alt', label: 'Alt', modToggle: 'alt', keysym: VNC_KEYSYMS.Alt_L, code: 'AltLeft', wide: 1.2, kind: 'mod' },
     { id: 'space', label: 'Space', char: ' ', keysym: VNC_KEYSYMS.Space, code: 'Space', qmp: 'spc', wide: 4.5 },
     { id: 'end', label: 'End', keysym: VNC_KEYSYMS.End, code: 'End', qmp: 'end', kind: 'nav' },
-    { id: 'left', label: '←', keysym: VNC_KEYSYMS.Left, code: 'ArrowLeft', qmp: 'left', kind: 'nav' },
-    { id: 'down', label: '↓', keysym: VNC_KEYSYMS.Down, code: 'ArrowDown', qmp: 'down', kind: 'nav' },
-    { id: 'right', label: '→', keysym: VNC_KEYSYMS.Right, code: 'ArrowRight', qmp: 'right', kind: 'nav' },
+    { id: 'left', label: 'Left', icon: 'arrow-left', ariaLabel: 'Left Arrow', keysym: VNC_KEYSYMS.Left, code: 'ArrowLeft', qmp: 'left', kind: 'nav' },
+    { id: 'down', label: 'Down', icon: 'arrow-down', ariaLabel: 'Down Arrow', keysym: VNC_KEYSYMS.Down, code: 'ArrowDown', qmp: 'down', kind: 'nav' },
+    { id: 'right', label: 'Right', icon: 'arrow-right', ariaLabel: 'Right Arrow', keysym: VNC_KEYSYMS.Right, code: 'ArrowRight', qmp: 'right', kind: 'nav' },
   ],
 ]);
 
@@ -233,14 +235,21 @@ export function shouldSubmitOnEnter(event, quickEnterMode) {
 }
 
 /**
- * Resolve a PC virtual keyboard key press given active modifier toggles (shift, caps, ctrl, alt).
- * Returns the modifier prefix keys, the target keysym/code, and whether one-shot modifiers
- * (shift, ctrl, alt) should reset afterward.
+ * Resolve a PC virtual keyboard key press given active modifier toggles (shift, caps, ctrl, alt, win).
+ * Tapping Win arms sticky win mode so Win+R sends Super_L+r; tapping Win a second time sends standalone Super_L.
  * @param {object} keyDef
- * @param {{ shift?: boolean, caps?: boolean, ctrl?: boolean, alt?: boolean }} mods
+ * @param {{ shift?: boolean, caps?: boolean, ctrl?: boolean, alt?: boolean, win?: boolean }} mods
  */
 export function resolveVirtualKeyDispatch(keyDef, mods = {}) {
   if (!keyDef) return null;
+  if (keyDef.modToggle === 'win' && mods.win) {
+    return {
+      type: 'key',
+      seq: [[VNC_KEYSYMS.Super_L, 'MetaLeft']],
+      qmpKeys: ['meta_l'],
+      clearOneShotMods: true,
+    };
+  }
   if (keyDef.modToggle) {
     return { type: 'toggle', modifier: keyDef.modToggle };
   }
@@ -249,10 +258,12 @@ export function resolveVirtualKeyDispatch(keyDef, mods = {}) {
   const caps = Boolean(mods.caps);
   const ctrl = Boolean(mods.ctrl);
   const alt = Boolean(mods.alt);
+  const win = Boolean(mods.win);
 
   const modifiers = [];
   if (ctrl) modifiers.push([VNC_KEYSYMS.Control_L, 'ControlLeft']);
   if (alt) modifiers.push([VNC_KEYSYMS.Alt_L, 'AltLeft']);
+  if (win) modifiers.push([VNC_KEYSYMS.Super_L, 'MetaLeft']);
 
   let keysym = keyDef.keysym;
   const code = keyDef.code || null;
@@ -262,8 +273,8 @@ export function resolveVirtualKeyDispatch(keyDef, mods = {}) {
     const ch = useUpper && keyDef.shiftChar ? keyDef.shiftChar : keyDef.char;
     const spec = charToVncKeySpec(ch);
     keysym = spec ? spec.keysym : keyDef.char.codePointAt(0);
-    // When ctrl/alt are held, also include Shift if user explicitly toggled Shift (e.g., Ctrl+Shift+...)
-    if (shift && (ctrl || alt)) {
+    // When ctrl/alt/win are held, also include Shift if user explicitly toggled Shift (e.g., Ctrl+Shift+...)
+    if (shift && (ctrl || alt || win)) {
       modifiers.push([VNC_KEYSYMS.Shift_L, 'ShiftLeft']);
     }
   } else if (shift) {
@@ -274,6 +285,7 @@ export function resolveVirtualKeyDispatch(keyDef, mods = {}) {
   const qmpKeys = [];
   if (ctrl) qmpKeys.push('ctrl');
   if (alt) qmpKeys.push('alt');
+  if (win) qmpKeys.push('meta_l');
   if (shift) qmpKeys.push('shift');
   qmpKeys.push(keyDef.qmp || keyDef.char || keyDef.id);
 
@@ -281,7 +293,7 @@ export function resolveVirtualKeyDispatch(keyDef, mods = {}) {
     type: 'key',
     seq,
     qmpKeys,
-    clearOneShotMods: shift || ctrl || alt,
+    clearOneShotMods: shift || ctrl || alt || win,
   };
 }
 

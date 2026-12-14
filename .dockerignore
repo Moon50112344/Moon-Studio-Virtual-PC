@@ -6,8 +6,6 @@ coverage
 *.log
 .env*
 !.env.example
-discord-bot-export/.env
-data/.bot-api-secret
 data/vm-state.json
 data/disks/*.qcow2
 data/disks/*-OVMF_VARS.fd

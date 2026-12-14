@@ -12,6 +12,12 @@ import {
   Send,
   ChevronDown,
   ChevronUp,
+  Circle,
+  Delete,
+  ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
 } from 'lucide-react';
 
 interface VmDisplayViewerProps {
@@ -528,14 +534,15 @@ export function VmDisplayViewer({ vmId, vmName, osId, status, lifecycleState, st
             <button
               type="button"
               onClick={() => setMouseFollow(!mouseFollow)}
-              className={`ml-1 px-2 py-0.5 rounded border font-medium transition-colors cursor-pointer ${
+              className={`ml-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded border font-medium transition-colors cursor-pointer ${
                 mouseFollow
                   ? 'bg-[#42d6a0]/15 border-[#42d6a0]/40 text-[#42d6a0]'
                   : 'bg-[#0a101d] border-[#1e2a44] text-[#8a99ad] hover:text-white'
               }`}
               title="Di chuyển trỏ chuột thật trong QEMU theo vị trí chuột trên màn hình"
             >
-              {mouseFollow ? '● Theo dõi di chuột' : '○ Chỉ gửi khi click'}
+              <Circle className={`w-2.5 h-2.5 ${mouseFollow ? 'fill-current' : ''}`} />
+              <span>{mouseFollow ? 'Theo dõi di chuột' : 'Chỉ gửi khi click'}</span>
             </button>
           </div>
 
@@ -724,25 +731,27 @@ export function VmDisplayViewer({ vmId, vmName, osId, status, lifecycleState, st
 
             <div className="flex items-center gap-1.5 flex-wrap">
               {[
-                { keys: ['ret'], label: '↵ Enter' },
-                { keys: ['spc'], label: '␣ Space' },
-                { keys: ['backspace'], label: '⌫ Back' },
-                { keys: ['tab'], label: 'Tab' },
-                { keys: ['esc'], label: 'Esc' },
-                { keys: ['delete'], label: 'Del' },
-                { keys: ['up'], label: '↑' },
-                { keys: ['down'], label: '↓' },
-                { keys: ['left'], label: '←' },
-                { keys: ['right'], label: '→' },
-                { keys: ['f8'], label: 'F8' },
+                { keys: ['ret'], label: 'Enter', title: 'Enter', icon: <CornerDownLeft className="w-3 h-3" /> },
+                { keys: ['spc'], label: 'Space', title: 'Space', icon: null },
+                { keys: ['backspace'], label: 'Back', title: 'Backspace', icon: <Delete className="w-3 h-3" /> },
+                { keys: ['tab'], label: 'Tab', title: 'Tab', icon: null },
+                { keys: ['esc'], label: 'Esc', title: 'Escape', icon: null },
+                { keys: ['delete'], label: 'Del', title: 'Delete', icon: null },
+                { keys: ['up'], label: '', title: 'Arrow Up', icon: <ArrowUp className="w-3.5 h-3.5" /> },
+                { keys: ['down'], label: '', title: 'Arrow Down', icon: <ArrowDown className="w-3.5 h-3.5" /> },
+                { keys: ['left'], label: '', title: 'Arrow Left', icon: <ArrowLeft className="w-3.5 h-3.5" /> },
+                { keys: ['right'], label: '', title: 'Arrow Right', icon: <ArrowRight className="w-3.5 h-3.5" /> },
+                { keys: ['f8'], label: 'F8', title: 'F8', icon: null },
               ].map((item) => (
                 <button
-                  key={item.label}
+                  key={item.title}
                   type="button"
-                  onClick={() => sendKeyCombo(item.keys, item.label)}
-                  className="px-2 py-1 rounded bg-[#070b14] hover:bg-[#1e2a44] text-white border border-[#1e2a44] text-[11px] font-mono font-bold transition-colors cursor-pointer"
+                  aria-label={item.title}
+                  onClick={() => sendKeyCombo(item.keys, item.title)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#070b14] hover:bg-[#1e2a44] text-white border border-[#1e2a44] text-[11px] font-mono font-bold transition-colors cursor-pointer"
                 >
-                  {item.label}
+                  {item.icon}
+                  {item.label && <span>{item.label}</span>}
                 </button>
               ))}
 

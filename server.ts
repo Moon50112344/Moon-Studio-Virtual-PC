@@ -10,18 +10,58 @@ import { attachNovncWsUpgrade, attachAudioWsUpgrade } from './src/server/novncWs
 import { vncDesktopService } from './src/server/vncService';
 import { extractClientIp, isVmOwnedByIp } from './src/server/ipQuota';
 import { serverLogger } from './src/server/logger';
-import { getBotApiSecret } from './src/server/botAuth';
 import './src/server/credentialPolicy';
+
+function resolveListenPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--port=')) {
+      const cliPort = Number.parseInt(arg.slice('--port='.length), 10);
+      if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) return cliPort;
+    } else if (arg === '--port' && args[i + 1]) {
+      const cliPort = Number.parseInt(args[i + 1], 10);
+      if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) return cliPort;
+    }
+  }
+
+  const envPort = process.env.PORT ? Number.parseInt(process.env.PORT, 10) : NaN;
+  const nginxPort = process.env.NGINX_PORT ? Number.parseInt(process.env.NGINX_PORT, 10) : NaN;
+  const defaultAppPort = process.env.DEFAULT_APP_PORT ? Number.parseInt(process.env.DEFAULT_APP_PORT, 10) : 3000;
+
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    if (Number.isInteger(nginxPort) && envPort === nginxPort) {
+      return Number.isInteger(defaultAppPort) && defaultAppPort > 0 && defaultAppPort <= 65535
+        ? defaultAppPort
+        : 3000;
+    }
+    return envPort;
+  }
+
+  return Number.isInteger(defaultAppPort) && defaultAppPort > 0 && defaultAppPort <= 65535 ? defaultAppPort : 3000;
+}
+
+function resolveListenHost(): string {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--host=')) {
+      const h = arg.slice('--host='.length).trim();
+      if (h) return h;
+    } else if (arg === '--host' && args[i + 1]) {
+      const h = args[i + 1].trim();
+      if (h) return h;
+    }
+  }
+  return process.env.HOST?.trim() || '0.0.0.0';
+}
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  const parsedPort = process.env.PORT ? Number.parseInt(process.env.PORT, 10) : 3000;
-  const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
+  const PORT = resolveListenPort();
+  const HOST = resolveListenHost();
   const isProd = process.env.NODE_ENV === 'production';
-
-  // Ensure Bot-to-API shared secret is provisioned on startup
-  getBotApiSecret();
 
   app.use(express.json());
   app.use((err: Error & { status?: number; type?: string }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -135,7 +175,17 @@ async function startServer() {
     const vm = vmManager.getVm(vmId);
     if (!vm) return false;
     const clientIp = extractClientIp(req);
-    return isVmOwnedByIp(vm, clientIp);
+    if (isVmOwnedByIp(vm, clientIp)) return true;
+    try {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      const shareToken = parsed.searchParams.get('share');
+      if (shareToken && vmManager.validateShareToken(vmId, shareToken)) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
   };
 
   attachNovncWsUpgrade(
@@ -183,9 +233,9 @@ async function startServer() {
     checkWsVmOwnership
   );
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    serverLogger.info('Server', `Moon Studio Cloud Windows server listening on 0.0.0.0:${PORT}`);
-    console.log(`Moon Studio Cloud Windows (BETA) active on http://0.0.0.0:${PORT}`);
+  httpServer.listen(PORT, HOST, () => {
+    serverLogger.info('Server', `Moon Studio Cloud Windows server listening on ${HOST}:${PORT}`);
+    console.log(`Moon Studio Cloud Windows (BETA) active on http://${HOST}:${PORT}`);
   });
 
   const shutdown = (signal: string) => {

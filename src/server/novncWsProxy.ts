@@ -189,6 +189,10 @@ export function attachNovncWsUpgrade(
     tcpSocket.setTimeout(5000);
     tcpSocket.once('connect', () => {
       tcpSocket.setTimeout(0);
+      tcpSocket.setNoDelay(true);
+      if (clientSocket instanceof net.Socket) {
+        clientSocket.setNoDelay(true);
+      }
       const acceptKey = computeWebSocketAccept(wsKey);
       const reqProtocols = String(req.headers['sec-websocket-protocol'] || '')
         .split(',')
@@ -247,7 +251,16 @@ export function attachNovncWsUpgrade(
 
     tcpSocket.on('data', (chunk: Buffer) => {
       if (closed || !handshakeCompleted || clientSocket.destroyed) return;
-      clientSocket.write(encodeWsFrame(0x2, chunk));
+      const ok = clientSocket.write(encodeWsFrame(0x2, chunk));
+      if (!ok && !tcpSocket.isPaused()) {
+        tcpSocket.pause();
+      }
+    });
+
+    clientSocket.on('drain', () => {
+      if (!closed && !tcpSocket.destroyed && tcpSocket.isPaused()) {
+        tcpSocket.resume();
+      }
     });
 
     tcpSocket.on('timeout', () => {

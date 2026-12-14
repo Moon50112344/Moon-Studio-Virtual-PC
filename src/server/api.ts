@@ -11,13 +11,10 @@ import { vmMetricsCollector } from './metrics';
 import multer from 'multer';
 import { fileTransferService } from './fileTransfer';
 import { appStoreService } from './appStoreService';
-import { registryStore } from './registryStore';
-import { createManagementRouter } from './managementApi';
-import { sanitizePublicRecord } from './credentialPolicy';
 import { extractClientIp, checkIpMachineQuota, isVmOwnedByIp, getOwnedVmForIp } from './ipQuota';
 import { vncDesktopService } from './vncService';
 import { vmAudioService } from './audioService';
-import { getBotApiSecret, timingSafeStringEqual } from './botAuth';
+import { sanitizePublicRecord } from './credentialPolicy';
 
 const upload = multer({
   dest: '/tmp/uploads/',
@@ -26,35 +23,37 @@ const upload = multer({
 
 export const apiRouter = Router();
 
-// Mount Machine, VPS, Discord User & Health REST API
-apiRouter.use(
-  createManagementRouter({
-    store: registryStore,
-    vmAdapter: vmManager,
-  })
-);
+const SHARE_SECURITY_WARNING =
+  'CẢNH BÁO BẢO MẬT: Bất kỳ ai có liên kết chia sẻ này đều có thể xem và điều khiển trực tiếp màn hình noVNC, bàn phím, chuột, âm thanh và tải tệp vào máy ảo của bạn. Chỉ gửi cho người đáng tin cậy và thu hồi liên kết ngay sau khi xong việc.';
 
-function hasValidBotCredentials(req: Request): boolean {
-  const authHeader = req.headers.authorization;
-  const headerSecret = req.headers['x-bot-secret'];
-  let provided = '';
-  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    provided = authHeader.slice(7).trim();
-  } else if (typeof headerSecret === 'string') {
-    provided = headerSecret.trim();
+function extractShareToken(req: Request): string {
+  const q = req.query?.share;
+  if (typeof q === 'string' && q.trim()) return q.trim();
+  const h = req.headers['x-share-token'];
+  if (typeof h === 'string' && h.trim()) return h.trim();
+  if (req.body && typeof req.body.share === 'string' && req.body.share.trim()) {
+    return req.body.share.trim();
   }
-  if (!provided) return false;
-  return timingSafeStringEqual(provided, getBotApiSecret());
+  return '';
 }
 
-function requireOwnedVm(req: Request, res: Response, vmId: string) {
+function authorizeVmAccess(
+  req: Request,
+  res: Response,
+  vmId: string,
+  options?: { requireOwner?: boolean }
+) {
   const vm = vmManager.getVm(vmId);
   if (!vm) {
     res.status(404).json({ success: false, error: 'VM not found' });
     return null;
   }
   const clientIp = extractClientIp(req);
-  if (!hasValidBotCredentials(req) && !isVmOwnedByIp(vm, clientIp)) {
+  const isOwner = isVmOwnedByIp(vm, clientIp);
+  const shareToken = extractShareToken(req);
+  const hasValidShare = !isOwner && Boolean(shareToken && vmManager.validateShareToken(vm.id, shareToken));
+
+  if (!isOwner && !hasValidShare) {
     res.status(403).json({
       success: false,
       code: 'IP_OWNERSHIP_FORBIDDEN',
@@ -64,7 +63,28 @@ function requireOwnedVm(req: Request, res: Response, vmId: string) {
     });
     return null;
   }
-  return vm;
+
+  if (options?.requireOwner && !isOwner) {
+    res.status(403).json({
+      success: false,
+      code: 'SHARE_OWNER_ONLY',
+      error: 'Phiên chia sẻ chỉ cho phép điều khiển màn hình và chạy ứng dụng. Thao tác quản trị (xóa, chia sẻ, tắt/tái tạo máy) chỉ dành cho chủ sở hữu.',
+    });
+    return null;
+  }
+
+  return {
+    vm,
+    clientIp,
+    isOwner,
+    shareToken: hasValidShare ? shareToken : '',
+    accessMode: (isOwner ? 'owner' : 'shared_guest') as 'owner' | 'shared_guest',
+  };
+}
+
+function requireOwnedVm(req: Request, res: Response, vmId: string) {
+  const auth = authorizeVmAccess(req, res, vmId, { requireOwner: true });
+  return auth ? auth.vm : null;
 }
 
 /**
@@ -404,10 +424,9 @@ apiRouter.get('/rdp-download', (req: Request, res: Response) => {
  */
 apiRouter.get('/vms', (req: Request, res: Response) => {
   const clientIp = extractClientIp(req);
-  const isBot = hasValidBotCredentials(req);
   const vms = vmManager
     .getAllVms()
-    .filter((vm) => isBot || isVmOwnedByIp(vm, clientIp))
+    .filter((vm) => isVmOwnedByIp(vm, clientIp))
     .map((vm) =>
       vm.isPolicyManaged || vm.isApiManaged ? sanitizePublicRecord(vm as unknown as Record<string, unknown>) : vm
     );
@@ -553,11 +572,49 @@ apiRouter.delete('/vms/:id', async (req: Request, res: Response) => {
 });
 
 /**
+ * Session Sharing Endpoints (Owner creates/copies/revokes temporary ?share=<token> link)
+ */
+apiRouter.get('/vms/:id/share', (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const session = vmManager.getShareSessionForVm(vm.id);
+  return res.json({
+    success: true,
+    active: Boolean(session),
+    session,
+    sharePath: session ? `/novnc.html?vmId=${encodeURIComponent(vm.id)}&share=${encodeURIComponent(session.token)}` : null,
+    warning: SHARE_SECURITY_WARNING,
+  });
+});
+
+apiRouter.post('/vms/:id/share', (req: Request, res: Response) => {
+  const auth = authorizeVmAccess(req, res, req.params.id, { requireOwner: true });
+  if (!auth) return;
+  const session = vmManager.createShareSession(auth.vm.id, auth.clientIp);
+  return res.status(200).json({
+    success: true,
+    active: true,
+    token: session.token,
+    session,
+    sharePath: `/novnc.html?vmId=${encodeURIComponent(auth.vm.id)}&share=${encodeURIComponent(session.token)}`,
+    warning: SHARE_SECURITY_WARNING,
+  });
+});
+
+apiRouter.delete('/vms/:id/share', (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const revoked = vmManager.revokeShareSession(vm.id);
+  return res.json({ success: true, revoked });
+});
+
+/**
  * noVNC Console & Isolated Audio Transport Discovery Endpoint
  */
 apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
-  const vm = requireOwnedVm(req, res, req.params.id);
-  if (!vm) return;
+  const auth = authorizeVmAccess(req, res, req.params.id);
+  if (!auth) return;
+  const { vm, isOwner, accessMode, shareToken, clientIp } = auth;
 
   const proc = hypervisor.getVmProcess(vm.id);
   let resolvedVncPort: number | undefined = proc?.vncPort;
@@ -590,7 +647,7 @@ apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
   vmAudioService.ensureVmAudioSetup(vm.id, homeDir);
   const qmpSocket = proc?.qmpSocketPath || `/tmp/qmp-${vm.id}.sock`;
   const qmpAvailable = Boolean(proc?.pid && fs.existsSync(qmpSocket));
-  const clientIp = extractClientIp(req);
+  const shareQs = shareToken ? `&share=${encodeURIComponent(shareToken)}` : '';
 
   return res.json({
     success: true,
@@ -606,26 +663,36 @@ apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
     vncSource,
     desktopName,
     qmpAvailable,
-    wsPath: `/ws/novnc?vmId=${encodeURIComponent(vm.id)}`,
+    wsPath: `/ws/novnc?vmId=${encodeURIComponent(vm.id)}${shareQs}`,
     audioAvailable: vmAudioService.isAudioPipelineAvailable(),
-    audioWsPath: `/ws/audio?vmId=${encodeURIComponent(vm.id)}`,
+    audioWsPath: `/ws/audio?vmId=${encodeURIComponent(vm.id)}${shareQs}`,
     audioSampleRate: 44100,
     audioChannels: 2,
-    novncUrl: `/novnc.html?vmId=${encodeURIComponent(vm.id)}`,
+    novncUrl: `/novnc.html?vmId=${encodeURIComponent(vm.id)}${shareQs}`,
     clientIp,
     ownerIp: vm.ownerIp || null,
+    accessMode,
+    isOwner,
+    isSharedGuest: !isOwner,
+    canManagePower: isOwner,
+    shareWarning: !isOwner
+      ? 'Cảnh báo: Bạn đang điều khiển phiên máy ảo được chia sẻ từ chủ sở hữu. Mọi thao tác trên màn hình đều hiển thị trực tiếp và các quyền quản trị máy bị khóa.'
+      : null,
+    shareSecurityNotice: isOwner
+      ? SHARE_SECURITY_WARNING
+      : 'Cảnh báo: Bạn đang điều khiển phiên máy ảo được chia sẻ từ chủ sở hữu. Mọi thao tác trên màn hình đều hiển thị trực tiếp và các quyền quản trị máy bị khóa.',
   });
 });
 
 apiRouter.post('/vms/:id/audio-test', async (req: Request, res: Response) => {
-  const vm = requireOwnedVm(req, res, req.params.id);
-  if (!vm) return;
-  const slot = vncDesktopService.getVncSlot(vm.id);
-  const homeDir = slot?.homeDir || vncDesktopService.getHomeDirForVm(vm.id);
-  const result = await vmAudioService.playVerificationChime(vm.id, homeDir);
+  const auth = authorizeVmAccess(req, res, req.params.id);
+  if (!auth) return;
+  const slot = vncDesktopService.getVncSlot(auth.vm.id);
+  const homeDir = slot?.homeDir || vncDesktopService.getHomeDirForVm(auth.vm.id);
+  const result = await vmAudioService.playVerificationChime(auth.vm.id, homeDir);
   return res.json({
     success: result.success,
-    vmId: vm.id,
+    vmId: auth.vm.id,
     message: result.message,
   });
 });
@@ -645,14 +712,13 @@ apiRouter.post('/reload-ip', async (req: Request, res: Response) => {
   const requestedVmId = (req.body?.vmId as string) || undefined;
   const preferBackup = Boolean(req.body?.preferBackup);
   const clientIp = extractClientIp(req);
-  const isBot = hasValidBotCredentials(req);
 
   let resolvedVmId = requestedVmId;
   if (requestedVmId) {
     const vm = requireOwnedVm(req, res, requestedVmId);
     if (!vm) return;
     resolvedVmId = vm.id;
-  } else if (!isBot) {
+  } else {
     const owned = getOwnedVmForIp(vmManager.getAllVms(), clientIp);
     if (!owned) {
       return res.status(404).json({
@@ -855,12 +921,20 @@ apiRouter.post('/files/upload', upload.single('file'), async (req: Request, res:
 
     const mode = (req.body.mode === 'install' ? 'install' : 'folder') as 'folder' | 'install';
     const targetDir = req.body.targetDir as string | undefined;
+    const requestedVmId = typeof req.body.vmId === 'string' ? req.body.vmId.trim() : '';
+    let effectiveVmId: string | undefined = requestedVmId || undefined;
+    if (requestedVmId) {
+      const auth = authorizeVmAccess(req, res, requestedVmId);
+      if (!auth) return;
+      effectiveVmId = auth.vm.id;
+    }
 
     const result = await fileTransferService.handleUploadedFile({
       tempFilePath: req.file.path,
       originalFileName: req.file.originalname,
       targetDir,
       mode,
+      vmId: effectiveVmId,
     });
 
     return res.json({
@@ -883,8 +957,46 @@ apiRouter.post('/files/upload', upload.single('file'), async (req: Request, res:
 apiRouter.get('/files/list', (req: Request, res: Response) => {
   try {
     const dir = req.query.dir as string | undefined;
-    const result = fileTransferService.listFiles(dir);
+    const requestedVmId = typeof req.query.vmId === 'string' ? req.query.vmId.trim() : '';
+    let effectiveVmId: string | undefined = requestedVmId || undefined;
+    if (requestedVmId) {
+      const auth = authorizeVmAccess(req, res, requestedVmId);
+      if (!auth) return;
+      effectiveVmId = auth.vm.id;
+    }
+    const result = fileTransferService.listFiles(dir, effectiveVmId);
     return res.json({ success: true, ...result });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Software Icon Endpoint (.png extracted via icoutils or crisp .svg badge)
+ */
+apiRouter.get('/files/icon', (req: Request, res: Response) => {
+  try {
+    const file = typeof req.query.file === 'string' ? req.query.file.trim() : '';
+    const requestedVmId = typeof req.query.vmId === 'string' ? req.query.vmId.trim() : '';
+    if (!file) {
+      return res.status(400).json({ success: false, error: 'Missing icon file name' });
+    }
+    if (requestedVmId) {
+      const auth = authorizeVmAccess(req, res, requestedVmId);
+      if (!auth) return;
+    }
+    const resolved = fileTransferService.resolveIconPath(file, requestedVmId || undefined);
+    if (!resolved) {
+      return res.status(404).json({ success: false, error: 'Icon not found' });
+    }
+    if (resolved.endsWith('.svg')) {
+      res.setHeader('Content-Type', 'image/svg+xml');
+    } else if (resolved.endsWith('.png')) {
+      res.setHeader('Content-Type', 'image/png');
+    }
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.sendFile(resolved);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return res.status(500).json({ success: false, error: msg });
@@ -896,11 +1008,16 @@ apiRouter.get('/files/list', (req: Request, res: Response) => {
  */
 apiRouter.post('/files/execute', async (req: Request, res: Response) => {
   try {
-    const { filePath } = req.body;
+    const { filePath, vmId } = req.body || {};
     if (!filePath) {
       return res.status(400).json({ success: false, error: 'Thiếu đường dẫn tệp tin (filePath).' });
     }
-    const result = await fileTransferService.executeFile(String(filePath));
+    const requestedVmId = typeof vmId === 'string' ? vmId.trim() : '';
+    if (requestedVmId) {
+      const auth = authorizeVmAccess(req, res, requestedVmId);
+      if (!auth) return;
+    }
+    const result = await fileTransferService.executeFile(String(filePath), requestedVmId || undefined);
     return res.json({ ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -909,15 +1026,20 @@ apiRouter.post('/files/execute', async (req: Request, res: Response) => {
 });
 
 /**
- * File Deletion Endpoint
+ * File Deletion Endpoint (Owner-only when VM scoped)
  */
 apiRouter.delete('/files', (req: Request, res: Response) => {
   try {
     const filePath = req.query.path as string;
+    const requestedVmId = typeof req.query.vmId === 'string' ? req.query.vmId.trim() : '';
     if (!filePath) {
       return res.status(400).json({ success: false, error: 'Thiếu đường dẫn tệp tin (path).' });
     }
-    const ok = fileTransferService.deleteFile(filePath);
+    if (requestedVmId) {
+      const auth = authorizeVmAccess(req, res, requestedVmId, { requireOwner: true });
+      if (!auth) return;
+    }
+    const ok = fileTransferService.deleteFile(filePath, requestedVmId || undefined);
     return res.json({ success: ok, message: 'Đã xóa tệp tin thành công.' });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

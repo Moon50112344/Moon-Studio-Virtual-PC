@@ -156,7 +156,7 @@ export class VncDesktopService {
           wrapperPath,
           `#!/bin/sh
 EXTRA_AUDIO=""
-if ! pgrep -x pulseaudio >/dev/null 2>&1; then
+if [ -z "$PULSE_SERVER" ] && ! pgrep -x pulseaudio >/dev/null 2>&1; then
   EXTRA_AUDIO="--alsa-output-device=default"
 fi
 exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --test-type $EXTRA_AUDIO "$@"
@@ -173,8 +173,83 @@ exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --tes
           fs.writeFileSync(sysChromiumDesktop, patched, 'utf8');
         }
       }
+
+      // Ensure D-Bus system bus + polkit + container-safe XFCE4 shutdown/restart utilities work seamlessly
+      if (!fs.existsSync('/run/dbus')) {
+        fs.mkdirSync('/run/dbus', { recursive: true });
+      }
+      try {
+        spawnSync('pgrep', ['-x', 'dbus-daemon'], { stdio: 'ignore', timeout: 800 });
+      } catch {
+        // fallback check below
+      }
+      const hasDbus = spawnSync('sh', ['-c', 'pgrep -x dbus-daemon >/dev/null 2>&1 || dbus-daemon --system --fork'], {
+        stdio: 'ignore',
+        timeout: 1500,
+      });
+      void hasDbus;
+
+      const polkitRulesDir = '/etc/polkit-1/rules.d';
+      if (fs.existsSync('/etc/polkit-1')) {
+        fs.mkdirSync(polkitRulesDir, { recursive: true, mode: 0o755 });
+        fs.writeFileSync(
+          path.join(polkitRulesDir, '50-moon-xfce-power.rules'),
+          `polkit.addRule(function(action, subject) {
+  if (
+    action.id.indexOf("org.xfce.session.") === 0 ||
+    action.id.indexOf("org.xfce.power.") === 0 ||
+    action.id.indexOf("org.freedesktop.login1.") === 0 ||
+    action.id.indexOf("org.freedesktop.upower.") === 0
+  ) {
+    return polkit.Result.YES;
+  }
+});
+`,
+          { mode: 0o644 }
+        );
+      }
+
+      // Wrap xfsm-shutdown-helper when systemd is not PID 1 so Shutdown/Restart in XFCE4 never throws PID-1 errors
+      const helperPath = '/usr/lib/x86_64-linux-gnu/xfce4/session/xfsm-shutdown-helper';
+      const origHelperPath = `${helperPath}.orig`;
+      if (fs.existsSync(helperPath) && !fs.existsSync('/run/systemd/system')) {
+        const curContent = fs.readFileSync(helperPath);
+        const alreadyWrapped = curContent.subarray(0, 128).toString('utf8').includes('MOON-XFCE-POWER-HELPER');
+        if (!alreadyWrapped) {
+          if (!fs.existsSync(origHelperPath)) {
+            fs.renameSync(helperPath, origHelperPath);
+          }
+          fs.writeFileSync(
+            helperPath,
+            `#!/bin/sh
+# MOON-XFCE-POWER-HELPER: container-safe XFCE4 Shutdown/Restart/Suspend handler
+case "$1" in
+  --shutdown|--halt)
+    pkill -TERM -f "xfce4-session" >/dev/null 2>&1 || true
+    exit 0
+    ;;
+  --restart|--reboot)
+    xfce4-panel --restart >/dev/null 2>&1 || true
+    xfdesktop --reload >/dev/null 2>&1 || true
+    exit 0
+    ;;
+  --suspend|--hibernate|--hybrid-sleep)
+    exit 0
+    ;;
+  *)
+    if [ -x "${origHelperPath}" ]; then
+      exec "${origHelperPath}" "$@"
+    fi
+    exit 0
+    ;;
+esac
+`,
+            { mode: 0o755 }
+          );
+        }
+      }
     } catch (err) {
-      serverLogger.warn('noVNC', `Chromium desktop wrapper setup notice: ${err}`);
+      serverLogger.warn('noVNC', `Desktop utility setup notice: ${err}`);
     }
   }
 
@@ -182,19 +257,24 @@ exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --tes
     try {
       const xfconfDir = path.join(homeDir, '.config', 'xfce4', 'xfconf', 'xfce-perchannel-xml');
       const xfwmXml = path.join(xfconfDir, 'xfwm4.xml');
-      if (!fs.existsSync(xfwmXml)) {
-        fs.mkdirSync(xfconfDir, { recursive: true });
-        fs.writeFileSync(
-          xfwmXml,
-          `<?xml version="1.0" encoding="UTF-8"?>
+      const content = `<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
   <property name="general" type="empty">
     <property name="use_compositing" type="bool" value="false"/>
+    <property name="box_move" type="bool" value="true"/>
+    <property name="box_resize" type="bool" value="true"/>
+    <property name="frame_opacity" type="int" value="100"/>
+    <property name="inactive_opacity" type="int" value="100"/>
+    <property name="move_opacity" type="int" value="100"/>
+    <property name="resize_opacity" type="int" value="100"/>
+    <property name="show_dock_shadow" type="bool" value="false"/>
+    <property name="show_frame_shadow" type="bool" value="false"/>
   </property>
 </channel>
-`,
-          'utf8'
-        );
+`;
+      if (!fs.existsSync(xfwmXml) || !fs.readFileSync(xfwmXml, 'utf8').includes('box_move')) {
+        fs.mkdirSync(xfconfDir, { recursive: true });
+        fs.writeFileSync(xfwmXml, content, 'utf8');
       }
     } catch {
       // non-fatal
@@ -245,8 +325,107 @@ TerminalEmulator=xfce4-terminal
 
       const xfconfDir = path.join(xfceConfigDir, 'xfconf', 'xfce-perchannel-xml');
       fs.mkdirSync(xfconfDir, { recursive: true });
+
+      const xsettingsXmlPath = path.join(xfconfDir, 'xsettings.xml');
+      if (force || !fs.existsSync(xsettingsXmlPath)) {
+        fs.writeFileSync(
+          xsettingsXmlPath,
+          `<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xsettings" version="1.0">
+  <property name="Net" type="empty">
+    <property name="ThemeName" type="string" value="Adwaita-dark"/>
+    <property name="IconThemeName" type="string" value="Tango"/>
+    <property name="EnableAnimations" type="bool" value="false"/>
+  </property>
+  <property name="Gtk" type="empty">
+    <property name="ButtonImages" type="bool" value="true"/>
+    <property name="MenuImages" type="bool" value="true"/>
+  </property>
+</channel>
+`,
+          'utf8'
+        );
+      }
+
+      // Clean panel layout containing ONLY installed working plugins + audio + session power actions
+      const hasPulsePlugin = fs.existsSync('/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libpulseaudio-plugin.so');
+      const panelXmlPath = path.join(xfconfDir, 'xfce4-panel.xml');
+      if (
+        force ||
+        !fs.existsSync(panelXmlPath) ||
+        !fs.readFileSync(panelXmlPath, 'utf8').includes('applicationsmenu') ||
+        !fs.readFileSync(panelXmlPath, 'utf8').includes('actions')
+      ) {
+        const pluginIds = hasPulsePlugin
+          ? `        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="5"/>
+        <value type="int" value="4"/>
+        <value type="int" value="6"/>`
+          : `        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+        <value type="int" value="6"/>`;
+        const pulseXml = hasPulsePlugin ? `\n    <property name="plugin-5" type="string" value="pulseaudio"/>` : '';
+        fs.writeFileSync(
+          panelXmlPath,
+          `<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=6;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="28"/>
+      <property name="plugin-ids" type="array">
+${pluginIds}
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="applicationsmenu"/>
+    <property name="plugin-2" type="string" value="tasklist"/>
+    <property name="plugin-3" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>${pulseXml}
+    <property name="plugin-4" type="string" value="clock"/>
+    <property name="plugin-6" type="string" value="actions"/>
+  </property>
+</channel>
+`,
+          'utf8'
+        );
+      }
+
+      const powerXmlPath = path.join(xfconfDir, 'xfce4-power-manager.xml');
+      if (force || !fs.existsSync(powerXmlPath)) {
+        fs.writeFileSync(
+          powerXmlPath,
+          `<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-power-manager" version="1.0">
+  <property name="xfce4-power-manager" type="empty">
+    <property name="dpms-enabled" type="bool" value="false"/>
+    <property name="blank-on-ac" type="int" value="0"/>
+    <property name="inactivity-on-ac" type="int" value="0"/>
+    <property name="lock-screen-suspend-hibernate" type="bool" value="false"/>
+  </property>
+</channel>
+`,
+          'utf8'
+        );
+      }
+
       const shortcutsXmlPath = path.join(xfconfDir, 'xfce4-keyboard-shortcuts.xml');
-      if (force || !fs.existsSync(shortcutsXmlPath) || !fs.readFileSync(shortcutsXmlPath, 'utf8').includes('xfce4-taskmanager')) {
+      if (
+        force ||
+        !fs.existsSync(shortcutsXmlPath) ||
+        !fs.readFileSync(shortcutsXmlPath, 'utf8').includes('&lt;Super&gt;r')
+      ) {
         fs.writeFileSync(
           shortcutsXmlPath,
           `<?xml version="1.0" encoding="UTF-8"?>
@@ -261,6 +440,10 @@ TerminalEmulator=xfce4-terminal
       <property name="&lt;Alt&gt;F2" type="string" value="xfce4-appfinder --collapsed"/>
       <property name="&lt;Alt&gt;F3" type="string" value="xfce4-appfinder"/>
       <property name="Super_L" type="string" value="xfce4-popup-applicationsmenu"/>
+      <property name="&lt;Super&gt;r" type="string" value="xfce4-appfinder --collapsed"/>
+      <property name="&lt;Super&gt;e" type="string" value="thunar"/>
+      <property name="&lt;Super&gt;t" type="string" value="xfce4-terminal"/>
+      <property name="&lt;Super&gt;b" type="string" value="/usr/local/bin/chromium-desktop"/>
       <property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/>
       <property name="&lt;Primary&gt;&lt;Alt&gt;t" type="string" value="xfce4-terminal"/>
       <property name="&lt;Primary&gt;&lt;Alt&gt;b" type="string" value="/usr/local/bin/chromium-desktop"/>
@@ -272,6 +455,10 @@ TerminalEmulator=xfce4-terminal
 `,
           'utf8'
         );
+      }
+
+      for (const sub of ['Desktop', 'Downloads', 'Documents', '.icons', '.wine']) {
+        fs.mkdirSync(path.join(homeDir, sub), { recursive: true });
       }
 
       const desktopDir = path.join(homeDir, 'Desktop');
@@ -342,6 +529,30 @@ TerminalEmulator=xfce4-terminal
           comment: 'Open command-line terminal',
           bin: '/usr/bin/xfce4-terminal',
         },
+        {
+          file: 'settings-manager.desktop',
+          name: 'System Settings',
+          exec: 'xfce4-settings-manager',
+          icon: 'preferences-system',
+          comment: 'Display, keyboard, mouse, audio & XFCE system settings',
+          bin: '/usr/bin/xfce4-settings-manager',
+        },
+        {
+          file: 'audio-mixer.desktop',
+          name: 'Volume Control (Audio)',
+          exec: 'pavucontrol',
+          icon: 'audio-volume-high',
+          comment: 'Adjust VM audio mixer & monitor output',
+          bin: '/usr/bin/pavucontrol',
+        },
+        {
+          file: 'power-session.desktop',
+          name: 'Power & Session',
+          exec: 'xfce4-session-logout',
+          icon: 'system-shutdown',
+          comment: 'Shutdown, Restart, or Log Out desktop session',
+          bin: '/usr/bin/xfce4-session-logout',
+        },
       ];
 
       for (const item of launchers) {
@@ -366,11 +577,27 @@ StartupNotify=true
       }
 
       const desktopXmlPath = path.join(xfconfDir, 'xfce4-desktop.xml');
-      if (force || !fs.existsSync(desktopXmlPath)) {
+      if (force || !fs.existsSync(desktopXmlPath) || !fs.readFileSync(desktopXmlPath, 'utf8').includes('backdrop')) {
         fs.writeFileSync(
           desktopXmlPath,
           `<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
+  <property name="backdrop" type="empty">
+    <property name="screen0" type="empty">
+      <property name="monitorVNC-0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.0588"/>
+            <value type="double" value="0.0902"/>
+            <value type="double" value="0.1647"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
   <property name="desktop-icons" type="empty">
     <property name="style" type="int" value="2"/>
     <property name="icon-size" type="uint" value="44"/>
@@ -557,12 +784,17 @@ StartupNotify=true
           '24',
           '-AlwaysShared',
           '-AcceptSetDesktopSize=1',
+          '-CompareFB=1',
+          '-FrameRate=30',
+          '-deferglyphs',
+          '16',
           '-desktop',
           `Moon Studio Debian 12 (${vmId})`,
         ],
         {
           env: {
             ...process.env,
+            ...vmAudioService.getAudioEnv(vmId, slot.homeDir),
             HOME: slot.homeDir,
           },
           detached: true,
@@ -668,15 +900,25 @@ StartupNotify=true
 
     try {
       const safeId = vmAudioService.sanitizeVmId(slot.vmId);
+      const audioEnv = vmAudioService.getAudioEnv(slot.vmId, slot.homeDir);
       const wmLog = fs.openSync(`/tmp/xfce-vnc-${safeId}.log`, 'a');
+      const xdgRuntimeDir = `/tmp/moon-xdg-${safeId}`;
+      try {
+        fs.mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(xdgRuntimeDir, 0o700);
+      } catch {}
       const env: NodeJS.ProcessEnv = {
         ...process.env,
+        ...audioEnv,
         DISPLAY: slot.display,
         HOME: slot.homeDir,
         USER: process.env.USER || 'root',
+        XDG_RUNTIME_DIR: xdgRuntimeDir,
         XDG_SESSION_TYPE: 'x11',
         XDG_CURRENT_DESKTOP: 'XFCE',
         DESKTOP_SESSION: 'xfce',
+        WINEPREFIX: path.join(slot.homeDir, '.wine'),
+        WINEDLLOVERRIDES: 'mscoree,mshtml=',
       };
       delete env.DBUS_SESSION_BUS_ADDRESS;
 

@@ -60,3 +60,41 @@ test('FileTransferService handles Mode 2 (auto-execute script)', async () => {
     fs.unlinkSync('/tmp/test-exec-output.txt');
   }
 });
+
+test('FileTransferService isolates uploads per vmId and creates software icon & Desktop shortcut for .exe', async () => {
+  const vmId = 'test-vm-exe-iso';
+  const vmHome = fileTransferService.getBaseHomeForVm(vmId);
+  try {
+    const resolvedDocs = fileTransferService.resolveTargetDir('Documents', vmId);
+    assert.equal(resolvedDocs, path.join(vmHome, 'Documents'));
+
+    // Mode 2: upload a .exe installer (e.g. RobloxPlayerLauncher.exe) and verify icon + Desktop shortcut
+    const tempExe = '/tmp/RobloxPlayerLauncher-test.exe';
+    fs.writeFileSync(tempExe, Buffer.from('MZ\x90\x00test-pe-stub'));
+
+    const res = await fileTransferService.handleUploadedFile({
+      tempFilePath: tempExe,
+      originalFileName: 'RobloxPlayerLauncher.exe',
+      mode: 'install',
+      vmId,
+    });
+
+    assert.equal(res.appName, 'Roblox');
+    assert.ok(res.appIconUrl);
+    assert.ok(res.appIconUrl.includes('/api/v1/files/icon?'));
+    assert.ok(res.appIconUrl.includes(`vmId=${vmId}`));
+    assert.ok(res.desktopShortcutPath && fs.existsSync(res.desktopShortcutPath));
+
+    const iconFileName = new URLSearchParams(res.appIconUrl.split('?')[1]).get('file') || '';
+    const iconDiskPath = fileTransferService.resolveIconPath(iconFileName, vmId);
+    assert.ok(iconDiskPath && fs.existsSync(iconDiskPath));
+
+    const listing = fileTransferService.listFiles('Downloads', vmId);
+    const listedExe = listing.files.find((f) => f.name === 'RobloxPlayerLauncher.exe');
+    assert.ok(listedExe);
+    assert.equal(listedExe.isExecutable, true);
+    assert.ok(listedExe.appIconUrl?.includes('/api/v1/files/icon?'));
+  } finally {
+    fs.rmSync(vmHome, { recursive: true, force: true });
+  }
+});

@@ -294,7 +294,7 @@ export default function App() {
     }
   };
 
-  const handleCopy = async (field: 'ip' | 'username' | 'password' | 'endpoint' | 'discord', value: string) => {
+  const handleCopy = async (field: 'ip' | 'username' | 'password' | 'endpoint', value: string) => {
     if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
@@ -820,11 +820,11 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Backup Plan: noVNC Web Console, Failover Provider & Discord IP Reset by VPS ID */}
+                {/* Backup Plan: noVNC Web Console & Failover Provider */}
                 <div className="p-3 rounded-lg bg-[#070b14] border border-[#1e2a44] flex flex-wrap items-center justify-between gap-2.5 text-xs">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2 font-semibold text-white">
-                      <span>Phương án dự phòng (noVNC &amp; Discord Reset)</span>
+                      <span>Phương án dự phòng (noVNC &amp; Backup IP)</span>
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1e2a44] text-[#42d6a0]">
                         {data.ipProvider === 'host-egress'
                           ? 'Host Egress Backup'
@@ -837,7 +837,7 @@ export default function App() {
                       {data.ipQuota
                         ? `IP ${data.ipQuota.clientIp}: đang dùng ${data.ipQuota.activeCount}/${data.ipQuota.maxMachines} máy ảo riêng (chỉ dùng 1 máy cho tới khi xóa). `
                         : ''}
-                      Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS) hoặc dùng Discord:
+                      Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS) hoặc đổi sang IP dự phòng:
                     </p>
                   </div>
 
@@ -848,26 +848,6 @@ export default function App() {
                     >
                       Mở noVNC (.html)
                     </a>
-                    <code className="px-2.5 py-1.5 rounded bg-[#0d1424] border border-[#1e2a44] text-[#42d6a0] font-mono text-[11px]">
-                      /reset-ip vps_id:{data.vmId}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy('discord', `/reset-ip vps_id:${data.vmId}`)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1e2a44] hover:bg-[#2a3b60] text-white text-[11px] font-medium transition-colors cursor-pointer"
-                    >
-                      {copiedField === 'discord' ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-[#42d6a0]" />
-                          <span>Đã chép lệnh</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>Chép lệnh Discord</span>
-                        </>
-                      )}
-                    </button>
                     <button
                       type="button"
                       disabled={isReloadingIp || actionLoading}

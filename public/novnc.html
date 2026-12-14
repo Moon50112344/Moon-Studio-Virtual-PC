@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="vi">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,17 +7,16 @@
     <style>
       :root {
         --novnc-bg: #313131;
-        --novnc-bg-wave: #3d3d3d;
-        --novnc-bar-bg: rgba(110, 132, 163, 0.92);
-        --novnc-bar-hover: rgba(133, 157, 190, 0.96);
-        --novnc-panel-bg: rgba(45, 48, 56, 0.96);
+        --novnc-bar-bg: rgba(94, 118, 152, 0.94);
+        --novnc-panel-bg: rgba(34, 38, 48, 0.97);
         --novnc-border: rgba(255, 255, 255, 0.16);
         --novnc-text: #f8fafc;
         --novnc-muted: #cbd5e1;
-        --novnc-accent: #4c6c99;
         --novnc-ok: #42d6a0;
         --novnc-warn: #fbbf24;
         --novnc-err: #f87171;
+        --hub-btn-size: 36px;
+        --bubble-size: 48px;
       }
 
       * {
@@ -37,7 +36,6 @@
         -webkit-font-smoothing: antialiased;
       }
 
-      /* Fullscreen canvas stage */
       #noVNC_container {
         position: relative;
         width: 100%;
@@ -46,7 +44,7 @@
         overflow: hidden;
       }
 
-      /* Classic noVNC wave + connect screen (matches official vnc.html aesthetic) */
+      /* Classic noVNC Splash Connect Screen */
       #noVNC_connect_dlg {
         position: absolute;
         inset: 0;
@@ -115,10 +113,6 @@
         filter: brightness(1.08);
       }
 
-      .novnc-connect-btn:active {
-        transform: translateY(1px);
-      }
-
       .novnc-connect-sub {
         position: relative;
         z-index: 2;
@@ -128,18 +122,18 @@
         text-align: center;
       }
 
-      /* Top status toast (auto-hides after 10s when requested) */
+      /* Top status toast (10s on connect) */
       #noVNC_status {
         position: fixed;
         top: 10px;
         left: 50%;
         transform: translateX(-50%);
         z-index: 40;
-        padding: 5px 12px;
-        border-radius: 7px;
-        background: rgba(20, 22, 28, 0.9);
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        font-size: 11.5px;
+        padding: 6px 14px;
+        border-radius: 8px;
+        background: rgba(20, 22, 28, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        font-size: 12px;
         font-weight: 600;
         color: #f8fafc;
         pointer-events: none;
@@ -166,10 +160,10 @@
         color: var(--novnc-err);
       }
 
-      /* Web Audio playback permission prompt */
+      /* Web Audio Permission Prompt */
       #audio-permission-bar {
         position: fixed;
-        top: 44px;
+        top: 46px;
         left: 50%;
         transform: translateX(-50%);
         z-index: 46;
@@ -178,18 +172,37 @@
         flex-wrap: wrap;
         justify-content: center;
         gap: 8px;
-        padding: 7px 12px;
-        background: rgba(15, 23, 42, 0.94);
+        padding: 8px 14px;
+        background: rgba(15, 23, 42, 0.95);
         border: 1px solid rgba(96, 165, 250, 0.45);
-        border-radius: 8px;
+        border-radius: 9px;
         color: #e2e8f0;
-        font-size: 11.5px;
-        max-width: min(92vw, 540px);
+        font-size: 12px;
+        max-width: min(92vw, 580px);
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
         backdrop-filter: blur(8px);
       }
 
-      /* Quota warning banner if 1-VM limit is hit */
+      /* Shared Session Guest Warning Banner */
+      #share-guest-banner {
+        position: fixed;
+        bottom: 12px;
+        right: 12px;
+        z-index: 44;
+        display: none;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        background: rgba(69, 26, 3, 0.94);
+        border: 1px solid rgba(251, 191, 36, 0.55);
+        border-radius: 8px;
+        color: #fde68a;
+        font-size: 11.5px;
+        max-width: min(88vw, 440px);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      }
+
+      /* Quota Banner */
       #quota-banner {
         position: fixed;
         bottom: 14px;
@@ -209,7 +222,7 @@
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
       }
 
-      /* Compact Left floating noVNC Control Bar */
+      /* Enlarged Left Floating noVNC Control Bar */
       #noVNC_control_bar_anchor {
         position: fixed;
         left: 0;
@@ -224,13 +237,13 @@
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 4px;
-        padding: 5px 3px;
+        gap: 6px;
+        padding: 8px 6px;
         background: var(--novnc-bar-bg);
         border: 1px solid rgba(255, 255, 255, 0.28);
         border-left: none;
-        border-radius: 0 8px 8px 0;
-        box-shadow: 2px 4px 14px rgba(0, 0, 0, 0.45);
+        border-radius: 0 11px 11px 0;
+        box-shadow: 3px 6px 18px rgba(0, 0, 0, 0.5);
         backdrop-filter: blur(8px);
       }
 
@@ -239,36 +252,40 @@
       }
 
       .novnc-mini-brand {
-        font-size: 9px;
+        font-size: 11px;
         font-weight: 900;
-        line-height: 0.92;
+        line-height: 0.95;
         text-align: center;
         letter-spacing: -0.04em;
-        padding: 2px 1px 3px;
+        padding: 3px 2px 5px;
         cursor: pointer;
         user-select: none;
+        border: none;
+        background: transparent;
         text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.8);
       }
 
       .rail-btn {
-        width: 28px;
-        height: 26px;
+        width: var(--hub-btn-size);
+        height: var(--hub-btn-size);
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        border-radius: 5px;
-        border: 1px solid rgba(255, 255, 255, 0.24);
+        border-radius: 7px;
+        border: 1px solid rgba(255, 255, 255, 0.26);
         background: rgba(255, 255, 255, 0.14);
         color: #ffffff;
-        font-size: 10px;
-        font-weight: 700;
         cursor: pointer;
-        transition: background-color 0.12s ease;
+        transition: background-color 0.12s ease, transform 0.08s ease;
         padding: 0;
       }
 
       .rail-btn:hover {
         background: rgba(255, 255, 255, 0.28);
+      }
+
+      .rail-btn:active {
+        transform: scale(0.96);
       }
 
       .rail-btn.active {
@@ -281,16 +298,9 @@
         border-color: #fde68a;
       }
 
-      .rail-label-mini {
-        font-size: 8.5px;
-        line-height: 1;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-      }
-
       .rail-btn svg {
-        width: 14px;
-        height: 14px;
+        width: calc(var(--hub-btn-size) * 0.52);
+        height: calc(var(--hub-btn-size) * 0.52);
         stroke: currentColor;
         fill: none;
         stroke-width: 2;
@@ -298,21 +308,131 @@
         stroke-linejoin: round;
       }
 
-      /* Flyout drawer panels next to left control rail */
+      #noVNC_control_bar.bubble-hidden {
+        display: none;
+      }
+
+      /* Draggable Floating Bubble HUD */
+      #novnc-bubble-btn {
+        position: fixed;
+        left: 14px;
+        top: 84px;
+        width: var(--bubble-size);
+        height: var(--bubble-size);
+        border-radius: 9999px;
+        border: 2px solid rgba(147, 197, 253, 0.72);
+        background: rgba(30, 58, 138, 0.88);
+        color: #ffffff;
+        box-shadow: 0 8px 26px rgba(0, 0, 0, 0.62);
+        backdrop-filter: blur(10px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        cursor: grab;
+        touch-action: none;
+        user-select: none;
+        z-index: 54;
+        padding: 0;
+      }
+
+      #novnc-bubble-btn.visible {
+        display: inline-flex;
+      }
+
+      #novnc-bubble-btn:active {
+        cursor: grabbing;
+      }
+
+      #novnc-bubble-btn svg {
+        width: calc(var(--bubble-size) * 0.48);
+        height: calc(var(--bubble-size) * 0.48);
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      #novnc-bubble-menu {
+        position: fixed;
+        z-index: 55;
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        width: 236px;
+        max-width: calc(100vw - 24px);
+        padding: 10px;
+        border-radius: 12px;
+        background: var(--novnc-panel-bg);
+        border: 1px solid var(--novnc-border);
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.68);
+        backdrop-filter: blur(10px);
+      }
+
+      #novnc-bubble-menu.open {
+        display: flex;
+      }
+
+      .bubble-menu-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      .hud-slider-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .hud-step-btn {
+        min-width: 32px;
+        height: 28px;
+        padding: 0 6px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
+        font-size: 11px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      .hud-step-btn:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+
+      .hud-range {
+        flex: 1;
+        min-width: 0;
+        accent-color: #3b82f6;
+        cursor: pointer;
+      }
+
+      .hud-val-badge {
+        min-width: 40px;
+        text-align: right;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        font-weight: 700;
+        color: #93c5fd;
+      }
+
+      /* Flyout Drawers */
       .novnc-flyout {
         display: none;
         flex-direction: column;
         gap: 10px;
-        margin-left: 8px;
+        margin-left: 10px;
         padding: 14px;
-        width: 316px;
-        max-width: calc(100vw - 56px);
-        max-height: 82vh;
+        width: 356px;
+        max-width: calc(100vw - 66px);
+        max-height: 86vh;
         overflow-y: auto;
         background: var(--novnc-panel-bg);
         border: 1px solid var(--novnc-border);
-        border-radius: 10px;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+        border-radius: 12px;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
         color: var(--novnc-text);
         font-size: 12px;
       }
@@ -325,22 +445,39 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        font-size: 13px;
+        font-size: 13.5px;
         font-weight: 700;
         padding-bottom: 8px;
         border-bottom: 1px solid var(--novnc-border);
       }
 
-      .keys-grid {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 6px;
+      .icon-close-btn {
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(255, 255, 255, 0.08);
+        color: #f8fafc;
+        cursor: pointer;
       }
 
-      .keys-grid-4 {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 6px;
+      .icon-close-btn:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+
+      .svg-ic {
+        width: 14px;
+        height: 14px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex-shrink: 0;
       }
 
       .keys-grid-wide {
@@ -349,38 +486,10 @@
         gap: 6px;
       }
 
-      .panel-textarea {
-        width: 100%;
-        min-height: 84px;
-        resize: vertical;
-        padding: 8px 10px;
-        border-radius: 6px;
-        border: 1px solid rgba(255, 255, 255, 0.22);
-        background: rgba(15, 18, 25, 0.92);
-        color: #f8fafc;
-        font-family: inherit;
-        font-size: 12px;
-        line-height: 1.45;
-        outline: none;
-      }
-
-      .panel-textarea:focus {
-        border-color: #60a5fa;
-      }
-
-      .checkbox-row {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        font-size: 11px;
-        color: var(--novnc-muted);
-        cursor: pointer;
-        user-select: none;
-      }
-
-      .checkbox-row input {
-        margin: 0;
-        accent-color: #3b82f6;
+      .keys-grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
       }
 
       .panel-btn {
@@ -389,8 +498,8 @@
         justify-content: center;
         gap: 6px;
         min-width: 0;
-        padding: 7px 9px;
-        border-radius: 6px;
+        padding: 7px 10px;
+        border-radius: 7px;
         border: 1px solid rgba(255, 255, 255, 0.16);
         background: rgba(255, 255, 255, 0.08);
         color: #f8fafc;
@@ -398,17 +507,17 @@
         font-weight: 600;
         cursor: pointer;
         text-decoration: none;
-        white-space: nowrap;
-      }
-
-      .novnc-flyout .panel-btn {
-        white-space: normal;
-        text-align: center;
         line-height: 1.25;
+        text-align: center;
       }
 
       .panel-btn:hover:not(:disabled) {
         background: rgba(255, 255, 255, 0.16);
+      }
+
+      .panel-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
       }
 
       .panel-btn.active {
@@ -423,6 +532,15 @@
 
       .panel-btn-primary:hover:not(:disabled) {
         background: #2563eb;
+      }
+
+      .panel-btn-warn {
+        background: #d97706;
+        border-color: #f59e0b;
+      }
+
+      .panel-btn-warn:hover:not(:disabled) {
+        background: #b45309;
       }
 
       .panel-btn-danger {
@@ -441,7 +559,7 @@
         padding: 7px 10px;
         border-radius: 6px;
         border: 1px solid rgba(255, 255, 255, 0.18);
-        background: rgba(15, 18, 25, 0.9);
+        background: rgba(15, 18, 25, 0.92);
         color: #f8fafc;
         font-size: 12px;
         outline: none;
@@ -455,7 +573,7 @@
       .field-group {
         display: flex;
         flex-direction: column;
-        gap: 5px;
+        gap: 6px;
       }
 
       .field-label {
@@ -466,13 +584,72 @@
 
       .meta-box {
         padding: 8px 10px;
-        border-radius: 6px;
+        border-radius: 7px;
         background: rgba(0, 0, 0, 0.28);
         border: 1px solid rgba(255, 255, 255, 0.1);
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 11px;
         line-height: 1.5;
         color: #cbd5e1;
+      }
+
+      .warning-box {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 9px 10px;
+        border-radius: 8px;
+        background: rgba(245, 158, 11, 0.14);
+        border: 1px solid rgba(251, 191, 36, 0.42);
+        color: #fde68a;
+        font-size: 11.5px;
+        line-height: 1.45;
+      }
+
+      .upload-result-card {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px;
+        border-radius: 8px;
+        background: rgba(16, 185, 129, 0.12);
+        border: 1px solid rgba(52, 211, 153, 0.4);
+        font-size: 11.5px;
+      }
+
+      .upload-app-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .upload-app-icon {
+        width: 40px;
+        height: 40px;
+        border-radius: 8px;
+        background: rgba(0, 0, 0, 0.4);
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        object-fit: contain;
+        flex-shrink: 0;
+      }
+
+      .file-mini-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 180px;
+        overflow-y: auto;
+      }
+
+      .file-mini-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.1);
       }
 
       /* Remote display surfaces */
@@ -508,7 +685,6 @@
         outline: none;
       }
 
-      /* Password prompt modal */
       #vnc-auth-panel {
         position: fixed;
         top: 50%;
@@ -527,7 +703,7 @@
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
       }
 
-      /* Integrated Cloud Web Shell overlay */
+      /* Fallback Web Shell overlay (only when VNC & QMP unavailable) */
       #native-shell-panel {
         position: absolute;
         inset: 0;
@@ -535,7 +711,7 @@
         display: none;
         flex-direction: column;
         gap: 12px;
-        padding: 54px 20px 20px 64px;
+        padding: 54px 20px 20px 68px;
         background: #090e1a;
       }
 
@@ -576,7 +752,7 @@
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       }
 
-      /* Offscreen mobile/desktop IME proxy for "Local Keyboard" mode */
+      /* Hidden mobile/desktop IME proxy for Local Keyboard */
       #local-ime-proxy {
         position: fixed;
         left: 0;
@@ -596,14 +772,14 @@
         z-index: 4;
       }
 
-      /* Full PC/Laptop On-Screen Web Virtual Keyboard (F1..F12, Delete, Enter, Arrows) */
+      /* Full PC/Laptop Web Virtual Keyboard (F1-F12, Win+Key, Scroll, Arrows) */
       #web-virtual-keyboard {
         position: fixed;
         left: 50%;
         bottom: 10px;
         transform: translateX(-50%);
         z-index: 55;
-        width: min(96vw, 880px);
+        width: min(96vw, 890px);
         max-width: calc(100vw - 16px);
         display: none;
         flex-direction: column;
@@ -627,7 +803,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding-bottom: 4px;
+        padding-bottom: 5px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.12);
       }
 
@@ -659,7 +835,7 @@
 
       .vkbd-key {
         flex: 1 1 0;
-        height: 31px;
+        height: 32px;
         padding: 0 4px;
         border-radius: 5px;
         border: 1px solid rgba(255, 255, 255, 0.18);
@@ -671,6 +847,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
+        gap: 3px;
         white-space: nowrap;
         transition: background-color 0.1s ease, transform 0.06s ease;
       }
@@ -681,6 +858,17 @@
 
       .vkbd-key:active {
         transform: translateY(1px);
+      }
+
+      .vkbd-key svg {
+        width: 13px;
+        height: 13px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex-shrink: 0;
       }
 
       .vkbd-key.kind-fn {
@@ -716,18 +904,23 @@
       @media (max-width: 640px) {
         #noVNC_control_bar {
           gap: 3px;
-          padding: 4px 2px;
+          padding: 5px 4px;
         }
-        .rail-btn {
-          width: 25px;
-          height: 24px;
+        .novnc-flyout {
+          width: calc(100vw - 50px);
+          max-width: calc(100vw - 50px);
+          max-height: 76vh;
+          margin-left: 6px;
+          padding: 10px;
+          gap: 8px;
         }
-        .rail-btn svg {
-          width: 13px;
-          height: 13px;
+        #noVNC_control_bar_anchor.bubble-active .novnc-flyout {
+          width: calc(100vw - 24px);
+          max-width: calc(100vw - 24px);
+          margin-left: 12px;
         }
         #web-virtual-keyboard {
-          left: 34px;
+          left: 44px;
           right: 4px;
           bottom: 6px;
           transform: none;
@@ -740,9 +933,9 @@
           gap: 2px;
         }
         .vkbd-key {
-          height: 27px;
+          height: 28px;
           min-width: 0;
-          padding: 0 1px;
+          padding: 0 2px;
           font-size: 9px;
         }
         .vkbd-key.kind-fn {
@@ -753,12 +946,17 @@
   </head>
   <body>
     <div id="noVNC_container">
-      <!-- Top status bar -->
+      <!-- Top Status Toast -->
       <div id="noVNC_status" class="warn">noVNC Ready — Detecting VM...</div>
 
-      <!-- Browser Web Audio Permission Prompt -->
+      <!-- Browser Web Audio Permission Prompt (SVG icon) -->
       <div id="audio-permission-bar" role="dialog" aria-label="Cho phép phát âm thanh">
-        <span>🔊 Web xin quyền phát tiếng từ máy ảo này</span>
+        <svg class="svg-ic" style="color: #60a5fa; width: 16px; height: 16px" viewBox="0 0 24 24">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+        </svg>
+        <span>Web xin quyền phát tiếng từ máy ảo này</span>
         <button type="button" id="btn-audio-allow" class="panel-btn panel-btn-primary" style="padding: 4px 10px; font-size: 11px">
           Cho phép phát tiếng
         </button>
@@ -767,60 +965,81 @@
         </button>
       </div>
 
-      <!-- Classic noVNC Connect Screen -->
+      <!-- Guest Shared Session Banner -->
+      <div id="share-guest-banner" role="status">
+        <svg class="svg-ic" style="color: #fbbf24; width: 16px; height: 16px" viewBox="0 0 24 24">
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+          <line x1="12" y1="9" x2="12" y2="13" />
+          <line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+        <span id="share-guest-text">Đang truy cập qua liên kết chia sẻ — thao tác trực tiếp lên máy của chủ sở hữu.</span>
+      </div>
+
+      <!-- Classic noVNC Connect Splash -->
       <div id="noVNC_connect_dlg">
         <div class="novnc-logo-wordmark">
           <span class="novnc-logo-no">no</span><span class="novnc-logo-vnc">VNC</span>
         </div>
         <button type="button" id="noVNC_connect_button" class="novnc-connect-btn">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="svg-ic" style="width: 18px; height: 18px" viewBox="0 0 24 24">
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </svg>
-          Connect
+          <span>Connect</span>
         </button>
         <div id="noVNC_connect_subtitle" class="novnc-connect-sub">
           Client IP: Detecting... · Quota: 0/1 VM per IP
         </div>
       </div>
 
-      <!-- Compact Left Floating noVNC Control Bar (Clicking logo keeps ONLY Local Keyboard, PC Keyboard, Right-Click & Settings) -->
+      <!-- Enlarged Left Floating HUD Rail (Collapse leaves STRICTLY 4 buttons: Local Kbd, PC Kbd, Right-Click, Settings) -->
       <div id="noVNC_control_bar_anchor">
         <aside id="noVNC_control_bar" aria-label="noVNC Control Bar">
-          <div
+          <button
+            type="button"
             id="btn-toggle-bar"
             class="novnc-mini-brand"
-            title="Nhấn vào logo để thu gọn / mở rộng thanh công cụ"
+            title="Nhấn vào logo để thu gọn (chừa 4 nút cốt lõi) hoặc mở rộng"
+            aria-label="Thu gọn hoặc mở rộng thanh điều khiển noVNC"
           >
             <span class="novnc-logo-no">no</span><br /><span class="novnc-logo-vnc">VNC</span>
-          </div>
+          </button>
 
+          <!-- Core 1: Local Keyboard (IME) -->
           <button
             type="button"
             id="btn-rail-local-kbd"
             class="rail-btn"
-            title="1. Máy tính cục bộ (Local Keyboard — chạm bất kỳ đâu để hiện bàn phím thiết bị)"
+            title="Phím cục bộ (chạm bất kỳ đâu để hiện bàn phím thiết bị)"
             aria-label="Phím cục bộ"
           >
-            <span class="rail-label-mini">IME</span>
+            <svg viewBox="0 0 24 24">
+              <rect x="6" y="2" width="12" height="20" rx="2" />
+              <line x1="12" y1="18" x2="12.01" y2="18" />
+            </svg>
           </button>
 
+          <!-- Core 2: PC Virtual Keyboard -->
           <button
             type="button"
             id="btn-rail-web-kbd"
             class="rail-btn"
-            title="2. Máy tính PC (Bàn phím ảo PC F1–F12)"
-            aria-label="Phím PC"
+            title="Phím PC ảo (F1-F12, Win+R, Cuộn)"
+            aria-label="Phím PC ảo"
           >
-            <span class="rail-label-mini">PC</span>
+            <svg viewBox="0 0 24 24">
+              <rect x="2" y="5" width="20" height="14" rx="2" />
+              <path d="M6 9h2M10 9h2M14 9h2M18 9h0M6 13h2M10 13h4M16 13h2M8 16h8" />
+            </svg>
           </button>
 
+          <!-- Core 3: Right-Click -->
           <button
             type="button"
             id="btn-rail-rclick"
             class="rail-btn"
-            title="Nút chuột phải (Right-Click Mode)"
-            aria-label="Nút chuột phải"
+            title="Chuột phải (Right-Click)"
+            aria-label="Chuột phải"
           >
             <svg viewBox="0 0 24 24">
               <rect x="6" y="2" width="12" height="20" rx="6" />
@@ -829,11 +1048,12 @@
             </svg>
           </button>
 
+          <!-- Core 4: Settings -->
           <button
             type="button"
             id="btn-panel-settings"
             class="rail-btn"
-            title="Setting — Cài đặt, Âm thanh & Máy ảo"
+            title="Settings — Âm thanh, Hiệu năng, Máy ảo"
             aria-label="Settings"
           >
             <svg viewBox="0 0 24 24">
@@ -842,79 +1062,72 @@
             </svg>
           </button>
 
+          <!-- Extra 1: Upload & Auto-Install (.exe) -->
           <button
             type="button"
-            id="btn-panel-keys"
+            id="btn-panel-upload"
             class="rail-btn novnc-rail-extra"
-            title="System Hotkeys (F2, F3, F4, Ctrl+Shift+Esc, Ctrl+Alt+Del)"
+            title="Upload tệp vào đường dẫn hoặc Tự động cài .exe"
+            aria-label="Upload & Cài tệp"
           >
             <svg viewBox="0 0 24 24">
-              <rect x="2" y="5" width="20" height="14" rx="2" />
-              <path d="M6 9h2M10 9h2M14 9h2M18 9h0M6 13h2M10 13h6M18 13h0M8 16h8" />
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
             </svg>
           </button>
 
+          <!-- Extra 2: Share Session -->
           <button
             type="button"
-            id="btn-rail-enter"
+            id="btn-panel-share"
             class="rail-btn novnc-rail-extra"
-            title="Send Enter Key (↵)"
-            aria-label="Send Enter Key"
-          >
-            ↵
-          </button>
-
-          <button
-            type="button"
-            id="btn-rail-backspace"
-            class="rail-btn novnc-rail-extra"
-            title="Xóa / Backspace (⌫)"
-            aria-label="Backspace Delete Key"
-          >
-            ⌫
-          </button>
-
-          <button
-            type="button"
-            id="btn-panel-clipboard"
-            class="rail-btn novnc-rail-extra"
-            title="Paste, Type Text &amp; Local Keyboard"
-            aria-label="Type Text and Clipboard"
+            title="Chia sẻ phiên điều khiển (kèm cảnh báo bảo mật)"
+            aria-label="Chia sẻ phiên"
           >
             <svg viewBox="0 0 24 24">
-              <rect x="9" y="2" width="6" height="4" rx="1" />
-              <path d="M9 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3" />
+              <circle cx="18" cy="5" r="3" />
+              <circle cx="6" cy="12" r="3" />
+              <circle cx="18" cy="19" r="3" />
+              <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+              <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
             </svg>
           </button>
 
+          <!-- Extra 3: Fullscreen -->
           <button
             type="button"
             id="btn-fullscreen"
             class="rail-btn novnc-rail-extra"
-            title="Phóng to toàn màn hình (Fullscreen)"
+            title="Phóng to toàn màn hình"
+            aria-label="Toàn màn hình"
           >
             <svg viewBox="0 0 24 24">
               <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
             </svg>
           </button>
 
+          <!-- Extra 4: Toggle Floating Bubble Mode -->
           <button
             type="button"
-            id="btn-toggle-shell"
+            id="btn-rail-to-bubble"
             class="rail-btn novnc-rail-extra"
-            title="Toggle Cloud Host Shell"
+            title="Thu thành nút Bong bóng nổi (kéo di chuyển mọi nơi)"
+            aria-label="Chuyển sang nút bong bóng nổi"
           >
             <svg viewBox="0 0 24 24">
-              <polyline points="4 17 10 11 4 5" />
-              <line x1="12" y1="19" x2="20" y2="19" />
+              <circle cx="12" cy="12" r="8" />
+              <circle cx="12" cy="12" r="2.5" />
             </svg>
           </button>
 
+          <!-- Extra 5: Disconnect -->
           <button
             type="button"
             id="btn-disconnect"
             class="rail-btn novnc-rail-extra"
-            title="Disconnect Session"
+            title="Ngắt kết nối phiên"
+            aria-label="Ngắt kết nối"
           >
             <svg viewBox="0 0 24 24">
               <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
@@ -923,140 +1136,154 @@
           </button>
         </aside>
 
-        <!-- Extra Keys & System Shortcuts Panel (Enter, Arrows, F2, F3, F4, Ctrl+Shift+Esc, etc.) -->
-        <div id="flyout-keys" class="novnc-flyout" role="dialog" aria-label="System Keys">
+        <!-- Flyout: Upload & Auto-Install (.exe / folder) -->
+        <div id="flyout-upload" class="novnc-flyout" role="dialog" aria-label="Upload và Tự động cài phần mềm">
           <div class="flyout-title">
-            <span>Keyboard &amp; Mouse Controls</span>
-            <button type="button" class="panel-btn" data-close-flyout style="padding: 3px 8px">×</button>
+            <span>Upload tệp &amp; Cài phần mềm (.exe)</span>
+            <button type="button" class="icon-close-btn" data-close-flyout aria-label="Đóng cửa sổ upload">
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="keys-grid-wide">
+            <button type="button" id="btn-upload-mode-folder" class="panel-btn active">
+              1. Lưu vào đường dẫn
+            </button>
+            <button type="button" id="btn-upload-mode-install" class="panel-btn">
+              2. Tự cài (.exe/.deb)
+            </button>
+          </div>
+
+          <div id="upload-folder-controls" class="field-group">
+            <label for="input-upload-dir" class="field-label">Đường dẫn lưu tệp trên máy ảo</label>
+            <div class="keys-grid-3">
+              <button type="button" class="panel-btn upload-dir-preset active" data-dir="Desktop">Desktop</button>
+              <button type="button" class="panel-btn upload-dir-preset" data-dir="Downloads">Downloads</button>
+              <button type="button" class="panel-btn upload-dir-preset" data-dir="Documents">Documents</button>
+            </div>
+            <input
+              type="text"
+              id="input-upload-dir"
+              class="panel-input"
+              value="Desktop"
+              placeholder="Desktop, Downloads, Documents hoặc đường dẫn con..."
+            />
+          </div>
+
+          <div id="upload-install-hint" class="warning-box" style="display: none; background: rgba(59, 130, 246, 0.14); border-color: rgba(96, 165, 250, 0.42); color: #dbeafe">
+            <svg class="svg-ic" style="color: #60a5fa; margin-top: 1px" viewBox="0 0 24 24">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </svg>
+            <span>Chế độ 2 tự trích xuất icon phần mềm, tạo shortcut Desktop và chạy .exe (Wine) hoặc .deb/.AppImage/.sh ngay.</span>
           </div>
 
           <div class="field-group">
-            <span class="field-label">2 Keyboard Types (Chọn loại phím)</span>
-            <div class="keys-grid-wide">
-              <button type="button" id="btn-mode-local-kbd" class="panel-btn">
-                1. Phím cục bộ
-              </button>
-              <button type="button" id="btn-mode-web-kbd" class="panel-btn">
-                2. Phím web (PC F1–F12)
-              </button>
-            </div>
+            <label for="input-upload-file" class="field-label">Chọn tệp từ thiết bị</label>
+            <input type="file" id="input-upload-file" class="panel-input" />
           </div>
 
-          <div class="field-group">
-            <span class="field-label">Mouse, Enter &amp; Delete</span>
-            <div class="keys-grid">
-              <button type="button" id="btn-flyout-rclick" class="panel-btn" title="Tap screen to Right-Click">
-                Chuột phải
-              </button>
-              <button type="button" id="btn-enter" class="panel-btn panel-btn-primary" title="Enter / Return (↵)">
-                Enter ↵
-              </button>
-              <button type="button" id="btn-backspace" class="panel-btn panel-btn-danger" title="Backspace / Xóa">
-                Xóa (⌫)
-              </button>
-              <button type="button" id="btn-del" class="panel-btn panel-btn-danger" title="Delete Key">
-                Del (Xóa)
-              </button>
-              <button type="button" id="btn-space" class="panel-btn" title="Spacebar">Space</button>
-              <button type="button" id="btn-esc" class="panel-btn">Esc</button>
-            </div>
-            <div class="keys-grid-4">
-              <button type="button" id="btn-arrow-left" class="panel-btn" aria-label="Arrow Left">←</button>
-              <button type="button" id="btn-arrow-up" class="panel-btn" aria-label="Arrow Up">↑</button>
-              <button type="button" id="btn-arrow-down" class="panel-btn" aria-label="Arrow Down">↓</button>
-              <button type="button" id="btn-arrow-right" class="panel-btn" aria-label="Arrow Right">→</button>
-            </div>
-          </div>
-
-          <div class="field-group">
-            <span class="field-label">Function Keys (XFCE4 Launchers)</span>
-            <div class="keys-grid-4">
-              <button type="button" id="btn-f1" class="panel-btn" title="F1 — Help">F1</button>
-              <button type="button" id="btn-f2" class="panel-btn" title="F2 — Quick Run Launcher">F2</button>
-              <button type="button" id="btn-f3" class="panel-btn" title="F3 — All Applications Finder">F3</button>
-              <button type="button" id="btn-f4" class="panel-btn" title="F4 — System Terminal">F4</button>
-            </div>
-          </div>
-
-          <div class="field-group">
-            <span class="field-label">System Shortcuts</span>
-            <div class="keys-grid-wide">
-              <button type="button" id="btn-cse" class="panel-btn panel-btn-primary" title="Open Task Manager">
-                Ctrl+Shift+Esc
-              </button>
-              <button type="button" id="btn-cad" class="panel-btn">Ctrl+Alt+Del</button>
-              <button type="button" id="btn-alt-f4" class="panel-btn">Alt+F4</button>
-              <button type="button" id="btn-win" class="panel-btn">Win / Menu</button>
-              <button type="button" id="btn-tab" class="panel-btn">Tab</button>
-              <button type="button" id="btn-ctrl-v" class="panel-btn">Ctrl+V (Paste)</button>
-            </div>
-          </div>
-
-          <div class="field-group">
-            <span class="field-label">Sticky Modifiers</span>
-            <div class="keys-grid">
-              <button type="button" id="btn-sticky-ctrl" class="panel-btn">Ctrl</button>
-              <button type="button" id="btn-sticky-alt" class="panel-btn">Alt</button>
-              <button type="button" id="btn-sticky-shift" class="panel-btn">Shift</button>
-            </div>
-          </div>
-
-          <button type="button" id="btn-open-send-text" class="panel-btn">
-            Type Text &amp; Paste ↗
+          <button type="button" id="btn-upload-submit" class="panel-btn panel-btn-primary">
+            <svg class="svg-ic" viewBox="0 0 24 24">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span id="upload-submit-label">Tải tệp vào đường dẫn</span>
           </button>
-        </div>
 
-        <!-- Clipboard / Send Text Flyout -->
-        <div id="flyout-clipboard" class="novnc-flyout" role="dialog" aria-label="Clipboard">
-          <div class="flyout-title">
-            <span>Type Text &amp; Paste</span>
-            <button type="button" class="panel-btn" data-close-flyout style="padding: 3px 8px">×</button>
+          <div id="upload-result-card" class="upload-result-card">
+            <div class="upload-app-header">
+              <img id="upload-app-icon" class="upload-app-icon" alt="Software Icon" style="display: none" />
+              <div style="min-width: 0; flex: 1">
+                <div id="upload-result-title" style="font-weight: 700; color: #6ee7b7"></div>
+                <div id="upload-result-meta" style="font-size: 10.5px; color: #cbd5e1; word-break: break-all"></div>
+              </div>
+            </div>
+            <div id="upload-result-output" class="meta-box" style="max-height: 90px; overflow-y: auto"></div>
           </div>
+
           <div class="field-group">
-            <label for="input-send-text" class="field-label">Type or paste multi-line text to VM</label>
-            <textarea
-              id="input-send-text"
-              class="panel-textarea"
-              rows="4"
-              placeholder="Type text... Press Enter to send + newline on VM (Shift+Enter for newline here)."
-            ></textarea>
-            <div id="clipboard-preview-note" style="font-size: 11px; color: #94a3b8; display: none"></div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="chk-enter-sends" checked />
-              <span>Enter sends text + ↵ newline to VM (Shift+Enter = newline in box)</span>
-            </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="chk-tap-local-kbd" checked />
-              <span>Bấm Paste tự bật phím cục bộ (chạm bất kỳ đâu hiện bàn phím)</span>
-            </label>
-            <div class="keys-grid-wide">
-              <button type="button" id="btn-send-enter" class="panel-btn panel-btn-primary">
-                Send + Enter ↵
+            <div style="display: flex; align-items: center; justify-content: space-between">
+              <span class="field-label">Tệp trong thư mục hiện tại</span>
+              <button type="button" id="btn-upload-refresh" class="panel-btn" style="padding: 3px 8px; font-size: 11px">
+                Làm mới
               </button>
-              <button type="button" id="btn-send-text" class="panel-btn">
-                Send Text
-              </button>
-              <button type="button" id="btn-clip-enter" class="panel-btn">
-                Enter ↵ Only
-              </button>
-              <button type="button" id="btn-clip-backspace" class="panel-btn panel-btn-danger">
-                Xóa ⌫
-              </button>
-              <button type="button" id="btn-paste-clipboard" class="panel-btn panel-btn-primary">
-                Paste (Ctrl+V)
-              </button>
-              <button type="button" id="btn-clip-local-kbd" class="panel-btn">
-                Phím cục bộ
-              </button>
+            </div>
+            <div id="upload-file-list" class="file-mini-list">
+              <div style="font-size: 11px; color: #94a3b8">Đang tải danh sách tệp...</div>
             </div>
           </div>
         </div>
 
-        <!-- Settings, VM Selector & IP Quota Flyout -->
+        <!-- Flyout: Session Sharing With Explicit Security Warning -->
+        <div id="flyout-share" class="novnc-flyout" role="dialog" aria-label="Chia sẻ phiên điều khiển">
+          <div class="flyout-title">
+            <span>Chia sẻ phiên điều khiển</span>
+            <button type="button" class="icon-close-btn" data-close-flyout aria-label="Đóng cửa sổ chia sẻ">
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+
+          <div id="share-warning-box" class="warning-box">
+            <svg class="svg-ic" style="color: #fbbf24; margin-top: 2px" viewBox="0 0 24 24">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            <span>
+              <strong>Cảnh báo bảo mật:</strong> Bất kỳ ai có liên kết chia sẻ này đều có thể xem màn hình, dùng bàn phím, chuột, nghe âm thanh và tải tệp lên máy ảo của bạn. Chỉ gửi cho người đáng tin cậy và bấm thu hồi ngay khi xong.
+            </span>
+          </div>
+
+          <div id="share-owner-controls" class="field-group">
+            <button type="button" id="btn-share-create" class="panel-btn panel-btn-warn">
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+              <span>Tạo liên kết chia sẻ mới</span>
+            </button>
+
+            <div class="field-group">
+              <label for="input-share-url" class="field-label">Liên kết chia sẻ phiên</label>
+              <input
+                type="text"
+                id="input-share-url"
+                class="panel-input"
+                readonly
+                placeholder="Chưa có liên kết chia sẻ đang hoạt động..."
+              />
+            </div>
+
+            <div class="keys-grid-wide">
+              <button type="button" id="btn-share-copy" class="panel-btn panel-btn-primary" disabled>
+                Sao chép link
+              </button>
+              <button type="button" id="btn-share-revoke" class="panel-btn panel-btn-danger" disabled>
+                Thu hồi liên kết
+              </button>
+            </div>
+          </div>
+
+          <div id="share-status-note" class="meta-box">Trạng thái: Chưa kích hoạt chia sẻ.</div>
+        </div>
+
+        <!-- Flyout: Settings, Performance, Audio & Machine -->
         <div id="flyout-settings" class="novnc-flyout" role="dialog" aria-label="noVNC Settings">
           <div class="flyout-title">
-            <span>noVNC Settings &amp; Machine</span>
-            <button type="button" class="panel-btn" data-close-flyout style="padding: 3px 8px">×</button>
+            <span>Settings &amp; Machine</span>
+            <button type="button" class="icon-close-btn" data-close-flyout aria-label="Đóng Settings">
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
           </div>
 
           <div class="meta-box" id="settings-meta-box">
@@ -1065,7 +1292,7 @@
             <div id="vm-title-label">VM: Loading...</div>
             <div id="transport-label">Transport: Auto-negotiating</div>
             <div id="audio-status-label">Audio: Waiting permission</div>
-            <div id="res-label">Resolution: -- × --</div>
+            <div id="res-label">Resolution: -- x --</div>
           </div>
 
           <div class="field-group">
@@ -1073,22 +1300,90 @@
             <select id="vm-select" class="panel-select" aria-label="Select Virtual Machine"></select>
           </div>
 
+          <div class="field-group" style="padding: 9px 10px; border-radius: 8px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span class="field-label">Tùy chỉnh HUD &amp; Bong bóng nổi</span>
+              <button type="button" id="btn-toggle-bubble-mode" class="panel-btn" style="padding:4px 9px;font-size:11px;">
+                Chế độ: Thanh HUD
+              </button>
+            </div>
+
+            <div class="field-group">
+              <label for="range-hub-size" class="field-label">Kích cỡ thanh HUD (px)</label>
+              <div class="hud-slider-row">
+                <button type="button" id="btn-hub-dec" class="hud-step-btn" aria-label="Giảm kích thước HUD 1px">-1</button>
+                <input type="range" id="range-hub-size" class="hud-range" min="22" max="54" step="1" value="36" aria-label="Kéo chỉnh kích thước HUD" />
+                <button type="button" id="btn-hub-inc" class="hud-step-btn" aria-label="Tăng kích thước HUD 1px">+1</button>
+                <span id="hub-size-val" class="hud-val-badge">36px</span>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="range-bubble-size" class="field-label">Kích cỡ nút Bong bóng nổi (px)</label>
+              <div class="hud-slider-row">
+                <button type="button" id="btn-bubble-dec" class="hud-step-btn" aria-label="Giảm kích thước nút nổi 1px">-1</button>
+                <input type="range" id="range-bubble-size" class="hud-range" min="32" max="72" step="1" value="48" aria-label="Kéo chỉnh kích thước nút nổi" />
+                <button type="button" id="btn-bubble-inc" class="hud-step-btn" aria-label="Tăng kích thước nút nổi 1px">+1</button>
+                <span id="bubble-size-val" class="hud-val-badge">48px</span>
+              </div>
+            </div>
+          </div>
+
           <div class="keys-grid-wide">
-            <button type="button" id="btn-audio-toggle" class="panel-btn">Âm thanh: Chưa bật</button>
+            <button type="button" id="btn-perf-mode" class="panel-btn active">Độ trễ thấp (Nhanh)</button>
+            <button type="button" id="btn-resize-session" class="panel-btn active">Khung hình: Tự vừa</button>
+            <button type="button" id="btn-audio-toggle" class="panel-btn">Âm thanh: Chờ quyền</button>
             <button type="button" id="btn-audio-test" class="panel-btn">Phát thử tiếng</button>
             <button type="button" id="btn-reconnect" class="panel-btn panel-btn-primary">Reconnect</button>
             <button type="button" id="btn-scale" class="panel-btn">Scale: Fit</button>
             <button type="button" id="btn-view-only" class="panel-btn">Input: Live</button>
-            <button type="button" id="btn-shell-menu" class="panel-btn">Shell</button>
+            <button type="button" id="btn-shell-menu" class="panel-btn">Host Shell</button>
           </div>
 
-          <div class="keys-grid-wide">
-            <a href="/" class="panel-btn">Dashboard</a>
-            <button type="button" id="btn-delete-vm" class="panel-btn panel-btn-danger" style="display: none">
-              Delete VM
-            </button>
-          </div>
+          <a href="/" class="panel-btn">Dashboard</a>
+
+          <button type="button" id="btn-delete-vm" class="panel-btn panel-btn-danger" style="display: none">
+            Delete Owned VM
+          </button>
         </div>
+      </div>
+
+      <!-- Draggable Floating Bubble Button & Quick Menu -->
+      <button
+        type="button"
+        id="novnc-bubble-btn"
+        aria-label="Mở menu điều khiển bong bóng noVNC (kéo để di chuyển)"
+        title="Bong bóng noVNC — chạm để mở menu, kéo để di chuyển"
+      >
+        <svg viewBox="0 0 24 24">
+          <rect x="3" y="4" width="18" height="14" rx="2" />
+          <path d="M8 20h8M12 18v2" />
+        </svg>
+      </button>
+
+      <div id="novnc-bubble-menu" role="dialog" aria-label="Menu Bong bóng noVNC">
+        <div class="flyout-title" style="padding-bottom:6px;">
+          <span style="font-size:12px;">Điều khiển nhanh</span>
+          <button type="button" id="btn-bubble-menu-close" class="icon-close-btn" style="width:24px;height:24px;" aria-label="Đóng menu bong bóng">
+            <svg class="svg-ic" viewBox="0 0 24 24">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <div class="bubble-menu-grid">
+          <button type="button" id="btn-bubble-local-kbd" class="panel-btn" style="padding:6px;font-size:11px;">Phím cục bộ</button>
+          <button type="button" id="btn-bubble-web-kbd" class="panel-btn" style="padding:6px;font-size:11px;">Phím PC ảo</button>
+          <button type="button" id="btn-bubble-rclick" class="panel-btn" style="padding:6px;font-size:11px;">Chuột phải</button>
+          <button type="button" id="btn-bubble-upload" class="panel-btn" style="padding:6px;font-size:11px;">Upload / .exe</button>
+          <button type="button" id="btn-bubble-share" class="panel-btn" style="padding:6px;font-size:11px;">Chia sẻ</button>
+          <button type="button" id="btn-bubble-fullscreen" class="panel-btn" style="padding:6px;font-size:11px;">Toàn màn hình</button>
+          <button type="button" id="btn-bubble-settings" class="panel-btn panel-btn-primary" style="padding:6px;font-size:11px;">Settings / Cỡ</button>
+          <button type="button" id="btn-bubble-to-rail" class="panel-btn" style="padding:6px;font-size:11px;">Về thanh HUD</button>
+        </div>
+        <button type="button" id="btn-bubble-disconnect" class="panel-btn panel-btn-danger" style="padding:6px;font-size:11px;">
+          Ngắt kết nối
+        </button>
       </div>
 
       <!-- Password Auth Modal -->
@@ -1104,23 +1399,22 @@
         <button type="submit" class="panel-btn panel-btn-primary">Send Credentials</button>
       </form>
 
-      <!-- Real noVNC RFB Desktop Surface -->
+      <!-- Real noVNC RFB Surface -->
       <div id="vnc-screen" aria-label="noVNC Graphical Desktop Display"></div>
       <canvas id="vnc-canvas" tabindex="0" aria-label="QMP Fallback Display Canvas"></canvas>
 
-      <!-- Cloud Host Web Shell Panel -->
+      <!-- Fallback Web Shell Panel (hidden unless user switches in Settings or desktop unavailable) -->
       <div id="native-shell-panel">
         <div class="shell-header">
           <div>
             <div style="font-size: 15px; font-weight: 700">Cloud Host — Interactive Terminal Console</div>
             <div style="font-size: 12px; color: #94a3b8">
-              Connected over HTTPS port 3000 (Chromium &amp; XFCE4 utilities installed)
+              XFCE4, Chromium &amp; Wine Desktop Utilities Ready
             </div>
           </div>
           <div style="display: flex; flex-wrap: wrap; gap: 6px">
             <button type="button" class="panel-btn quick-cmd" data-cmd="hostname && uname -a">OS &amp; Host</button>
-            <button type="button" class="panel-btn quick-cmd" data-cmd="curl -s https://api.ipify.org; echo">Egress IP</button>
-            <button type="button" class="panel-btn quick-cmd" data-cmd="which chromium xfce4-taskmanager mousepad engrampa galculator">
+            <button type="button" class="panel-btn quick-cmd" data-cmd="which chromium wine xfce4-taskmanager mousepad engrampa galculator">
               Installed Apps
             </button>
             <button type="button" id="btn-back-to-vnc" class="panel-btn panel-btn-primary" style="display: none">
@@ -1128,23 +1422,21 @@
             </button>
           </div>
         </div>
-
         <div id="shell-output" class="shell-output">Ready. Run a command or click a quick action above.</div>
-
         <form id="shell-form" class="shell-input-row">
           <span style="font-family: ui-monospace, monospace; font-size: 12px; color: #42d6a0">root@cloud-vps:~#</span>
           <input
             type="text"
             id="shell-input"
             class="panel-input"
-            placeholder="Enter bash command (e.g., chromium --version, ps aux)..."
+            placeholder="Enter bash command..."
             aria-label="Remote shell command"
           />
           <button type="submit" class="panel-btn panel-btn-primary">Execute</button>
         </form>
       </div>
 
-      <!-- Hidden mobile/desktop IME input proxy for Local Keyboard mode -->
+      <!-- Hidden IME Proxy for Local Keyboard -->
       <textarea
         id="local-ime-proxy"
         aria-label="Local Keyboard Input Proxy"
@@ -1155,32 +1447,43 @@
         spellcheck="false"
       ></textarea>
 
-      <!-- Full PC/Laptop On-Screen Web Virtual Keyboard (Type 2) -->
+      <!-- Full PC Virtual Keyboard (100% SVG icons, Win+Key support, Scroll Up/Down) -->
       <div id="web-virtual-keyboard" role="dialog" aria-label="Web Virtual Keyboard">
         <div class="vkbd-header">
-          <span class="vkbd-title">Phím trên Web — Bàn phím ảo PC / Laptop (F1–F12)</span>
+          <span id="vkbd-title" class="vkbd-title">Phím PC ảo — F1-F12, Win+R, Điều hướng</span>
           <div class="vkbd-actions">
             <button type="button" id="btn-vkbd-scroll-up" class="panel-btn" style="padding: 4px 8px; font-size: 11px" title="Cuộn lên trên màn hình VM">
-              Cuộn lên ↑
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <line x1="12" y1="19" x2="12" y2="5" />
+                <polyline points="5 12 12 5 19 12" />
+              </svg>
+              <span>Cuộn lên</span>
             </button>
             <button type="button" id="btn-vkbd-scroll-down" class="panel-btn" style="padding: 4px 8px; font-size: 11px" title="Cuộn xuống trên màn hình VM">
-              Cuộn xuống ↓
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <line x1="12" y1="5" x2="12" y2="19" />
+                <polyline points="19 12 12 19 5 12" />
+              </svg>
+              <span>Cuộn xuống</span>
             </button>
             <button type="button" id="btn-vkbd-switch-local" class="panel-btn" style="padding: 4px 8px; font-size: 11px">
-              Đổi sang Phím cục bộ
+              Phím cục bộ
             </button>
             <button type="button" id="btn-vkbd-rclick" class="panel-btn" style="padding: 4px 8px; font-size: 11px">
               Chuột phải
             </button>
-            <button type="button" id="btn-vkbd-close" class="panel-btn" style="padding: 4px 8px; font-size: 11px">
-              Đóng ×
+            <button type="button" id="btn-vkbd-close" class="icon-close-btn" aria-label="Đóng bàn phím ảo PC" title="Đóng">
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
             </button>
           </div>
         </div>
         <div id="vkbd-rows" class="vkbd-rows"></div>
       </div>
 
-      <!-- Quota Limit Banner -->
+      <!-- Quota Banner -->
       <div id="quota-banner" role="status">
         <span id="quota-banner-text"></span>
         <button type="button" id="btn-delete-quota-vm" class="panel-btn panel-btn-danger">Delete Owned VM</button>
@@ -1193,13 +1496,13 @@
       import {
         PC_KEYBOARD_ROWS,
         buildKeySequenceForText,
-        shouldSubmitOnEnter,
         resolveVirtualKeyDispatch,
         computeClientToElement,
       } from '/vendor/novnc/novncInput.js';
 
       const params = new URLSearchParams(window.location.search);
       let currentVmId = params.get('vmId') || '';
+      const activeShareToken = params.get('share') || '';
       const autoConnect = params.get('autoconnect') !== '0';
 
       let activeInfo = null;
@@ -1208,17 +1511,20 @@
       let scaleFit = true;
       let viewOnly = false;
       let shellMode = false;
+      let lowLatencyMode = true;
+      let resizeSessionEnabled = true;
       let quotaExistingVmId = null;
       let rightClickArmed = false;
       let localKeyboardAlwaysOn = false;
       let webKeyboardOpen = false;
+      let uploadMode = 'folder';
       let audioWs = null;
       let audioCtx = null;
       let audioNextTime = 0;
-      let audioDecision = 'prompt'; // 'prompt' | 'allowed' | 'muted'
+      let audioDecision = 'prompt';
+      let audioPacketCount = 0;
       let vncCursorObserver = null;
-      const stickyState = { ctrl: false, alt: false, shift: false };
-      const vkbdMods = { shift: false, caps: false, ctrl: false, alt: false };
+      const vkbdMods = { shift: false, caps: false, ctrl: false, alt: false, win: false };
 
       const container = document.getElementById('noVNC_container');
       const statusToast = document.getElementById('noVNC_status');
@@ -1228,26 +1534,83 @@
       const btnAudioToggle = document.getElementById('btn-audio-toggle');
       const btnAudioTest = document.getElementById('btn-audio-test');
       const audioStatusLabel = document.getElementById('audio-status-label');
+      const shareGuestBanner = document.getElementById('share-guest-banner');
+      const shareGuestText = document.getElementById('share-guest-text');
+
       const connectDlg = document.getElementById('noVNC_connect_dlg');
       const connectBtn = document.getElementById('noVNC_connect_button');
       const connectSubtitle = document.getElementById('noVNC_connect_subtitle');
+      const controlBarAnchor = document.getElementById('noVNC_control_bar_anchor');
       const controlBar = document.getElementById('noVNC_control_bar');
       const btnToggleBar = document.getElementById('btn-toggle-bar');
 
-      const btnPanelKeys = document.getElementById('btn-panel-keys');
-      const btnRailRClick = document.getElementById('btn-rail-rclick');
-      const btnRailEnter = document.getElementById('btn-rail-enter');
-      const btnRailBackspace = document.getElementById('btn-rail-backspace');
       const btnRailLocalKbd = document.getElementById('btn-rail-local-kbd');
       const btnRailWebKbd = document.getElementById('btn-rail-web-kbd');
-      const btnPanelClipboard = document.getElementById('btn-panel-clipboard');
+      const btnRailRClick = document.getElementById('btn-rail-rclick');
       const btnPanelSettings = document.getElementById('btn-panel-settings');
-      const flyoutKeys = document.getElementById('flyout-keys');
-      const flyoutClipboard = document.getElementById('flyout-clipboard');
+      const btnPanelUpload = document.getElementById('btn-panel-upload');
+      const btnPanelShare = document.getElementById('btn-panel-share');
+      const btnFullscreen = document.getElementById('btn-fullscreen');
+      const btnRailToBubble = document.getElementById('btn-rail-to-bubble');
+      const btnDisconnect = document.getElementById('btn-disconnect');
+
+      const bubbleBtn = document.getElementById('novnc-bubble-btn');
+      const bubbleMenu = document.getElementById('novnc-bubble-menu');
+      const btnBubbleMenuClose = document.getElementById('btn-bubble-menu-close');
+      const btnBubbleLocalKbd = document.getElementById('btn-bubble-local-kbd');
+      const btnBubbleWebKbd = document.getElementById('btn-bubble-web-kbd');
+      const btnBubbleRClick = document.getElementById('btn-bubble-rclick');
+      const btnBubbleUpload = document.getElementById('btn-bubble-upload');
+      const btnBubbleShare = document.getElementById('btn-bubble-share');
+      const btnBubbleFullscreen = document.getElementById('btn-bubble-fullscreen');
+      const btnBubbleSettings = document.getElementById('btn-bubble-settings');
+      const btnBubbleToRail = document.getElementById('btn-bubble-to-rail');
+      const btnBubbleDisconnect = document.getElementById('btn-bubble-disconnect');
+
+      const btnToggleBubbleMode = document.getElementById('btn-toggle-bubble-mode');
+      const rangeHubSize = document.getElementById('range-hub-size');
+      const btnHubDec = document.getElementById('btn-hub-dec');
+      const btnHubInc = document.getElementById('btn-hub-inc');
+      const hubSizeVal = document.getElementById('hub-size-val');
+      const rangeBubbleSize = document.getElementById('range-bubble-size');
+      const btnBubbleDec = document.getElementById('btn-bubble-dec');
+      const btnBubbleInc = document.getElementById('btn-bubble-inc');
+      const bubbleSizeVal = document.getElementById('bubble-size-val');
+      const btnResizeSession = document.getElementById('btn-resize-session');
+
+      const flyoutUpload = document.getElementById('flyout-upload');
+      const flyoutShare = document.getElementById('flyout-share');
       const flyoutSettings = document.getElementById('flyout-settings');
 
+      // Upload Flyout Elements
+      const btnUploadModeFolder = document.getElementById('btn-upload-mode-folder');
+      const btnUploadModeInstall = document.getElementById('btn-upload-mode-install');
+      const uploadFolderControls = document.getElementById('upload-folder-controls');
+      const uploadInstallHint = document.getElementById('upload-install-hint');
+      const inputUploadDir = document.getElementById('input-upload-dir');
+      const inputUploadFile = document.getElementById('input-upload-file');
+      const btnUploadSubmit = document.getElementById('btn-upload-submit');
+      const uploadSubmitLabel = document.getElementById('upload-submit-label');
+      const uploadResultCard = document.getElementById('upload-result-card');
+      const uploadAppIcon = document.getElementById('upload-app-icon');
+      const uploadResultTitle = document.getElementById('upload-result-title');
+      const uploadResultMeta = document.getElementById('upload-result-meta');
+      const uploadResultOutput = document.getElementById('upload-result-output');
+      const btnUploadRefresh = document.getElementById('btn-upload-refresh');
+      const uploadFileList = document.getElementById('upload-file-list');
+
+      // Share Flyout Elements
+      const shareOwnerControls = document.getElementById('share-owner-controls');
+      const btnShareCreate = document.getElementById('btn-share-create');
+      const inputShareUrl = document.getElementById('input-share-url');
+      const btnShareCopy = document.getElementById('btn-share-copy');
+      const btnShareRevoke = document.getElementById('btn-share-revoke');
+      const shareStatusNote = document.getElementById('share-status-note');
+
+      // Settings & Virtual Keyboard Elements
       const localImeProxy = document.getElementById('local-ime-proxy');
       const webVirtualKeyboard = document.getElementById('web-virtual-keyboard');
+      const vkbdTitle = document.getElementById('vkbd-title');
       const vkbdRows = document.getElementById('vkbd-rows');
       const btnVkbdScrollUp = document.getElementById('btn-vkbd-scroll-up');
       const btnVkbdScrollDown = document.getElementById('btn-vkbd-scroll-down');
@@ -1263,51 +1626,11 @@
       const btnDeleteQuotaVm = document.getElementById('btn-delete-quota-vm');
       const btnDeleteVm = document.getElementById('btn-delete-vm');
       const btnReconnect = document.getElementById('btn-reconnect');
-      const btnDisconnect = document.getElementById('btn-disconnect');
-
-      const btnModeLocalKbd = document.getElementById('btn-mode-local-kbd');
-      const btnModeWebKbd = document.getElementById('btn-mode-web-kbd');
-      const btnFlyoutRClick = document.getElementById('btn-flyout-rclick');
-      const btnEnter = document.getElementById('btn-enter');
-      const btnBackspace = document.getElementById('btn-backspace');
-      const btnSpace = document.getElementById('btn-space');
-      const btnDel = document.getElementById('btn-del');
-      const btnArrowLeft = document.getElementById('btn-arrow-left');
-      const btnArrowUp = document.getElementById('btn-arrow-up');
-      const btnArrowDown = document.getElementById('btn-arrow-down');
-      const btnArrowRight = document.getElementById('btn-arrow-right');
-      const btnF1 = document.getElementById('btn-f1');
-      const btnF2 = document.getElementById('btn-f2');
-      const btnF3 = document.getElementById('btn-f3');
-      const btnF4 = document.getElementById('btn-f4');
-      const btnCse = document.getElementById('btn-cse');
-      const btnCad = document.getElementById('btn-cad');
-      const btnAltF4 = document.getElementById('btn-alt-f4');
-      const btnWin = document.getElementById('btn-win');
-      const btnCtrlV = document.getElementById('btn-ctrl-v');
-      const btnEsc = document.getElementById('btn-esc');
-      const btnTab = document.getElementById('btn-tab');
-      const btnStickyCtrl = document.getElementById('btn-sticky-ctrl');
-      const btnStickyAlt = document.getElementById('btn-sticky-alt');
-      const btnStickyShift = document.getElementById('btn-sticky-shift');
-      const btnOpenSendText = document.getElementById('btn-open-send-text');
-
+      const btnPerfMode = document.getElementById('btn-perf-mode');
       const btnViewOnly = document.getElementById('btn-view-only');
       const btnScale = document.getElementById('btn-scale');
-      const btnSendText = document.getElementById('btn-send-text');
-      const btnSendEnter = document.getElementById('btn-send-enter');
-      const btnClipEnter = document.getElementById('btn-clip-enter');
-      const btnClipBackspace = document.getElementById('btn-clip-backspace');
-      const btnPasteClipboard = document.getElementById('btn-paste-clipboard');
-      const btnClipLocalKbd = document.getElementById('btn-clip-local-kbd');
-      const chkEnterSends = document.getElementById('chk-enter-sends');
-      const chkTapLocalKbd = document.getElementById('chk-tap-local-kbd');
-      const clipboardPreviewNote = document.getElementById('clipboard-preview-note');
-      const inputSendText = document.getElementById('input-send-text');
-      const btnToggleShell = document.getElementById('btn-toggle-shell');
       const btnShellMenu = document.getElementById('btn-shell-menu');
       const btnBackToVnc = document.getElementById('btn-back-to-vnc');
-      const btnFullscreen = document.getElementById('btn-fullscreen');
 
       const vmTitleLabel = document.getElementById('vm-title-label');
       const transportLabel = document.getElementById('transport-label');
@@ -1321,6 +1644,31 @@
       const shellOutput = document.getElementById('shell-output');
       const shellForm = document.getElementById('shell-form');
       const shellInput = document.getElementById('shell-input');
+
+      const VKBD_ICON_SVGS = {
+        backspace: '<svg viewBox="0 0 24 24"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg>',
+        tab: '<svg viewBox="0 0 24 24"><polyline points="17 17 22 12 17 7"/><line x1="22" y1="12" x2="2" y2="12"/></svg>',
+        enter: '<svg viewBox="0 0 24 24"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></svg>',
+        shift: '<svg viewBox="0 0 24 24"><path d="M12 3l8 8h-5v9H9v-9H4l8-8z"/></svg>',
+        win: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>',
+        'arrow-up': '<svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
+        'arrow-down': '<svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>',
+        'arrow-left': '<svg viewBox="0 0 24 24"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>',
+        'arrow-right': '<svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>',
+      };
+
+      function buildApiUrl(path, extraParams = {}) {
+        const url = new URL(path, window.location.origin);
+        for (const [k, v] of Object.entries(extraParams)) {
+          if (v !== undefined && v !== null && v !== '') {
+            url.searchParams.set(k, String(v));
+          }
+        }
+        if (activeShareToken) {
+          url.searchParams.set('share', activeShareToken);
+        }
+        return `${url.pathname}${url.search}`;
+      }
 
       let hideToastTimer = null;
       let collapseToastTimer = null;
@@ -1363,7 +1711,6 @@
       function setRightClickArmed(armed) {
         rightClickArmed = Boolean(armed);
         btnRailRClick.classList.toggle('warn-active', rightClickArmed);
-        btnFlyoutRClick.classList.toggle('active', rightClickArmed);
         btnVkbdRClick.classList.toggle('active', rightClickArmed);
         if (rightClickArmed) {
           setStatus('Chuột phải đang bật — chạm/click lên màn hình VM để chuột phải', 'warn');
@@ -1373,8 +1720,6 @@
       function setLocalKeyboardMode(enabled) {
         localKeyboardAlwaysOn = Boolean(enabled);
         btnRailLocalKbd.classList.toggle('active', localKeyboardAlwaysOn);
-        btnModeLocalKbd.classList.toggle('active', localKeyboardAlwaysOn);
-        btnClipLocalKbd.classList.toggle('active', localKeyboardAlwaysOn);
         if (localKeyboardAlwaysOn) {
           setWebKeyboardOpen(false, false);
           closeAllFlyouts(false);
@@ -1391,40 +1736,35 @@
         webKeyboardOpen = Boolean(open);
         webVirtualKeyboard.classList.toggle('open', webKeyboardOpen);
         btnRailWebKbd.classList.toggle('active', webKeyboardOpen);
-        btnModeWebKbd.classList.toggle('active', webKeyboardOpen);
         if (webKeyboardOpen) {
           if (localKeyboardAlwaysOn) {
             localKeyboardAlwaysOn = false;
             btnRailLocalKbd.classList.remove('active');
-            btnModeLocalKbd.classList.remove('active');
-            btnClipLocalKbd.classList.remove('active');
             localImeProxy.blur();
           }
           closeAllFlyouts(false);
           if (announce) {
-            setStatus('Bàn phím ảo PC (Web) đang mở — đầy đủ F1–F12, Xóa, Enter', 'ok', true);
+            setStatus('Bàn phím PC ảo đang mở — F1-F12, Win+R, Cuộn', 'ok', true);
           }
         }
       }
 
       function closeAllFlyouts(refocusCanvas = true) {
-        [flyoutKeys, flyoutClipboard, flyoutSettings].forEach((f) => f.classList.remove('open'));
-        [btnPanelKeys, btnPanelClipboard, btnPanelSettings].forEach((b) => b.classList.remove('active'));
+        [flyoutUpload, flyoutShare, flyoutSettings].forEach((f) => f.classList.remove('open'));
+        [btnPanelUpload, btnPanelShare, btnPanelSettings].forEach((b) => b.classList.remove('active'));
         if (refocusCanvas) {
           refocusActiveSurface();
         }
       }
 
-      function toggleFlyout(panel, btn) {
+      function toggleFlyout(panel, btn, onOpen) {
         const wasOpen = panel.classList.contains('open');
         closeAllFlyouts(false);
         if (!wasOpen) {
           controlBar.classList.remove('collapsed');
           panel.classList.add('open');
           btn.classList.add('active');
-          if (panel === flyoutClipboard) {
-            setTimeout(() => inputSendText.focus(), 20);
-          }
+          onOpen?.();
         } else {
           refocusActiveSurface();
         }
@@ -1437,31 +1777,316 @@
         }
       });
 
-      btnPanelKeys.addEventListener('click', () => toggleFlyout(flyoutKeys, btnPanelKeys));
-      btnPanelClipboard.addEventListener('click', () => toggleFlyout(flyoutClipboard, btnPanelClipboard));
+      btnPanelUpload.addEventListener('click', () =>
+        toggleFlyout(flyoutUpload, btnPanelUpload, () => {
+          void refreshUploadedFileList();
+        })
+      );
+      btnPanelShare.addEventListener('click', () =>
+        toggleFlyout(flyoutShare, btnPanelShare, () => {
+          void loadShareStatus();
+        })
+      );
       btnPanelSettings.addEventListener('click', () => toggleFlyout(flyoutSettings, btnPanelSettings));
-      btnOpenSendText.addEventListener('click', () => {
-        closeAllFlyouts(false);
-        controlBar.classList.remove('collapsed');
-        flyoutClipboard.classList.add('open');
-        btnPanelClipboard.classList.add('active');
-        setTimeout(() => inputSendText.focus(), 20);
-      });
+
       document.querySelectorAll('[data-close-flyout]').forEach((el) => {
         el.addEventListener('click', () => closeAllFlyouts(true));
       });
+
+      // Resizable HUD & Draggable Floating Bubble Preferences (independent desktop & mobile defaults)
+      const HUD_PREFS_KEY = 'moon_novnc_hud_prefs_v2';
+      function isMobileViewport() {
+        return window.innerWidth <= 640;
+      }
+      let hudPrefs = {
+        desktopHubSize: 36,
+        mobileHubSize: 28,
+        desktopBubbleSize: 48,
+        mobileBubbleSize: 40,
+        bubbleMode: false,
+        bubbleX: null,
+        bubbleY: 88,
+      };
+      try {
+        const rawPrefs = localStorage.getItem(HUD_PREFS_KEY);
+        if (rawPrefs) {
+          const parsed = JSON.parse(rawPrefs);
+          if (typeof parsed.desktopHubSize === 'number') hudPrefs.desktopHubSize = parsed.desktopHubSize;
+          if (typeof parsed.mobileHubSize === 'number') hudPrefs.mobileHubSize = parsed.mobileHubSize;
+          if (typeof parsed.desktopBubbleSize === 'number') hudPrefs.desktopBubbleSize = parsed.desktopBubbleSize;
+          if (typeof parsed.mobileBubbleSize === 'number') hudPrefs.mobileBubbleSize = parsed.mobileBubbleSize;
+          if (typeof parsed.bubbleMode === 'boolean') hudPrefs.bubbleMode = parsed.bubbleMode;
+          if (typeof parsed.bubbleX === 'number') hudPrefs.bubbleX = parsed.bubbleX;
+          if (typeof parsed.bubbleY === 'number') hudPrefs.bubbleY = parsed.bubbleY;
+        }
+      } catch {}
+
+      function getActiveHubSize() {
+        return isMobileViewport() ? hudPrefs.mobileHubSize : hudPrefs.desktopHubSize;
+      }
+
+      function getActiveBubbleSize() {
+        return isMobileViewport() ? hudPrefs.mobileBubbleSize : hudPrefs.desktopBubbleSize;
+      }
+
+      function saveHudPrefs() {
+        try {
+          localStorage.setItem(HUD_PREFS_KEY, JSON.stringify(hudPrefs));
+        } catch {}
+      }
+
+      function clampBubblePosition(x, y) {
+        const size = getActiveBubbleSize();
+        const fallbackX = Math.max(12, window.innerWidth - size - 14);
+        const targetX = typeof x === 'number' && Number.isFinite(x) ? x : fallbackX;
+        const targetY = typeof y === 'number' && Number.isFinite(y) ? y : 88;
+        const maxX = Math.max(8, window.innerWidth - size - 8);
+        const maxY = Math.max(8, window.innerHeight - size - 8);
+        return {
+          x: Math.max(8, Math.min(maxX, Math.round(targetX))),
+          y: Math.max(8, Math.min(maxY, Math.round(targetY))),
+        };
+      }
+
+      function positionBubbleMenu() {
+        if (!bubbleMenu.classList.contains('open')) return;
+        const size = getActiveBubbleSize();
+        const pos = clampBubblePosition(hudPrefs.bubbleX, hudPrefs.bubbleY);
+        const menuW = Math.min(236, window.innerWidth - 24);
+        const menuH = bubbleMenu.offsetHeight || 220;
+        let left = pos.x + size + 10;
+        if (left + menuW > window.innerWidth - 10) {
+          left = Math.max(10, pos.x - menuW - 10);
+        }
+        let top = pos.y;
+        if (top + menuH > window.innerHeight - 10) {
+          top = Math.max(10, window.innerHeight - menuH - 10);
+        }
+        bubbleMenu.style.left = `${left}px`;
+        bubbleMenu.style.top = `${top}px`;
+      }
+
+      function applyHudPrefs() {
+        hudPrefs.desktopHubSize = Math.max(22, Math.min(54, Math.round(hudPrefs.desktopHubSize)));
+        hudPrefs.mobileHubSize = Math.max(22, Math.min(46, Math.round(hudPrefs.mobileHubSize)));
+        hudPrefs.desktopBubbleSize = Math.max(32, Math.min(72, Math.round(hudPrefs.desktopBubbleSize)));
+        hudPrefs.mobileBubbleSize = Math.max(30, Math.min(64, Math.round(hudPrefs.mobileBubbleSize)));
+
+        const activeHub = getActiveHubSize();
+        const activeBubble = getActiveBubbleSize();
+        const clamped = clampBubblePosition(hudPrefs.bubbleX, hudPrefs.bubbleY);
+        if (hudPrefs.bubbleX !== null) {
+          hudPrefs.bubbleX = clamped.x;
+        }
+        hudPrefs.bubbleY = clamped.y;
+
+        document.documentElement.style.setProperty('--hub-btn-size', `${activeHub}px`);
+        document.documentElement.style.setProperty('--bubble-size', `${activeBubble}px`);
+        rangeHubSize.value = String(activeHub);
+        hubSizeVal.textContent = `${activeHub}px`;
+        rangeBubbleSize.value = String(activeBubble);
+        bubbleSizeVal.textContent = `${activeBubble}px`;
+
+        bubbleBtn.style.left = `${clamped.x}px`;
+        bubbleBtn.style.top = `${clamped.y}px`;
+        bubbleBtn.classList.toggle('visible', hudPrefs.bubbleMode);
+        controlBar.classList.toggle('bubble-hidden', hudPrefs.bubbleMode);
+        controlBarAnchor.classList.toggle('bubble-active', hudPrefs.bubbleMode);
+        btnToggleBubbleMode.textContent = hudPrefs.bubbleMode
+          ? 'Chế độ: Bong bóng nổi'
+          : 'Chế độ: Thanh HUD';
+        btnToggleBubbleMode.classList.toggle('active', hudPrefs.bubbleMode);
+
+        if (!hudPrefs.bubbleMode) {
+          bubbleMenu.classList.remove('open');
+        } else {
+          positionBubbleMenu();
+        }
+      }
+
+      function setHubSize(val) {
+        const clamped = Math.max(22, Math.min(54, Math.round(Number(val) || getActiveHubSize())));
+        if (isMobileViewport()) {
+          hudPrefs.mobileHubSize = Math.min(46, clamped);
+        } else {
+          hudPrefs.desktopHubSize = clamped;
+        }
+        applyHudPrefs();
+        saveHudPrefs();
+      }
+
+      function setBubbleSize(val) {
+        const clamped = Math.max(30, Math.min(72, Math.round(Number(val) || getActiveBubbleSize())));
+        if (isMobileViewport()) {
+          hudPrefs.mobileBubbleSize = Math.min(64, clamped);
+        } else {
+          hudPrefs.desktopBubbleSize = Math.max(32, clamped);
+        }
+        applyHudPrefs();
+        saveHudPrefs();
+      }
+
+      function setBubbleMode(enabled) {
+        hudPrefs.bubbleMode = Boolean(enabled);
+        applyHudPrefs();
+        saveHudPrefs();
+        setStatus(
+          hudPrefs.bubbleMode
+            ? 'Đã chuyển sang nút Bong bóng nổi — kéo di chuyển tự do'
+            : 'Đã khôi phục thanh HUD bên trái',
+          'ok',
+          3000
+        );
+      }
+
+      rangeHubSize.addEventListener('input', () => setHubSize(rangeHubSize.value));
+      btnHubDec.addEventListener('click', () => setHubSize(getActiveHubSize() - 1));
+      btnHubInc.addEventListener('click', () => setHubSize(getActiveHubSize() + 1));
+
+      rangeBubbleSize.addEventListener('input', () => setBubbleSize(rangeBubbleSize.value));
+      btnBubbleDec.addEventListener('click', () => setBubbleSize(getActiveBubbleSize() - 1));
+      btnBubbleInc.addEventListener('click', () => setBubbleSize(getActiveBubbleSize() + 1));
+
+      btnToggleBubbleMode.addEventListener('click', () => setBubbleMode(!hudPrefs.bubbleMode));
+      btnRailToBubble.addEventListener('click', () => {
+        closeAllFlyouts(false);
+        setBubbleMode(true);
+      });
+      btnBubbleToRail.addEventListener('click', () => setBubbleMode(false));
+      btnBubbleMenuClose.addEventListener('click', () => bubbleMenu.classList.remove('open'));
+
+      window.addEventListener('resize', applyHudPrefs);
+
+      // Draggable Floating Bubble pointer logic (window-bound move/up for mouse, touch, and test events)
+      let bubbleDragState = null;
+      let suppressNextBubbleClick = false;
+      bubbleBtn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        const startPos = clampBubblePosition(hudPrefs.bubbleX, hudPrefs.bubbleY);
+        bubbleDragState = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          originX: startPos.x,
+          originY: startPos.y,
+          moved: false,
+        };
+        try {
+          bubbleBtn.setPointerCapture?.(e.pointerId);
+        } catch {}
+      });
+
+      const handleBubblePointerMove = (e) => {
+        if (!bubbleDragState) return;
+        if (
+          e.pointerId !== undefined &&
+          bubbleDragState.pointerId !== undefined &&
+          e.pointerId !== bubbleDragState.pointerId
+        ) {
+          return;
+        }
+        const dx = e.clientX - bubbleDragState.startX;
+        const dy = e.clientY - bubbleDragState.startY;
+        if (!bubbleDragState.moved && Math.hypot(dx, dy) > 6) {
+          bubbleDragState.moved = true;
+          bubbleMenu.classList.remove('open');
+        }
+        if (bubbleDragState.moved) {
+          const pos = clampBubblePosition(bubbleDragState.originX + dx, bubbleDragState.originY + dy);
+          hudPrefs.bubbleX = pos.x;
+          hudPrefs.bubbleY = pos.y;
+          bubbleBtn.style.left = `${pos.x}px`;
+          bubbleBtn.style.top = `${pos.y}px`;
+        }
+      };
+
+      const handleBubblePointerEnd = (e) => {
+        if (!bubbleDragState) return;
+        if (
+          e.pointerId !== undefined &&
+          bubbleDragState.pointerId !== undefined &&
+          e.pointerId !== bubbleDragState.pointerId
+        ) {
+          return;
+        }
+        const wasMoved = bubbleDragState.moved;
+        bubbleDragState = null;
+        if (wasMoved) {
+          suppressNextBubbleClick = true;
+          setTimeout(() => {
+            suppressNextBubbleClick = false;
+          }, 80);
+          saveHudPrefs();
+          positionBubbleMenu();
+        } else {
+          suppressNextBubbleClick = true;
+          setTimeout(() => {
+            suppressNextBubbleClick = false;
+          }, 80);
+          bubbleMenu.classList.toggle('open');
+          positionBubbleMenu();
+        }
+      };
+
+      window.addEventListener('pointermove', handleBubblePointerMove);
+      window.addEventListener('pointerup', handleBubblePointerEnd);
+      window.addEventListener('pointercancel', handleBubblePointerEnd);
+
+      bubbleBtn.addEventListener('click', () => {
+        if (suppressNextBubbleClick) return;
+        bubbleMenu.classList.toggle('open');
+        positionBubbleMenu();
+      });
+
+      btnBubbleLocalKbd.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        setLocalKeyboardMode(!localKeyboardAlwaysOn);
+      });
+      btnBubbleWebKbd.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        setWebKeyboardOpen(!webKeyboardOpen);
+      });
+      btnBubbleRClick.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        setRightClickArmed(!rightClickArmed);
+      });
+      btnBubbleUpload.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        toggleFlyout(flyoutUpload, btnPanelUpload, () => void refreshUploadedFileList());
+      });
+      btnBubbleShare.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        toggleFlyout(flyoutShare, btnPanelShare, () => void loadShareStatus());
+      });
+      btnBubbleFullscreen.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        btnFullscreen.click();
+      });
+      btnBubbleSettings.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        toggleFlyout(flyoutSettings, btnPanelSettings);
+      });
+      btnBubbleDisconnect.addEventListener('click', () => {
+        bubbleMenu.classList.remove('open');
+        btnDisconnect.click();
+      });
+
+      applyHudPrefs();
 
       function syncAudioUi() {
         if (audioDecision === 'allowed') {
           audioPermissionBar.style.display = 'none';
           btnAudioToggle.textContent = 'Âm thanh: Bật';
           btnAudioToggle.classList.add('active');
-          audioStatusLabel.textContent = 'Audio: Live Web Audio (44.1kHz Stereo)';
+          audioStatusLabel.textContent =
+            audioPacketCount > 0
+              ? `Audio: Đang phát trực tiếp (${audioPacketCount} gói PCM · 44.1kHz)`
+              : 'Audio: Đã cấp quyền — Chờ âm thanh từ máy ảo';
         } else if (audioDecision === 'muted') {
           audioPermissionBar.style.display = 'none';
           btnAudioToggle.textContent = 'Âm thanh: Đã tắt';
           btnAudioToggle.classList.remove('active');
-          audioStatusLabel.textContent = 'Audio: Muted by user';
+          audioStatusLabel.textContent = 'Audio: Đã tắt tiếng';
         } else {
           btnAudioToggle.textContent = 'Âm thanh: Chờ quyền';
           btnAudioToggle.classList.remove('active');
@@ -1483,6 +2108,7 @@
           audioCtx = null;
         }
         audioNextTime = 0;
+        audioPacketCount = 0;
       }
 
       function schedulePcmChunk(arrayBuffer) {
@@ -1494,6 +2120,11 @@
         const frameCount = view.length / 2;
         if (frameCount <= 0) return;
 
+        audioPacketCount++;
+        if (audioPacketCount === 1 || audioPacketCount % 25 === 0) {
+          syncAudioUi();
+        }
+
         const audioBuf = audioCtx.createBuffer(2, frameCount, sampleRate);
         const left = audioBuf.getChannelData(0);
         const right = audioBuf.getChannelData(1);
@@ -1503,8 +2134,8 @@
         }
 
         const now = audioCtx.currentTime;
-        if (audioNextTime < now || audioNextTime - now > 0.35) {
-          audioNextTime = now + 0.025;
+        if (audioNextTime < now || audioNextTime - now > 0.16) {
+          audioNextTime = now + 0.02;
         }
         const src = audioCtx.createBufferSource();
         src.buffer = audioBuf;
@@ -1513,7 +2144,7 @@
         audioNextTime += audioBuf.duration;
       }
 
-      async function enableVmAudio() {
+      async function enableVmAudio(playConfirmationChime = true) {
         audioDecision = 'allowed';
         syncAudioUi();
         stopAudioStream();
@@ -1532,6 +2163,14 @@
             const wsUrl = `${proto}//${window.location.host}${activeInfo.audioWsPath}`;
             audioWs = new WebSocket(wsUrl);
             audioWs.binaryType = 'arraybuffer';
+            audioWs.onopen = () => {
+              audioStatusLabel.textContent = 'Audio: Đang phát trực tiếp (PulseAudio 44.1kHz)';
+              if (playConfirmationChime && currentVmId) {
+                fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/audio-test`), {
+                  method: 'POST',
+                }).catch(() => {});
+              }
+            };
             audioWs.onmessage = (ev) => {
               if (ev.data instanceof ArrayBuffer) {
                 schedulePcmChunk(ev.data);
@@ -1573,6 +2212,13 @@
         });
       }
 
+      function applyPerformanceSettings() {
+        if (!rfb) return;
+        rfb.qualityLevel = lowLatencyMode ? 2 : 6;
+        rfb.compressionLevel = lowLatencyMode ? 1 : 2;
+        rfb.resizeSession = resizeSessionEnabled;
+      }
+
       function cleanupSession(showSplash = false) {
         if (qmpTimer) {
           clearInterval(qmpTimer);
@@ -1602,7 +2248,7 @@
       function syncVncCanvasResolution() {
         const innerCanvas = vncScreen.querySelector('canvas');
         if (innerCanvas && innerCanvas.width > 0 && innerCanvas.height > 0) {
-          resLabel.textContent = `Resolution: ${innerCanvas.width} × ${innerCanvas.height}`;
+          resLabel.textContent = `Resolution: ${innerCanvas.width} x ${innerCanvas.height}`;
         }
       }
 
@@ -1614,16 +2260,9 @@
           if (!q.success) return;
           metaIp.textContent = `Client IP: ${q.clientIp}`;
           metaQuota.textContent = `Quota: ${q.activeCount}/${q.maxMachines} VM per IP`;
-          connectSubtitle.textContent = `Client IP: ${q.clientIp} · Quota: ${q.activeCount}/${q.maxMachines} VM per IP (1 IP / 1 máy)`;
-          if (!q.allowed && q.existingVm) {
-            quotaExistingVmId = q.existingVm.id;
-            quotaBannerText.textContent =
-              `IP ${q.clientIp} đang sở hữu 1/1 máy riêng (${q.existingVm.name}). Xóa máy này nếu muốn tạo máy khác.`;
-            quotaBanner.style.display = 'none';
-          } else {
-            quotaExistingVmId = null;
-            quotaBanner.style.display = 'none';
-          }
+          connectSubtitle.textContent = `Client IP: ${q.clientIp} · Quota: ${q.activeCount}/${q.maxMachines} VM per IP`;
+          quotaExistingVmId = !q.allowed && q.existingVm ? q.existingVm.id : null;
+          quotaBanner.style.display = 'none';
         } catch {}
       }
 
@@ -1644,6 +2283,19 @@
           vmSelect.appendChild(opt);
         }
 
+        if (activeShareToken && currentVmId) {
+          if (!vms.some((v) => v.id === currentVmId)) {
+            const opt = document.createElement('option');
+            opt.value = currentVmId;
+            opt.textContent = `${currentVmId} (Phiên chia sẻ)`;
+            vmSelect.appendChild(opt);
+          }
+          vmSelect.value = currentVmId;
+          connectBtn.textContent = 'Connect';
+          btnDeleteVm.style.display = 'none';
+          return;
+        }
+
         if (!currentVmId || !vms.some((v) => v.id === currentVmId)) {
           currentVmId = connJson?.vmId || vms[0]?.id || '';
         }
@@ -1651,14 +2303,14 @@
           vmSelect.value = currentVmId;
         }
         connectBtn.textContent = currentVmId ? 'Connect' : 'Tạo máy riêng cho IP & Kết nối';
-        btnDeleteVm.style.display = currentVmId ? 'inline-flex' : 'none';
+        btnDeleteVm.style.display = currentVmId && !activeShareToken ? 'inline-flex' : 'none';
       }
 
       function startRealNoVnc(info) {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${proto}//${window.location.host}${info.wsPath}`;
         const sourceTag = info.vncSource === 'tigervnc-xfce4' ? 'XFCE4 + Chromium' : 'QEMU VNC';
-        transportLabel.textContent = `Transport: noVNC WebSocket RFB (${sourceTag})`;
+        transportLabel.textContent = `Transport: noVNC RFB (${sourceTag})`;
         setStatus(`Connecting to ${info.name}...`, 'warn');
 
         connectDlg.style.display = 'none';
@@ -1670,12 +2322,11 @@
           wsProtocols: ['binary'],
         });
         rfb.scaleViewport = scaleFit;
-        rfb.resizeSession = false;
+        rfb.resizeSession = resizeSessionEnabled;
         rfb.clipViewport = false;
         rfb.viewOnly = viewOnly;
         rfb.showDotCursor = true;
-        rfb.qualityLevel = 6;
-        rfb.compressionLevel = 2;
+        applyPerformanceSettings();
         rfb.background = '#313131';
         setupCursorVisibilityGuard();
 
@@ -1712,13 +2363,6 @@
           vncPasswordInput.focus();
         });
 
-        rfb.addEventListener('clipboard', (e) => {
-          if (e?.detail?.text) {
-            clipboardPreviewNote.style.display = 'block';
-            clipboardPreviewNote.textContent = `VM Clipboard: ${String(e.detail.text).slice(0, 42)}`;
-          }
-        });
-
         rfb.addEventListener('disconnect', (e) => {
           const clean = Boolean(e?.detail?.clean);
           stopAudioStream();
@@ -1738,7 +2382,7 @@
 
       async function fetchQmpFrame(vmId) {
         try {
-          const res = await fetch(`/api/v1/vms/${encodeURIComponent(vmId)}/screenshot?t=${Date.now()}`, {
+          const res = await fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(vmId)}/screenshot`, { t: Date.now() }), {
             cache: 'no-store',
           });
           if (!res.ok) return;
@@ -1748,7 +2392,7 @@
           canvas.height = bmp.height;
           ctx.drawImage(bmp, 0, 0);
           bmp.close();
-          resLabel.textContent = `Resolution: ${canvas.width} × ${canvas.height}`;
+          resLabel.textContent = `Resolution: ${canvas.width} x ${canvas.height}`;
           connectDlg.style.display = 'none';
           canvas.style.display = 'block';
           setStatus('QMP Framebuffer Live', 'ok', 10000);
@@ -1777,7 +2421,7 @@
           btnBackToVnc.style.display = 'none';
         }
         if (autoProbe) {
-          void runShellCommand('uname -a && which chromium xfce4-taskmanager mousepad engrampa galculator');
+          void runShellCommand('uname -a && which chromium wine xfce4-taskmanager mousepad engrampa galculator');
         }
       }
 
@@ -1827,16 +2471,25 @@
         const url = new URL(window.location.href);
         url.searchParams.set('vmId', vmId);
         window.history.replaceState({}, '', url.toString());
-        btnDeleteVm.style.display = 'inline-flex';
 
         try {
-          const res = await fetch(`/api/v1/vms/${encodeURIComponent(vmId)}/novnc-info`);
+          const res = await fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(vmId)}/novnc-info`));
           const info = await res.json();
           if (!res.ok || !info.success) {
-            throw new Error(info.error || 'VM not found or belongs to another IP');
+            throw new Error(info.error || 'VM not found or access denied');
           }
           activeInfo = info;
           vmTitleLabel.textContent = `VM: ${info.name} (${info.osName}) · ${info.status}`;
+          btnDeleteVm.style.display = info.isOwner ? 'inline-flex' : 'none';
+
+          if (!info.isOwner) {
+            shareGuestBanner.style.display = 'flex';
+            shareGuestText.textContent =
+              info.shareSecurityNotice ||
+              'Phiên chia sẻ: bạn đang thao tác trực tiếp lên máy của chủ sở hữu (quyền xóa/tạo lại bị khóa).';
+          } else {
+            shareGuestBanner.style.display = 'none';
+          }
 
           if (info.vncAvailable) {
             startRealNoVnc(info);
@@ -1850,6 +2503,278 @@
           setStatus(err instanceof Error ? err.message : String(err), 'err');
         }
       }
+
+      // Upload & Auto-Install (.exe) Logic
+      function setUploadMode(mode) {
+        uploadMode = mode === 'install' ? 'install' : 'folder';
+        btnUploadModeFolder.classList.toggle('active', uploadMode === 'folder');
+        btnUploadModeInstall.classList.toggle('active', uploadMode === 'install');
+        uploadFolderControls.style.display = uploadMode === 'folder' ? 'flex' : 'none';
+        uploadInstallHint.style.display = uploadMode === 'install' ? 'flex' : 'none';
+        uploadSubmitLabel.textContent =
+          uploadMode === 'install' ? 'Upload & Tự cài đặt (.exe/.deb)' : 'Tải tệp vào đường dẫn';
+      }
+
+      btnUploadModeFolder.addEventListener('click', () => setUploadMode('folder'));
+      btnUploadModeInstall.addEventListener('click', () => setUploadMode('install'));
+
+      document.querySelectorAll('.upload-dir-preset').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const dir = btn.getAttribute('data-dir') || 'Desktop';
+          inputUploadDir.value = dir;
+          document.querySelectorAll('.upload-dir-preset').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          void refreshUploadedFileList();
+        });
+      });
+
+      function renderMiniFileRow(file) {
+        const row = document.createElement('div');
+        row.className = 'file-mini-row';
+
+        const left = document.createElement('div');
+        left.style.cssText = 'display:flex;align-items:center;gap:8px;min-width:0;flex:1;';
+
+        if (file.appIconUrl) {
+          const img = document.createElement('img');
+          img.src = activeShareToken ? `${file.appIconUrl}&share=${encodeURIComponent(activeShareToken)}` : file.appIconUrl;
+          img.alt = file.appName || file.name;
+          img.style.cssText = 'width:24px;height:24px;border-radius:5px;object-fit:contain;flex-shrink:0;background:rgba(0,0,0,0.35);';
+          left.appendChild(img);
+        } else {
+          const iconWrap = document.createElement('span');
+          iconWrap.innerHTML =
+            '<svg class="svg-ic" style="color:#94a3b8" viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>';
+          left.appendChild(iconWrap.firstChild);
+        }
+
+        const textWrap = document.createElement('div');
+        textWrap.style.cssText = 'min-width:0;flex:1;';
+        const nameEl = document.createElement('div');
+        nameEl.style.cssText = 'font-size:11.5px;font-weight:600;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        nameEl.textContent = file.name;
+        const sizeEl = document.createElement('div');
+        sizeEl.style.cssText = 'font-size:10px;color:#94a3b8;';
+        sizeEl.textContent = file.sizeFormatted || '';
+        textWrap.appendChild(nameEl);
+        textWrap.appendChild(sizeEl);
+        left.appendChild(textWrap);
+        row.appendChild(left);
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0;';
+
+        if (file.isExecutable) {
+          const runBtn = document.createElement('button');
+          runBtn.type = 'button';
+          runBtn.className = 'panel-btn panel-btn-primary';
+          runBtn.style.cssText = 'padding:3px 7px;font-size:10.5px;';
+          runBtn.textContent = 'Chạy';
+          runBtn.addEventListener('click', () => void executeVmFile(file.path));
+          actions.appendChild(runBtn);
+        }
+
+        if (!activeShareToken || activeInfo?.isOwner) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'panel-btn panel-btn-danger';
+          delBtn.style.cssText = 'padding:4px;';
+          delBtn.setAttribute('aria-label', `Xóa ${file.name}`);
+          delBtn.innerHTML =
+            '<svg class="svg-ic" style="width:12px;height:12px" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>';
+          delBtn.addEventListener('click', () => void deleteVmFile(file.path));
+          actions.appendChild(delBtn);
+        }
+
+        row.appendChild(actions);
+        return row;
+      }
+
+      async function refreshUploadedFileList() {
+        const dir = uploadMode === 'install' ? 'Downloads' : inputUploadDir.value.trim() || 'Desktop';
+        try {
+          const res = await fetch(buildApiUrl('/api/v1/files/list', { dir, vmId: currentVmId }));
+          const json = await res.json();
+          if (!res.ok || !json.success) {
+            uploadFileList.textContent = json.error || 'Không tải được danh sách tệp.';
+            return;
+          }
+          const files = Array.isArray(json.files) ? json.files : [];
+          uploadFileList.innerHTML = '';
+          if (files.length === 0) {
+            const empty = document.createElement('div');
+            empty.style.cssText = 'font-size:11px;color:#94a3b8;';
+            empty.textContent = `Thư mục ${dir} chưa có tệp nào.`;
+            uploadFileList.appendChild(empty);
+            return;
+          }
+          for (const f of files) {
+            uploadFileList.appendChild(renderMiniFileRow(f));
+          }
+        } catch {
+          uploadFileList.textContent = 'Lỗi kết nối khi tải danh sách tệp.';
+        }
+      }
+
+      async function executeVmFile(filePath) {
+        setStatus('Đang khởi chạy tệp trên máy ảo...', 'warn');
+        try {
+          const res = await fetch(buildApiUrl('/api/v1/files/execute'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filePath, vmId: currentVmId, share: activeShareToken || undefined }),
+          });
+          const json = await res.json();
+          if (json.success) {
+            setStatus(json.output || 'Đã khởi chạy thành công', 'ok', 5000);
+          } else {
+            setStatus(json.output || json.error || 'Không thể khởi chạy tệp', 'err', 5000);
+          }
+        } catch {
+          setStatus('Lỗi mạng khi khởi chạy tệp', 'err');
+        }
+      }
+
+      async function deleteVmFile(filePath) {
+        try {
+          const res = await fetch(buildApiUrl('/api/v1/files', { path: filePath, vmId: currentVmId }), {
+            method: 'DELETE',
+          });
+          if (res.ok) {
+            void refreshUploadedFileList();
+          }
+        } catch {}
+      }
+
+      btnUploadRefresh.addEventListener('click', () => void refreshUploadedFileList());
+
+      btnUploadSubmit.addEventListener('click', async () => {
+        const file = inputUploadFile.files?.[0];
+        if (!file) {
+          setStatus('Vui lòng chọn một tệp trước khi tải lên', 'err', 3500);
+          return;
+        }
+        btnUploadSubmit.disabled = true;
+        uploadSubmitLabel.textContent = 'Đang tải lên...';
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('mode', uploadMode);
+          fd.append('targetDir', uploadMode === 'install' ? 'Downloads' : inputUploadDir.value.trim() || 'Desktop');
+          if (currentVmId) fd.append('vmId', currentVmId);
+          if (activeShareToken) fd.append('share', activeShareToken);
+
+          const res = await fetch(buildApiUrl('/api/v1/files/upload'), {
+            method: 'POST',
+            body: fd,
+          });
+          const json = await res.json();
+          if (!res.ok || !json.success) {
+            throw new Error(json.error || 'Upload thất bại');
+          }
+
+          const f = json.file;
+          uploadResultCard.style.display = 'flex';
+          uploadResultTitle.textContent = `${f.appName || f.fileName} (${f.fileSizeFormatted})`;
+          uploadResultMeta.textContent = f.desktopShortcutPath
+            ? `Shortcut Desktop: ${f.desktopShortcutPath}`
+            : `Đã lưu: ${f.filePath}`;
+          if (f.appIconUrl) {
+            uploadAppIcon.src = activeShareToken ? `${f.appIconUrl}&share=${encodeURIComponent(activeShareToken)}` : f.appIconUrl;
+            uploadAppIcon.style.display = 'block';
+          } else {
+            uploadAppIcon.style.display = 'none';
+          }
+          uploadResultOutput.textContent =
+            f.executionResult?.output || json.message || `Đã lưu tệp vào ${f.targetDir}`;
+
+          inputUploadFile.value = '';
+          setStatus(json.message || 'Upload hoàn tất', 'ok', 5000);
+          await refreshUploadedFileList();
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : String(err), 'err', 5000);
+        } finally {
+          btnUploadSubmit.disabled = false;
+          setUploadMode(uploadMode);
+        }
+      });
+
+      // Session Sharing Logic
+      function renderShareSession(session, sharePath) {
+        if (session && sharePath) {
+          const fullUrl = `${window.location.origin}${sharePath}`;
+          inputShareUrl.value = fullUrl;
+          btnShareCopy.disabled = false;
+          btnShareRevoke.disabled = false;
+          shareStatusNote.textContent = `Đang chia sẻ (tạo lúc ${new Date(session.createdAt).toLocaleTimeString('vi-VN')}). Ai có link đều thao tác được trên máy.`;
+        } else {
+          inputShareUrl.value = '';
+          btnShareCopy.disabled = true;
+          btnShareRevoke.disabled = true;
+          shareStatusNote.textContent = 'Trạng thái: Chưa kích hoạt chia sẻ.';
+        }
+      }
+
+      async function loadShareStatus() {
+        if (!currentVmId) return;
+        if (activeShareToken && !activeInfo?.isOwner) {
+          shareOwnerControls.style.display = 'none';
+          shareStatusNote.textContent = 'Bạn đang là khách xem/điều khiển qua liên kết chia sẻ. Chỉ chủ sở hữu mới tạo hoặc thu hồi link.';
+          return;
+        }
+        shareOwnerControls.style.display = 'flex';
+        try {
+          const res = await fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/share`);
+          if (!res.ok) return;
+          const json = await res.json();
+          renderShareSession(json.session, json.sharePath);
+        } catch {}
+      }
+
+      btnShareCreate.addEventListener('click', async () => {
+        if (!currentVmId) return;
+        btnShareCreate.disabled = true;
+        try {
+          const res = await fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/share`, {
+            method: 'POST',
+          });
+          const json = await res.json();
+          if (!res.ok || !json.success) {
+            throw new Error(json.error || 'Không thể tạo liên kết chia sẻ');
+          }
+          renderShareSession(json.session, json.sharePath);
+          setStatus('Đã tạo liên kết chia sẻ phiên (hãy cẩn trọng khi gửi)', 'warn', 5000);
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : String(err), 'err');
+        } finally {
+          btnShareCreate.disabled = false;
+        }
+      });
+
+      btnShareCopy.addEventListener('click', async () => {
+        if (!inputShareUrl.value) return;
+        try {
+          await navigator.clipboard.writeText(inputShareUrl.value);
+          setStatus('Đã sao chép liên kết chia sẻ phiên', 'ok', 3500);
+        } catch {
+          inputShareUrl.select();
+          document.execCommand?.('copy');
+          setStatus('Đã chọn liên kết chia sẻ', 'ok', 3500);
+        }
+      });
+
+      btnShareRevoke.addEventListener('click', async () => {
+        if (!currentVmId) return;
+        try {
+          const res = await fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/share`, {
+            method: 'DELETE',
+          });
+          if (res.ok) {
+            renderShareSession(null, null);
+            setStatus('Đã thu hồi liên kết chia sẻ', 'ok', 4000);
+          }
+        } catch {}
+      });
 
       async function runShellCommand(cmd) {
         const trimmed = (cmd || '').trim();
@@ -1908,15 +2833,6 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ type: 'key_combo', keys: qmpKeys }),
           }).catch(() => {});
-        }
-      }
-
-      function toggleSticky(name, btn, keysym, code) {
-        stickyState[name] = !stickyState[name];
-        btn.classList.toggle('active', stickyState[name]);
-        if (rfb) {
-          rfb.sendKey(keysym, code, stickyState[name]);
-          refocusActiveSurface();
         }
       }
 
@@ -1980,9 +2896,13 @@
         return Promise.resolve();
       }
 
-      // Render & wire Type 2: Full PC Web Virtual Keyboard (Esc, F1..F12, QWERTY, Delete, Enter, Arrows)
+      // Render Web Virtual Keyboard (100% SVG icons + Win+Key sticky combo support)
       function renderWebVirtualKeyboard() {
         vkbdRows.innerHTML = '';
+        vkbdTitle.textContent = vkbdMods.win
+          ? 'Phím Win đang giữ — bấm R (Win+R) hoặc bấm Win lần nữa để mở Menu'
+          : 'Phím PC ảo — F1-F12, Win+R, Điều hướng';
+
         for (const row of PC_KEYBOARD_ROWS) {
           const rowEl = document.createElement('div');
           rowEl.className = 'vkbd-row';
@@ -1991,6 +2911,7 @@
             btn.type = 'button';
             btn.className = 'vkbd-key';
             btn.setAttribute('data-vkbd-key', keyDef.id);
+            if (keyDef.ariaLabel) btn.setAttribute('aria-label', keyDef.ariaLabel);
             if (keyDef.kind) btn.classList.add(`kind-${keyDef.kind}`);
             if (keyDef.wide) btn.style.flex = `${keyDef.wide} 1 0`;
 
@@ -2003,7 +2924,18 @@
               const useUpper = keyDef.isLetter ? vkbdMods.shift !== vkbdMods.caps : vkbdMods.shift;
               label = useUpper ? keyDef.shiftLabel : keyDef.label;
             }
-            btn.textContent = label;
+
+            const iconMarkup = keyDef.icon ? VKBD_ICON_SVGS[keyDef.icon] : '';
+            if (iconMarkup && keyDef.ariaLabel) {
+              btn.innerHTML = iconMarkup;
+            } else if (iconMarkup) {
+              const labelSpan = document.createElement('span');
+              labelSpan.textContent = label;
+              btn.innerHTML = iconMarkup;
+              btn.appendChild(labelSpan);
+            } else {
+              btn.textContent = label;
+            }
 
             btn.addEventListener('mousedown', (ev) => ev.preventDefault());
             btn.addEventListener('click', () => {
@@ -2019,6 +2951,7 @@
                 vkbdMods.shift = false;
                 vkbdMods.ctrl = false;
                 vkbdMods.alt = false;
+                vkbdMods.win = false;
                 renderWebVirtualKeyboard();
               }
             });
@@ -2030,20 +2963,9 @@
       renderWebVirtualKeyboard();
 
       btnRailRClick.addEventListener('click', () => setRightClickArmed(!rightClickArmed));
-      btnFlyoutRClick.addEventListener('click', () => {
-        setRightClickArmed(!rightClickArmed);
-        closeAllFlyouts(false);
-      });
       btnVkbdRClick.addEventListener('click', () => setRightClickArmed(!rightClickArmed));
-
-      btnRailEnter.addEventListener('click', () => sendEnterKey());
-      btnRailBackspace.addEventListener('click', () => sendBackspaceKey());
       btnRailLocalKbd.addEventListener('click', () => setLocalKeyboardMode(!localKeyboardAlwaysOn));
-      btnModeLocalKbd.addEventListener('click', () => setLocalKeyboardMode(!localKeyboardAlwaysOn));
-      btnClipLocalKbd.addEventListener('click', () => setLocalKeyboardMode(!localKeyboardAlwaysOn));
-
       btnRailWebKbd.addEventListener('click', () => setWebKeyboardOpen(!webKeyboardOpen));
-      btnModeWebKbd.addEventListener('click', () => setWebKeyboardOpen(!webKeyboardOpen));
       btnVkbdClose.addEventListener('click', () => setWebKeyboardOpen(false));
       btnVkbdSwitchLocal.addEventListener('click', () => setLocalKeyboardMode(true));
 
@@ -2074,74 +2996,19 @@
       bindVkbdScrollButton(btnVkbdScrollUp, 'up');
       bindVkbdScrollButton(btnVkbdScrollDown, 'down');
 
-      btnEnter.addEventListener('click', () => sendEnterKey());
-      btnBackspace.addEventListener('click', () => sendBackspaceKey());
-      btnSpace.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_space, 'Space']], ['spc']));
-      btnDel.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_Delete, 'Delete']], ['delete']));
-      btnArrowLeft.addEventListener('click', () =>
-        sendKeyCombo([[KeyTable.XK_Left, 'ArrowLeft']], ['left'])
-      );
-      btnArrowUp.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_Up, 'ArrowUp']], ['up']));
-      btnArrowDown.addEventListener('click', () =>
-        sendKeyCombo([[KeyTable.XK_Down, 'ArrowDown']], ['down'])
-      );
-      btnArrowRight.addEventListener('click', () =>
-        sendKeyCombo([[KeyTable.XK_Right, 'ArrowRight']], ['right'])
-      );
-
-      btnF1.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_F1, 'F1']], ['f1']));
-      btnF2.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_F2, 'F2']], ['f2']));
-      btnF3.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_F3, 'F3']], ['f3']));
-      btnF4.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_F4, 'F4']], ['f4']));
-      btnEsc.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_Escape, 'Escape']], ['esc']));
-      btnTab.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_Tab, 'Tab']], ['tab']));
-      btnWin.addEventListener('click', () => sendKeyCombo([[KeyTable.XK_Super_L, 'MetaLeft']], ['meta_l']));
-      btnCtrlV.addEventListener('click', () =>
-        sendKeyCombo(
-          [
-            [KeyTable.XK_Control_L, 'ControlLeft'],
-            [KeyTable.XK_v, 'KeyV'],
-          ],
-          ['ctrl', 'v']
-        )
-      );
-      btnAltF4.addEventListener('click', () =>
-        sendKeyCombo(
-          [
-            [KeyTable.XK_Alt_L, 'AltLeft'],
-            [KeyTable.XK_F4, 'F4'],
-          ],
-          ['alt', 'f4']
-        )
-      );
-      btnCse.addEventListener('click', () =>
-        sendKeyCombo(
-          [
-            [KeyTable.XK_Control_L, 'ControlLeft'],
-            [KeyTable.XK_Shift_L, 'ShiftLeft'],
-            [KeyTable.XK_Escape, 'Escape'],
-          ],
-          ['ctrl', 'shift', 'esc']
-        )
-      );
-      btnCad.addEventListener('click', () => {
-        if (rfb) {
-          rfb.sendCtrlAltDel();
-          refocusActiveSurface();
-        } else {
-          sendKeyCombo([], ['ctrl', 'alt', 'delete']);
-        }
+      btnPerfMode.addEventListener('click', () => {
+        lowLatencyMode = !lowLatencyMode;
+        btnPerfMode.textContent = lowLatencyMode ? 'Độ trễ thấp (Nhanh)' : 'Chất lượng cao (HD)';
+        btnPerfMode.classList.toggle('active', lowLatencyMode);
+        applyPerformanceSettings();
       });
 
-      btnStickyCtrl.addEventListener('click', () =>
-        toggleSticky('ctrl', btnStickyCtrl, KeyTable.XK_Control_L, 'ControlLeft')
-      );
-      btnStickyAlt.addEventListener('click', () =>
-        toggleSticky('alt', btnStickyAlt, KeyTable.XK_Alt_L, 'AltLeft')
-      );
-      btnStickyShift.addEventListener('click', () =>
-        toggleSticky('shift', btnStickyShift, KeyTable.XK_Shift_L, 'ShiftLeft')
-      );
+      btnResizeSession.addEventListener('click', () => {
+        resizeSessionEnabled = !resizeSessionEnabled;
+        btnResizeSession.textContent = resizeSessionEnabled ? 'Khung hình: Tự vừa' : 'Khung hình: Cố định';
+        btnResizeSession.classList.toggle('active', resizeSessionEnabled);
+        applyPerformanceSettings();
+      });
 
       btnViewOnly.addEventListener('click', () => {
         viewOnly = !viewOnly;
@@ -2162,48 +3029,7 @@
         }
       });
 
-      async function submitSendTextBox(appendEnter, keepFocusInTextarea = false) {
-        const text = inputSendText.value;
-        if (!text && !appendEnter) return;
-        inputSendText.value = '';
-        await dispatchTextToVm(text, appendEnter, keepFocusInTextarea ? inputSendText : null);
-        if (keepFocusInTextarea) {
-          inputSendText.focus();
-        }
-      }
-
-      inputSendText.addEventListener('keydown', (e) => {
-        if (shouldSubmitOnEnter(e, chkEnterSends.checked)) {
-          e.preventDefault();
-          void submitSendTextBox(true, true);
-        }
-      });
-
-      btnSendEnter.addEventListener('click', () => void submitSendTextBox(true, true));
-      btnSendText.addEventListener('click', () => void submitSendTextBox(false, true));
-      btnClipEnter.addEventListener('click', () => sendEnterKey(inputSendText));
-      btnClipBackspace.addEventListener('click', () => sendBackspaceKey(inputSendText));
-      btnPasteClipboard.addEventListener('click', () => {
-        const text = inputSendText.value;
-        if (rfb && text) {
-          try {
-            rfb.clipboardPasteFrom(text);
-          } catch {}
-        }
-        sendKeyCombo(
-          [
-            [KeyTable.XK_Control_L, 'ControlLeft'],
-            [KeyTable.XK_v, 'KeyV'],
-          ],
-          ['ctrl', 'v'],
-          { keepFocusEl: chkTapLocalKbd.checked ? localImeProxy : inputSendText }
-        );
-        if (chkTapLocalKbd.checked) {
-          setLocalKeyboardMode(true);
-        }
-      });
-
-      // Local Keyboard (Type 1) IME proxy forwarding & tap-anywhere auto-focus
+      // Local Keyboard IME Proxy
       let localComposing = false;
       localImeProxy.addEventListener('compositionstart', () => {
         localComposing = true;
@@ -2259,7 +3085,7 @@
         }
       });
 
-      // Right-Click & Mouse Wheel Scroll dispatch on #vnc-screen
+      // Right-Click & Mouse Wheel Scroll
       let suppressRightClickUntil = 0;
       let lastVncPointerPos = null;
 
@@ -2271,11 +3097,7 @@
         lastVncPointerPos = computeClientToElement(clientX, clientY, bounds);
       }
 
-      vncScreen.addEventListener(
-        'pointermove',
-        (e) => rememberVncPointer(e.clientX, e.clientY),
-        true
-      );
+      vncScreen.addEventListener('pointermove', (e) => rememberVncPointer(e.clientX, e.clientY), true);
 
       function triggerVncScroll(direction, ticks = 3) {
         const isUp = direction === 'up';
@@ -2363,7 +3185,6 @@
       );
       vncScreen.addEventListener('touchend', absorbRightClickFollowUp, { capture: true, passive: false });
 
-      // Tap / click anywhere on screen keeps Local Keyboard open when enabled (capture phase bypasses RFB stopPropagation)
       const keepLocalKeyboardOnTap = (e) => {
         if (!localKeyboardAlwaysOn || shellMode) return;
         const target = e.target;
@@ -2381,19 +3202,17 @@
       window.addEventListener('pointerup', keepLocalKeyboardOnTap, true);
       window.addEventListener('touchend', keepLocalKeyboardOnTap, true);
 
-      const handleShellToggle = () => {
+      btnShellMenu.addEventListener('click', () => {
         if (shellMode) {
           hideShellPanel();
         } else {
           showShellPanel(shellOutput.textContent.trim().startsWith('Ready.'));
         }
-      };
-      btnToggleShell.addEventListener('click', handleShellToggle);
-      btnShellMenu.addEventListener('click', handleShellToggle);
+      });
       btnBackToVnc.addEventListener('click', hideShellPanel);
 
       btnAudioAllow.addEventListener('click', () => {
-        void enableVmAudio();
+        void enableVmAudio(true);
       });
       btnAudioDeny.addEventListener('click', () => {
         audioDecision = 'muted';
@@ -2406,16 +3225,19 @@
           stopAudioStream();
           syncAudioUi();
         } else {
-          void enableVmAudio();
+          void enableVmAudio(true);
         }
       });
       btnAudioTest.addEventListener('click', async () => {
         if (!currentVmId) return;
         if (audioDecision !== 'allowed') {
-          await enableVmAudio();
+          await enableVmAudio(false);
+          await new Promise((r) => setTimeout(r, 150));
         }
         try {
-          const res = await fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/audio-test`, { method: 'POST' });
+          const res = await fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/audio-test`), {
+            method: 'POST',
+          });
           const json = await res.json();
           setStatus(json.message || 'Đã gửi âm thanh kiểm tra', json.success ? 'ok' : 'warn', 4000);
         } catch {}
@@ -2423,9 +3245,7 @@
 
       btnFullscreen.addEventListener('click', () => {
         if (!document.fullscreenElement) {
-          const fsTarget = document.documentElement.requestFullscreen
-            ? document.documentElement
-            : container;
+          const fsTarget = document.documentElement.requestFullscreen ? document.documentElement : container;
           fsTarget.requestFullscreen?.().catch(() => {});
         } else {
           document.exitFullscreen?.().catch(() => {});

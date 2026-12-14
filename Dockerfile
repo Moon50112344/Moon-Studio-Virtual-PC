@@ -112,14 +112,37 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xterm \
     xrdp \
     xfce4 \
+    xfce4-appfinder \
     xfce4-terminal \
     xfce4-taskmanager \
     xfce4-screenshooter \
+    xfce4-settings \
+    xfce4-power-manager \
+    xfce4-notifyd \
+    xfce4-pulseaudio-plugin \
     chromium \
     mousepad \
     ristretto \
     engrampa \
     galculator \
+    wine \
+    wine64 \
+    icoutils \
+    cabextract \
+    gvfs \
+    lxpolkit \
+    polkitd \
+    upower \
+    sudo \
+    libnotify-bin \
+    shared-mime-info \
+    exo-utils \
+    xdg-user-dirs \
+    alsa-utils \
+    pulseaudio \
+    pulseaudio-utils \
+    pavucontrol \
+    libasound2-plugins \
     htop \
     git \
     python3 \

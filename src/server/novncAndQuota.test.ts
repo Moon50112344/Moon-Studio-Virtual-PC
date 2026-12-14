@@ -441,9 +441,12 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     assert.equal(novncRes.status, 200);
     const novnc = await novncRes.json();
     assert.equal(novnc.success, true);
-    assert.equal(novnc.vncAvailable, true);
-    assert.equal(novnc.vncSource, 'tigervnc-xfce4');
-    assert.ok(Number.isInteger(novnc.vncPort) && novnc.vncPort >= 5901);
+    const hasVncBinary = fs.existsSync('/usr/bin/Xtigervnc') || fs.existsSync('/usr/bin/Xvnc');
+    assert.equal(novnc.vncAvailable, hasVncBinary);
+    if (hasVncBinary) {
+      assert.equal(novnc.vncSource, 'tigervnc-xfce4');
+      assert.ok(Number.isInteger(novnc.vncPort) && novnc.vncPort >= 5901);
+    }
     assert.equal(novnc.wsPath, `/ws/novnc?vmId=${encodeURIComponent(c1.vm.id)}`);
     assert.equal(novnc.audioWsPath, `/ws/audio?vmId=${encodeURIComponent(c1.vm.id)}`);
     assert.equal(novnc.novncUrl, `/novnc.html?vmId=${encodeURIComponent(c1.vm.id)}`);
@@ -490,24 +493,26 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
         headers: { 'X-Forwarded-For': otherIp },
       })
     ).json();
-    assert.equal(novncOther.vncAvailable, true);
-    assert.notEqual(novncOther.vncPort, novnc.vncPort, 'Each client IP must run on its own isolated VNC display/port');
+    assert.equal(novncOther.vncAvailable, hasVncBinary);
+    if (hasVncBinary) {
+      assert.notEqual(novncOther.vncPort, novnc.vncPort, 'Each client IP must run on its own isolated VNC display/port');
 
-    const rfbBanner = await new Promise<string>((resolve, reject) => {
-      const sock = net.connect(novnc.vncPort, '127.0.0.1');
-      sock.setTimeout(2000);
-      sock.once('data', (chunk) => {
-        const text = chunk.toString('ascii');
-        sock.destroy();
-        resolve(text);
+      const rfbBanner = await new Promise<string>((resolve, reject) => {
+        const sock = net.connect(novnc.vncPort, '127.0.0.1');
+        sock.setTimeout(2000);
+        sock.once('data', (chunk) => {
+          const text = chunk.toString('ascii');
+          sock.destroy();
+          resolve(text);
+        });
+        sock.once('timeout', () => {
+          sock.destroy();
+          reject(new Error(`Timed out reading RFB banner from 127.0.0.1:${novnc.vncPort}`));
+        });
+        sock.once('error', reject);
       });
-      sock.once('timeout', () => {
-        sock.destroy();
-        reject(new Error(`Timed out reading RFB banner from 127.0.0.1:${novnc.vncPort}`));
-      });
-      sock.once('error', reject);
-    });
-    assert.ok(rfbBanner.startsWith('RFB 003.'), `Expected RFB banner, got: ${rfbBanner}`);
+      assert.ok(rfbBanner.startsWith('RFB 003.'), `Expected RFB banner, got: ${rfbBanner}`);
+    }
 
     // Cleanup IP B's isolated machine
     const delOther = await fetch(`${baseUrl}/vms/${cOther.vm.id}`, {
@@ -530,7 +535,7 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     assert.equal(qAfterDel.allowed, true);
     assert.equal(qAfterDel.activeCount, 0);
 
-    // 6. Can now create a replacement VM on that IP
+    // 6. Can now create a replacement VM on that IP and test session sharing security
     const c3Res = await fetch(`${baseUrl}/vms`, {
       method: 'POST',
       headers: {
@@ -542,9 +547,107 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     assert.equal(c3Res.status, 201);
     const c3 = await c3Res.json();
     createdVmIds.push(c3.vm.id);
+
+    // 7. Session sharing with security warning: guest token allows novnc-info/files, denies DELETE/share, and revokes cleanly
+    const guestIp = '198.51.100.77';
+    const shareRes = await fetch(`${baseUrl}/vms/${c3.vm.id}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': testIp,
+      },
+      body: JSON.stringify({ ttlHours: 6 }),
+    });
+    assert.equal(shareRes.status, 200);
+    const shareData = await shareRes.json();
+    assert.equal(shareData.success, true);
+    assert.equal(shareData.active, true);
+    assert.ok(shareData.token && shareData.token.length >= 24);
+    assert.ok(String(shareData.warning).includes('CẢNH BÁO'));
+
+    // Guest IP without token is blocked with 403
+    const blockedGuest = await fetch(`${baseUrl}/vms/${c3.vm.id}/novnc-info`, {
+      headers: { 'X-Forwarded-For': guestIp },
+    });
+    assert.equal(blockedGuest.status, 403);
+
+    // Guest IP WITH valid share token succeeds and sees shareWarning
+    const allowedGuest = await fetch(
+      `${baseUrl}/vms/${c3.vm.id}/novnc-info?share=${encodeURIComponent(shareData.token)}`,
+      { headers: { 'X-Forwarded-For': guestIp } }
+    );
+    assert.equal(allowedGuest.status, 200);
+    const guestInfo = await allowedGuest.json();
+    assert.equal(guestInfo.isSharedGuest, true);
+    assert.equal(guestInfo.isOwner, false);
+    assert.ok(guestInfo.shareWarning && guestInfo.shareWarning.includes('Cảnh báo'));
+
+    // Guest CANNOT delete VM or revoke owner's share link (403 SHARE_OWNER_ONLY)
+    const guestDel = await fetch(
+      `${baseUrl}/vms/${c3.vm.id}?share=${encodeURIComponent(shareData.token)}`,
+      { method: 'DELETE', headers: { 'X-Forwarded-For': guestIp } }
+    );
+    assert.equal(guestDel.status, 403);
+    const guestDelBody = await guestDel.json();
+    assert.equal(guestDelBody.code, 'SHARE_OWNER_ONLY');
+
+    // Owner and shared guest can both trigger verification chime over isolated audio pipeline
+    const ownerAudioRes = await fetch(`${baseUrl}/vms/${c3.vm.id}/audio-test`, {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': testIp },
+    });
+    assert.equal(ownerAudioRes.status, 200);
+    const ownerAudio = await ownerAudioRes.json();
+    assert.equal(ownerAudio.success, true);
+
+    const guestAudioRes = await fetch(
+      `${baseUrl}/vms/${c3.vm.id}/audio-test?share=${encodeURIComponent(shareData.token)}`,
+      {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': guestIp },
+      }
+    );
+    assert.equal(guestAudioRes.status, 200);
+    const guestAudio = await guestAudioRes.json();
+    assert.equal(guestAudio.success, true);
+
+    // Owner revokes share token -> guest immediately gets 403
+    const revokeRes = await fetch(`${baseUrl}/vms/${c3.vm.id}/share`, {
+      method: 'DELETE',
+      headers: { 'X-Forwarded-For': testIp },
+    });
+    assert.equal(revokeRes.status, 200);
+    const afterRevoke = await fetch(
+      `${baseUrl}/vms/${c3.vm.id}/novnc-info?share=${encodeURIComponent(shareData.token)}`,
+      { headers: { 'X-Forwarded-For': guestIp } }
+    );
+    assert.equal(afterRevoke.status, 403);
+
     await fetch(`${baseUrl}/vms/${c3.vm.id}`, {
       method: 'DELETE',
       headers: { 'X-Forwarded-For': testIp },
     });
+  });
+
+  it('builds isolated per-VM PulseAudio & ALSA configs with non-overlapping runtime paths', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'moon-pa-unit-'));
+    try {
+      const envA = vmAudioService.getAudioEnv('vm-pa-a', path.join(tmpRoot, 'a'));
+      const envB = vmAudioService.getAudioEnv('vm-pa-b', path.join(tmpRoot, 'b'));
+      assert.notEqual(envA.HOME, envB.HOME);
+      if (vmAudioService.isPulseAudioAvailable()) {
+        assert.ok(envA.PULSE_SERVER?.startsWith('unix:/tmp/moon-pulse-vm-pa-a/'));
+        assert.ok(envB.PULSE_SERVER?.startsWith('unix:/tmp/moon-pulse-vm-pa-b/'));
+        assert.notEqual(envA.PULSE_SERVER, envB.PULSE_SERVER);
+        const asoundA = fs.readFileSync(path.join(tmpRoot, 'a', '.asoundrc'), 'utf8');
+        assert.ok(asoundA.includes('type pulse'));
+        const paCfgA = vmAudioService.getPulseConfigContent('/tmp/moon-pulse-vm-pa-a/native');
+        assert.ok(paCfgA.includes('sink_name=moon_sink'));
+      }
+    } finally {
+      vmAudioService.stopVmAudio('vm-pa-a');
+      vmAudioService.stopVmAudio('vm-pa-b');
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

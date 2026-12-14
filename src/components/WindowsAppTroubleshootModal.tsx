@@ -11,6 +11,7 @@ import {
   RotateCw,
   Smartphone,
   Key,
+  ArrowRight,
 } from 'lucide-react';
 
 interface WindowsAppTroubleshootModalProps {
@@ -152,9 +153,10 @@ export function WindowsAppTroubleshootModal({
                 <button
                   type="button"
                   onClick={scrollToTerminal}
-                  className="mt-1 text-[11px] text-[#42d6a0] hover:underline font-semibold cursor-pointer"
+                  className="mt-1 inline-flex items-center gap-1 text-[11px] text-[#42d6a0] hover:underline font-semibold cursor-pointer"
                 >
-                  Mở Web Shell ngay →
+                  <span>Mở Web Shell ngay</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>

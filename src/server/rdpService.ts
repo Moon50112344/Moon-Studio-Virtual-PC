@@ -75,11 +75,19 @@ export class RdpServiceManager {
 
     serverLogger.info('RDPService', `Configuring Remote Desktop Services for user ${username}...`);
 
-    // 0. Ensure xrdp and desktop packages are installed (async, non-blocking)
-    if (!fs.existsSync('/usr/sbin/xrdp') || !fs.existsSync('/usr/bin/startxfce4') || !fs.existsSync('/usr/bin/dbus-daemon')) {
-      serverLogger.info('RDPService', 'xrdp or desktop packages missing. Installing required packages...');
+    // 0. Ensure xrdp, PulseAudio, VNC, and complete XFCE4 system packages are installed (async, non-blocking)
+    if (
+      !fs.existsSync('/usr/sbin/xrdp') ||
+      !fs.existsSync('/usr/bin/startxfce4') ||
+      !fs.existsSync('/usr/bin/dbus-daemon') ||
+      !fs.existsSync('/usr/bin/Xtigervnc') ||
+      !fs.existsSync('/usr/bin/ffmpeg') ||
+      !fs.existsSync('/usr/bin/pulseaudio') ||
+      !fs.existsSync('/usr/bin/xfce4-settings-manager')
+    ) {
+      serverLogger.info('RDPService', 'Desktop, audio, VNC, or system packages missing. Installing required packages...');
       const installCmd =
-        'rm -rf /var/cache/apt/archives/partial/* && mkdir -p /var/cache/apt/archives/partial && DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" --no-install-recommends xrdp xorgxrdp xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar chromium dbus dbus-x11 ssl-cert xfce4-terminal desktop-base && apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*';
+        'rm -rf /var/cache/apt/archives/partial/* && mkdir -p /var/cache/apt/archives/partial && DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" --no-install-recommends xrdp xorgxrdp tigervnc-standalone-server xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar chromium dbus dbus-x11 ssl-cert xfce4-terminal xfce4-appfinder xfce4-taskmanager xfce4-screenshooter xfce4-settings xfce4-power-manager xfce4-notifyd xfce4-pulseaudio-plugin polkitd upower sudo libnotify-bin shared-mime-info pulseaudio pulseaudio-utils pavucontrol libasound2-plugins mousepad engrampa galculator ristretto wine wine64 icoutils p7zip-full cabextract gvfs lxpolkit exo-utils tango-icon-theme xdg-user-dirs alsa-utils desktop-base ffmpeg && apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*';
       let installed = false;
       for (let attempt = 1; attempt <= 2 && !installed; attempt++) {
         try {

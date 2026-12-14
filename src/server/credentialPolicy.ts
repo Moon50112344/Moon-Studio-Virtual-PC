@@ -4,7 +4,7 @@ import { SupportedOsId } from './imageManager';
 
 /**
  * Private server-side credential policy for Moon Studio VPS provisioning.
- * - Never exposed in API responses, Discord Embeds, frontend bundles, or exported bot files.
+ * - Never exposed in API responses, share links, or frontend bundles.
  * - Stored in database/state exclusively as salted scrypt hashes and verified in constant time.
  * - Automatically registered in ServerLogger redaction list.
  */
@@ -101,7 +101,7 @@ export interface ProvisionedCredentialPayload {
 
 interface EncryptedVaultEntry {
   vpsId: string;
-  ownerDiscordUserId: string;
+  ownerUserId: string;
   iv: string;
   authTag: string;
   ciphertext: string;
@@ -141,7 +141,7 @@ export class CredentialVault {
   }
 
   public store(
-    ownerDiscordUserId: string,
+    ownerUserId: string,
     payload: ProvisionedCredentialPayload,
     ttlMs = DEFAULT_CREDENTIAL_TTL_MS
   ): void {
@@ -156,7 +156,7 @@ export class CredentialVault {
 
     this.entries.set(payload.vps_id, {
       vpsId: payload.vps_id,
-      ownerDiscordUserId,
+      ownerUserId,
       iv: iv.toString('hex'),
       authTag: authTag.toString('hex'),
       ciphertext: encrypted.toString('hex'),
@@ -192,7 +192,7 @@ export class CredentialVault {
 
   public retrieve(params: {
     vpsId: string;
-    actorDiscordUserId: string;
+    actorUserId: string;
     isAuthorizedAdmin: boolean;
     mode?: 'initial' | 'recovery';
   }): ProvisionedCredentialPayload {
@@ -214,7 +214,7 @@ export class CredentialVault {
       );
     }
 
-    const isOwner = entry.ownerDiscordUserId === params.actorDiscordUserId;
+    const isOwner = entry.ownerUserId === params.actorUserId;
     if (!isOwner && !params.isAuthorizedAdmin) {
       throw new CredentialVaultError(
         403,

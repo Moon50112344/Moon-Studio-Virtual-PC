@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { hypervisor } from './hypervisor';
 import { networkManager } from './network';
@@ -90,6 +91,14 @@ export interface VmRecord {
   ownerIp?: string;
 }
 
+export interface VmShareSession {
+  vmId: string;
+  token: string;
+  createdAt: string;
+  expiresAt: string;
+  createdByIp: string;
+}
+
 export interface VmProvisioningCallbacks {
   onProvisioned?: (vm: VmRecord, actualPassword: string) => void;
   onProvisionFailed?: (vm: VmRecord, reason: string) => void;
@@ -97,7 +106,9 @@ export interface VmProvisioningCallbacks {
 
 export class VmManager {
   private stateFilePath: string;
+  private shareFilePath: string;
   private vms: Map<string, VmRecord> = new Map();
+  private shareSessions: Map<string, VmShareSession> = new Map();
   private primaryVmId = 'vm-moon-win-01';
   private vmLocks: Set<string> = new Set();
   private healthCheckInterval: NodeJS.Timeout | null = null;
@@ -114,7 +125,80 @@ export class VmManager {
       // ignore
     }
     this.stateFilePath = path.join(dataDir, 'vm-state.json');
+    this.shareFilePath = path.join(dataDir, 'share-sessions.json');
     this.loadState();
+    this.loadShareSessions();
+  }
+
+  private loadShareSessions(): void {
+    try {
+      if (!fs.existsSync(this.shareFilePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.shareFilePath, 'utf8'));
+      if (!Array.isArray(raw)) return;
+      const now = Date.now();
+      for (const s of raw) {
+        if (s && typeof s.vmId === 'string' && typeof s.token === 'string' && Date.parse(s.expiresAt) > now) {
+          this.shareSessions.set(s.vmId, s);
+        }
+      }
+    } catch {
+      // ignore corrupt share state
+    }
+  }
+
+  private saveShareSessions(): void {
+    try {
+      const list = Array.from(this.shareSessions.values());
+      fs.writeFileSync(this.shareFilePath, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore
+    }
+  }
+
+  public getShareSessionForVm(vmId: string): VmShareSession | null {
+    const session = this.shareSessions.get(vmId);
+    if (!session) return null;
+    if (Date.parse(session.expiresAt) <= Date.now()) {
+      this.shareSessions.delete(vmId);
+      this.saveShareSessions();
+      return null;
+    }
+    return session;
+  }
+
+  public createShareSession(vmId: string, createdByIp: string, ttlHours = 4): VmShareSession {
+    const now = Date.now();
+    const token = crypto.randomBytes(18).toString('base64url');
+    const session: VmShareSession = {
+      vmId,
+      token,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlHours * 3600 * 1000).toISOString(),
+      createdByIp,
+    };
+    this.shareSessions.set(vmId, session);
+    this.saveShareSessions();
+    serverLogger.info('ShareSession', `Created temporary share session for ${vmId} (expires ${session.expiresAt})`, vmId);
+    return session;
+  }
+
+  public revokeShareSession(vmId: string): boolean {
+    const existed = this.shareSessions.delete(vmId);
+    if (existed) {
+      this.saveShareSessions();
+      serverLogger.info('ShareSession', `Revoked share session for ${vmId}`, vmId);
+    }
+    return existed;
+  }
+
+  public validateShareToken(vmId: string, candidateToken: string | undefined | null): boolean {
+    if (!candidateToken || typeof candidateToken !== 'string') return false;
+    const session = this.getShareSessionForVm(vmId);
+    if (!session) return false;
+    const a = Buffer.from(session.token, 'utf8');
+    const b = Buffer.from(candidateToken.trim(), 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
   }
 
   private loadState(): void {
@@ -1380,6 +1464,7 @@ export class VmManager {
         // ignore
       }
       this.vms.delete(vmId);
+      this.revokeShareSession(vmId);
       if (this.primaryVmId === vmId) {
         this.primaryVmId = this.vms.has('vm-moon-win-01')
           ? 'vm-moon-win-01'
@@ -1582,7 +1667,7 @@ export class VmManager {
         ? [tunnel.lastError]
         : ['bore.pub:7835 unreachable or refused'];
       const relayNotice =
-        `Nhà cung cấp TCP Relay từ chối hoặc bị tường lửa chặn (${refusedList[0]}). Đã kích hoạt phương án dự phòng IP Egress thật (${newEndpoint}); bạn cũng có thể reset IP bằng Discord (/reset-ip vps_id:${vm.id}) hoặc dùng Cloud Web Shell.`;
+        `Nhà cung cấp TCP Relay từ chối hoặc bị tường lửa chặn (${refusedList[0]}). Đã kích hoạt phương án dự phòng IP Egress thật (${newEndpoint}); bạn có thể dùng noVNC Web Console, nút Đổi IP / Cổng hoặc Cloud Web Shell bên dưới.`;
       serverLogger.info(
         'VMManager',
         `IP reload completed in local egress fallback mode for ${vm.name}: ${oldEndpoint} -> ${newEndpoint} (${tunnel.lastError || 'relay blocked'})`,
@@ -1806,7 +1891,7 @@ export class VmManager {
         ? `Máy ảo ${vm.osName} đang chạy trình cài đặt Windows thật trên QEMU (${lifecycleState}). Hãy dùng bảng điều khiển Framebuffer tương tác bên dưới để thao tác trực tiếp; cổng RDP (${endpoint}) sẽ mở khi cài đặt hoàn tất.`
         : isTunnelActive
         ? `Đã kích hoạt Public TCP Relay (${tunnel.providerId || 'bore.pub'}) qua ${endpoint}. Bạn có thể kết nối trực tiếp từ Windows App (mstsc) bằng địa chỉ này!`
-        : 'Lưu ý kết nối: Nhà cung cấp TCP Relay không khả dụng hoặc bị tường lửa chặn. Hệ thống đang dùng IP Egress thật làm dự phòng; hãy dùng Discord (/reset-ip) theo VPS ID hoặc Cloud Web Shell bên dưới.',
+        : 'Lưu ý kết nối: Nhà cung cấp TCP Relay không khả dụng hoặc bị tường lửa chặn. Hệ thống đang dùng IP Egress thật làm dự phòng; hãy mở noVNC Web Console, dùng nút Đổi IP / Cổng hoặc Cloud Web Shell bên dưới.',
     };
   }
 

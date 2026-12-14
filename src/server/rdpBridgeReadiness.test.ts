@@ -150,11 +150,11 @@ test('TunnelInstance.verifyExternalEndpoint marks VERIFIED only when both local 
 test('NetworkManager.reservePort prevents port collisions on allocated secondary VM ports after restart', () => {
   const netMgr = new NetworkManager();
   netMgr.reservePort(3390, 'existing-vm-1');
-  const next = netMgr.allocatePort('new-discord-vm-2');
+  const next = netMgr.allocatePort('new-vm-2');
   assert.equal(next, 3391);
   // Releasing 3389 must be a no-op to protect primary XRDP port
   netMgr.releasePort(3389, 'primary');
-  assert.equal(netMgr.allocatePort('new-discord-vm-3'), 3392);
+  assert.equal(netMgr.allocatePort('new-vm-3'), 3392);
 });
 
 test('HypervisorController.startVmProcess routes Debian 12 to Native Container Host TCP bridge instead of empty QEMU stub', async () => {

@@ -110,6 +110,37 @@ describe('noVNC PC Web Virtual Keyboard & Right-Click Coordinate Mapping', () =>
     // F1 maps to 0xffbe
     const f1 = resolveVirtualKeyDispatch(keyF1, {});
     assert.deepEqual(f1?.seq, [[VNC_KEYSYMS.F1, 'F1']]);
+
+    // Win modifier: first tap toggles win, then Win + R sends Super_L + 'r'
+    const keyWin = allKeys.find((k) => k.id === 'win')!;
+    const keyR = allKeys.find((k) => k.id === 'r')!;
+    const winToggle = resolveVirtualKeyDispatch(keyWin, {});
+    assert.deepEqual(winToggle, { type: 'toggle', modifier: 'win' });
+
+    const winR = resolveVirtualKeyDispatch(keyR, { win: true });
+    assert.ok(winR && winR.type === 'key');
+    assert.deepEqual(winR.seq, [
+      [VNC_KEYSYMS.Super_L, 'MetaLeft'],
+      ['r'.codePointAt(0), 'KeyR'],
+    ]);
+    assert.deepEqual(winR.qmpKeys, ['meta_l', 'r']);
+    assert.equal(winR.clearOneShotMods, true);
+
+    // Tapping Win again when already armed triggers standalone Super_L
+    const winSolo = resolveVirtualKeyDispatch(keyWin, { win: true });
+    assert.deepEqual(winSolo, {
+      type: 'key',
+      seq: [[VNC_KEYSYMS.Super_L, 'MetaLeft']],
+      qmpKeys: ['meta_l'],
+      clearOneShotMods: true,
+    });
+  });
+
+  it('uses structured SVG icon keys instead of emoji or Unicode arrow symbols in PC_KEYBOARD_ROWS', () => {
+    const symbolRegex = /[\u2190-\u2BFF\u2600-\u27BF]/;
+    for (const keyDef of PC_KEYBOARD_ROWS.flat()) {
+      assert.equal(symbolRegex.test(keyDef.label), false, `Found Unicode symbol in label for ${keyDef.id}: ${keyDef.label}`);
+    }
   });
 
   it('clamps client coordinates onto bounded canvas bounds for right-click RFB dispatch', () => {

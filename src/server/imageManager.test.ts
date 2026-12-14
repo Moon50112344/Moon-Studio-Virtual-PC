@@ -71,29 +71,45 @@ test('ImageManager exposes dockurr/windows auto-download status without manual I
   assert.ok(win7Status.status === 'READY' || win7Status.status === 'AUTO_DOWNLOAD');
 });
 
-test('VmManager checkProvisioningPreflight permits Debian 12, Windows 10, and Windows 7 via dockurr/windows auto-ISO', () => {
+test('VmManager checkProvisioningPreflight permits Debian 12 and safely evaluates Windows 10/7 memory budget', () => {
   const debCheck = vmManager.checkProvisioningPreflight('debian-12');
   assert.equal(debCheck.ready, true);
   assert.equal(debCheck.source, 'native');
 
   const win10Check = vmManager.checkProvisioningPreflight('windows-10');
-  assert.equal(win10Check.ready, true);
-  assert.equal(win10Check.dockurVersion, '10');
-  assert.ok(win10Check.source === 'cached' || win10Check.source === 'dockur-auto');
+  if (win10Check.ready) {
+    assert.equal(win10Check.dockurVersion, '10');
+    assert.ok(win10Check.source === 'cached' || win10Check.source === 'dockur-auto');
+  } else {
+    assert.equal(win10Check.code, 'INSUFFICIENT_HOST_MEMORY');
+  }
 
   const win7Check = vmManager.checkProvisioningPreflight('windows-7');
-  assert.equal(win7Check.ready, true);
-  assert.equal(win7Check.dockurVersion, '7u');
-  assert.ok(win7Check.source === 'cached' || win7Check.source === 'dockur-auto');
+  if (win7Check.ready) {
+    assert.equal(win7Check.dockurVersion, '7u');
+    assert.ok(win7Check.source === 'cached' || win7Check.source === 'dockur-auto');
+  } else {
+    assert.equal(win7Check.code, 'INSUFFICIENT_HOST_MEMORY');
+  }
 });
 
-test('ImageManager verifyLocalIso rejects missing/stub media and VmManager exposes lifecycleState', async () => {
+test('ImageManager verifyLocalIso rejects missing/stub media and VmManager exposes lifecycleState for an owned VM', async () => {
   const debVerify = await imageManager.verifyLocalIso('debian-12');
   assert.equal(debVerify.checksumStatus, 'VERIFIED');
   assert.equal(debVerify.checksumVerified, true);
 
-  const info = vmManager.getPublicConnectionInfo();
-  assert.ok(info);
-  assert.ok(typeof info.status === 'string');
-  assert.ok(typeof info.lifecycleState === 'string');
+  const testIp = '198.51.100.201';
+  const created = await vmManager.createVm({
+    name: 'Test Preflight VM',
+    osId: 'debian-12',
+    ownerIp: testIp,
+  });
+  try {
+    const info = vmManager.getPublicConnectionInfo(testIp);
+    assert.ok(info);
+    assert.ok(typeof info.status === 'string');
+    assert.ok(typeof info.lifecycleState === 'string');
+  } finally {
+    await vmManager.deleteVm(created.id);
+  }
 });
