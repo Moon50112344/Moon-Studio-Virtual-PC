@@ -124,7 +124,7 @@ function VsCodeIcon({ className = "w-7 h-7" }: { className?: string }) {
   );
 }
 
-export function AppGameStore() {
+export function AppGameStore({ vmId }: { vmId?: string }) {
   const [catalog, setCatalog] = useState<AppCatalogItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [activeCategory, setActiveCategory] = useState<'all' | 'game' | 'app'>('all');
@@ -137,10 +137,12 @@ export function AppGameStore() {
     message: string;
   } | null>(null);
 
+  const vmQuery = vmId ? `?vmId=${encodeURIComponent(vmId)}` : '';
+
   const fetchCatalog = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/v1/apps');
+      const res = await fetch(`/api/v1/apps${vmQuery}`);
       if (res.ok) {
         const json = await res.json();
         if (json.success && Array.isArray(json.catalog)) {
@@ -156,13 +158,13 @@ export function AppGameStore() {
 
   useEffect(() => {
     fetchCatalog();
-  }, []);
+  }, [vmId]);
 
   const handleInstall = async (appId: string) => {
     setInstallingAppId(appId);
     setNotification(null);
     try {
-      const res = await fetch(`/api/v1/apps/${appId}/install`, {
+      const res = await fetch(`/api/v1/apps/${appId}/install${vmQuery}`, {
         method: 'POST',
       });
       const json = await res.json();
@@ -193,7 +195,7 @@ export function AppGameStore() {
     setLaunchingAppId(appId);
     setNotification(null);
     try {
-      const res = await fetch(`/api/v1/apps/${appId}/launch`, {
+      const res = await fetch(`/api/v1/apps/${appId}/launch${vmQuery}`, {
         method: 'POST',
       });
       const json = await res.json();
@@ -226,7 +228,7 @@ export function AppGameStore() {
     setUninstallingAppId(appId);
     setNotification(null);
     try {
-      const res = await fetch(`/api/v1/apps/${appId}/uninstall`, {
+      const res = await fetch(`/api/v1/apps/${appId}/uninstall${vmQuery}`, {
         method: 'POST',
       });
       const json = await res.json();
@@ -390,7 +392,7 @@ export function AppGameStore() {
                   <span>•</span>
                   <span>Nền tảng: <strong className="text-[#42d6a0]">Roblox Thật Chính Hãng (Không giả lập)</strong></span>
                   <span>•</span>
-                  <span>Lối tắt Desktop: <strong className="text-[#2f8bff]">/home/Administrator/Desktop/Roblox.desktop</strong></span>
+                  <span>Lối tắt Desktop: <strong className="text-[#2f8bff]">{robloxItem.desktopFile || '/home/Administrator/Desktop/Roblox.desktop'}</strong></span>
                 </div>
               </div>
             </div>

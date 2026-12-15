@@ -108,3 +108,19 @@ test('FileTransferService isolates uploads per vmId and creates software icon & 
     fs.rmSync(vmHome, { recursive: true, force: true });
   }
 });
+
+test('FileTransferService rejects executeFile outside allowed VM sandbox', async () => {
+  const outsideHost = await fileTransferService.executeFile('/etc/passwd');
+  assert.equal(outsideHost.success, false);
+  assert.match(outsideHost.output, /ngoài thư mục máy ảo/i);
+
+  const crossVm = await fileTransferService.executeFile('/home/Administrator/Desktop/test.sh', 'vm-isolated-audit');
+  assert.equal(crossVm.success, false);
+  assert.match(crossVm.output, /ngoài thư mục máy ảo/i);
+
+  const vmHome = fileTransferService.getBaseHomeForVm('vm-isolated-audit');
+  if (fs.existsSync(vmHome)) {
+    fs.rmSync(vmHome, { recursive: true, force: true });
+  }
+});
+

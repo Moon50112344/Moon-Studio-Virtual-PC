@@ -209,8 +209,8 @@ export class VmManager {
         if (Array.isArray(data)) {
           for (const item of data) {
             if (!item.ipAddress || item.ipAddress.includes('...') || item.ipAddress.startsWith('169.254.')) {
-              item.ipAddress = '159.223.110.159';
-              item.publicEndpoint = item.publicEndpoint || '159.223.110.159:41735';
+              item.ipAddress = this.cachedEgressIp || '127.0.0.1';
+              item.publicEndpoint = item.publicEndpoint || `${item.ipAddress}:${item.localPort || 3389}`;
             }
             if (!item.osId || !isSupportedOsId(item.osId)) {
               item.osId = 'debian-12';
@@ -227,7 +227,7 @@ export class VmManager {
             if (item.id === this.primaryVmId && item.osId === 'debian-12') {
               if (item.status !== 'Ready') {
                 item.status = 'Ready';
-                item.statusMessage = 'Máy chủ Debian 12 Cloud VPS đang hoạt động bình thường trên hạ tầng Google Cloud.';
+                item.statusMessage = 'Máy chủ Debian 12 Cloud VPS đang hoạt động bình thường trên hạ tầng Cloud VPS.';
               }
               this.syncVmLifecycle(item, 'READY');
               delete item.failureReason;
@@ -327,7 +327,7 @@ export class VmManager {
         if (rdpOk) {
           vm.status = 'Ready';
           delete vm.failureReason;
-          vm.statusMessage = 'Máy chủ Debian 12 Cloud VPS đang hoạt động bình thường trên hạ tầng Google Cloud.';
+          vm.statusMessage = 'Máy chủ Debian 12 Cloud VPS đang hoạt động bình thường trên hạ tầng Cloud VPS.';
           this.saveState();
         } else {
           vm.status = 'Failed';
@@ -346,7 +346,11 @@ export class VmManager {
             if (!egressIp) return;
             const currentVm = this.vms.get(primaryId);
             const curTunnel = tunnelManager.getStatus(primaryId);
-            if (currentVm && !curTunnel.active && (currentVm.ipAddress === '159.223.110.159' || currentVm.ipAddress.includes('...'))) {
+            if (
+              currentVm &&
+              !curTunnel.active &&
+              (currentVm.ipAddress === '159.223.110.159' || currentVm.ipAddress === '127.0.0.1' || currentVm.ipAddress.includes('...'))
+            ) {
               currentVm.ipAddress = egressIp;
               currentVm.publicEndpoint = `${egressIp}:${currentVm.localPort}`;
               currentVm.updatedAt = new Date().toISOString();
@@ -547,7 +551,7 @@ export class VmManager {
       vmId
     );
 
-    const realIp = this.cachedEgressIp || '159.223.110.159';
+    const realIp = this.cachedEgressIp || '127.0.0.1';
     const now = new Date().toISOString();
     const record: VmRecord = {
       id: vmId,
@@ -948,7 +952,7 @@ export class VmManager {
           fallbackHost = liveEgress;
         }
       }
-      const assignedHost = hasPublicTunnel ? tunnel.publicHost : (fallbackHost || '159.223.110.159');
+      const assignedHost = hasPublicTunnel ? tunnel.publicHost : (fallbackHost || '127.0.0.1');
       const endpoint = `${assignedHost}:${assignedPort}`;
 
       if (vm.osId === 'debian-12') {
@@ -990,7 +994,7 @@ export class VmManager {
         vm.publicEndpoint = endpoint;
         delete vm.failureReason;
         vm.statusMessage = verified
-          ? 'Máy chủ đang hoạt động bình thường trên hạ tầng Google Cloud.'
+          ? 'Máy chủ đang hoạt động bình thường trên hạ tầng Cloud VPS.'
           : 'Máy chủ Debian 12 Cloud VPS đang hoạt động (Cloud Web Shell & Local RDP sẵn sàng; Public TCP Relay chưa khả dụng qua tường lửa hiện tại).';
         vm.isExternalVerified = verified;
         vm.updatedAt = completedAt;
@@ -1627,7 +1631,7 @@ export class VmManager {
     if (!hasPublicTunnel) {
       const liveEgressIp = await this.resolveRealEgressIp();
       const assignedHost =
-        liveEgressIp || (vm.ipAddress && !vm.ipAddress.includes('...') ? vm.ipAddress : '159.223.110.159');
+        liveEgressIp || (vm.ipAddress && !vm.ipAddress.includes('...') ? vm.ipAddress : '127.0.0.1');
       const assignedPort = vm.localPort;
       const newEndpoint = `${assignedHost}:${assignedPort}`;
 
@@ -1796,7 +1800,7 @@ export class VmManager {
     return vm;
   }
 
-  public getPublicConnectionInfo(clientIp?: string): {
+  public getPublicConnectionInfo(clientIp?: string, requestHost?: string): {
     ipAddress: string;
     realEgressIp: string;
     ingressHost: string;
@@ -1834,9 +1838,11 @@ export class VmManager {
     const isStoppedOrFailed = vm.status === 'Stopped' || vm.status === 'Failed';
     const isTunnelActive = !isStoppedOrFailed && tunnel.active && Boolean(tunnel.publicPort) && Boolean(tunnel.publicHost);
     const realIp =
-      vm.ipAddress && !vm.ipAddress.includes('...') && (!isTunnelActive && vm.ipAddress === '159.223.110.159' && this.cachedEgressIp ? false : true)
+      vm.ipAddress &&
+      !vm.ipAddress.includes('...') &&
+      !(!isTunnelActive && (vm.ipAddress === '159.223.110.159' || vm.ipAddress === '127.0.0.1') && this.cachedEgressIp)
         ? vm.ipAddress
-        : this.cachedEgressIp || '159.223.110.159';
+        : this.cachedEgressIp || '127.0.0.1';
     const connectionHost = isTunnelActive ? tunnel.publicHost : realIp;
     const port = isTunnelActive ? (tunnel.publicPort || vm.localPort) : vm.localPort;
     const endpoint = vm.status === 'Stopped'
@@ -1847,8 +1853,8 @@ export class VmManager {
       ? 'Unavailable'
       : `${connectionHost}:${port}`;
     const ingressHost = process.env.APP_URL
-      ? process.env.APP_URL.replace(/^https?:\/\//, '')
-      : 'ais-dev-g3czgxt4thcmpa4fqf52fm-90440632741.asia-east1.run.app';
+      ? process.env.APP_URL.replace(/^https?:\/\//, '').replace(/\/+$/, '')
+      : requestHost?.trim() || `${os.hostname()}:${process.env.PORT || 3000}`;
 
     const isVerified = Boolean(vm.isExternalVerified && vm.status === 'Ready');
     const isWindows = vm.osId === 'windows-10' || vm.osId === 'windows-7';
@@ -1998,6 +2004,13 @@ export class VmManager {
         }
       }
     }, 15000);
+  }
+
+  public shutdown(): void {
+    if (this.healthCheckInterval) {
+      clearInterval(this.healthCheckInterval);
+      this.healthCheckInterval = null;
+    }
   }
 }
 

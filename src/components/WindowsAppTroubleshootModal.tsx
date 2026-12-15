@@ -87,7 +87,7 @@ export function WindowsAppTroubleshootModal({
               <li>
                 <strong>PC name (Tên máy tính):</strong> Bắt buộc phải nhập cả IP và PORT dạng:{' '}
                 <code className="text-[#42d6a0] font-mono bg-[#070b14] px-2 py-0.5 rounded border border-[#1e2a44]">
-                  {publicIp}:{port}
+                  {publicIp ? `${publicIp}:${port}` : 'Đang xác định'}
                 </code>
                 {' '}(Không được bỏ qua phần <code className="text-[#2f8bff] font-mono">:{port}</code>).
               </li>
@@ -166,7 +166,7 @@ export function WindowsAppTroubleshootModal({
         {/* Footer */}
         <div className="p-4 border-t border-[#1e2a44] bg-[#0a101d] flex items-center justify-between">
           <span className="text-[11px] text-[#8a99ad] font-mono">
-            Relay: {publicIp}:{port}
+            Relay: {publicIp ? `${publicIp}:${port}` : 'Đang xác định'}
           </span>
           <button
             type="button"

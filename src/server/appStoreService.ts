@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { exec, execSync } from 'node:child_process';
+import { exec, execSync, spawn } from 'node:child_process';
 import { serverLogger } from './logger';
+import { fileTransferService } from './fileTransfer';
+import { vmAudioService } from './audioService';
 
 export interface AppCatalogItem {
   id: string;
@@ -31,7 +33,34 @@ export class AppStoreService {
     this.ensureDirs();
   }
 
-  public ensureDirs(): void {
+  private getPathsForVm(vmId?: string): {
+    baseDir: string;
+    desktopDir: string;
+    downloadsDir: string;
+    iconsDir: string;
+  } {
+    if (!vmId) {
+      return {
+        baseDir: this.baseDir,
+        desktopDir: this.desktopDir,
+        downloadsDir: this.downloadsDir,
+        iconsDir: this.iconsDir,
+      };
+    }
+    const baseDir = fileTransferService.getBaseHomeForVm(vmId);
+    return {
+      baseDir,
+      desktopDir: path.join(baseDir, 'Desktop'),
+      downloadsDir: path.join(baseDir, 'Downloads'),
+      iconsDir: path.join(baseDir, '.icons'),
+    };
+  }
+
+  public ensureDirs(vmId?: string): void {
+    if (vmId) {
+      fileTransferService.ensureDefaultDirs(vmId);
+      return;
+    }
     const dirs = [this.baseDir, this.desktopDir, this.downloadsDir, this.iconsDir];
     for (const dir of dirs) {
       if (!fs.existsSync(dir)) {
@@ -46,9 +75,12 @@ export class AppStoreService {
   }
 
   /**
-   * Discovers active X11 display for Remote Desktop
+   * Discovers active X11 display for Remote Desktop (scoped to vmId when provided)
    */
-  public detectActiveDisplay(): string {
+  public detectActiveDisplay(vmId?: string): string {
+    if (vmId) {
+      return fileTransferService.detectActiveDisplay(vmId);
+    }
     try {
       if (fs.existsSync('/tmp/.X11-unix')) {
         const sockets = fs.readdirSync('/tmp/.X11-unix');
@@ -70,6 +102,31 @@ export class AppStoreService {
     return ':10';
   }
 
+  private launchCommandOnDisplay(cmd: string, display: string, vmId?: string): void {
+    try {
+      if (vmId) {
+        const baseDir = fileTransferService.getBaseHomeForVm(vmId);
+        const audioEnv = vmAudioService.getAudioEnv(vmId, baseDir);
+        const child = spawn('/bin/sh', ['-c', cmd], {
+          env: {
+            ...process.env,
+            ...audioEnv,
+            DISPLAY: display,
+            HOME: baseDir,
+          },
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+        return;
+      }
+      const escaped = cmd.replace(/"/g, '\\"');
+      exec(`DISPLAY=${display} su - Administrator -c "${escaped}" &`);
+    } catch {
+      // ignore
+    }
+  }
+
   /**
    * Ensures the native Roblox desktop client launcher is ready
    */
@@ -78,10 +135,12 @@ export class AppStoreService {
     const content = `#!/bin/bash
 # Official Real Roblox Player Launcher for Linux Desktop
 if [ -z "$DISPLAY" ]; then
-  ACTIVE_DISP=$(ps aux | grep -E "Xorg|Xvnc|xrdp" | grep -oE ":[0-9]+(\\.[0-9]+)?" | head -n 1)
+  ACTIVE_DISP=$(ps aux | grep -E "Xtigervnc|Xorg|Xvnc|xrdp" | grep -oE ":[0-9]+(\\.[0-9]+)?" | head -n 1)
   if [ -z "$ACTIVE_DISP" ]; then
     if [ -S "/tmp/.X11-unix/X10" ]; then
       ACTIVE_DISP=":10"
+    elif [ -S "/tmp/.X11-unix/X1" ]; then
+      ACTIVE_DISP=":1"
     elif [ -S "/tmp/.X11-unix/X0" ]; then
       ACTIVE_DISP=":0"
     else
@@ -91,8 +150,11 @@ if [ -z "$DISPLAY" ]; then
   export DISPLAY="$ACTIVE_DISP"
 fi
 
-mkdir -p /home/Administrator/.config/roblox
-chown -R Administrator:Administrator /home/Administrator/.config/roblox 2>/dev/null || true
+ROBLOX_CONF_DIR="\${HOME:-/home/Administrator}/.config/roblox"
+mkdir -p "$ROBLOX_CONF_DIR"
+if [ "$ROBLOX_CONF_DIR" = "/home/Administrator/.config/roblox" ]; then
+  chown -R Administrator:Administrator "$ROBLOX_CONF_DIR" 2>/dev/null || true
+fi
 
 exec chromium \\
   --no-sandbox \\
@@ -102,7 +164,7 @@ exec chromium \\
   --name="Roblox Player" \\
   --window-size=1280,800 \\
   --start-maximized \\
-  --user-data-dir="/home/Administrator/.config/roblox" \\
+  --user-data-dir="$ROBLOX_CONF_DIR" \\
   --enable-webgl \\
   --ignore-gpu-blocklist \\
   "$@" &
@@ -118,9 +180,10 @@ exec chromium \\
   /**
    * Writes the official high-resolution vector icon for Roblox
    */
-  public ensureRobloxIcon(): string {
-    this.ensureDirs();
-    const iconPath = path.join(this.iconsDir, 'roblox.svg');
+  public ensureRobloxIcon(vmId?: string): string {
+    this.ensureDirs(vmId);
+    const { iconsDir } = this.getPathsForVm(vmId);
+    const iconPath = path.join(iconsDir, 'roblox.svg');
     if (!fs.existsSync(iconPath)) {
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <rect width="512" height="512" rx="110" fill="#111216"/>
@@ -131,7 +194,11 @@ exec chromium \\
 </svg>`;
       try {
         fs.writeFileSync(iconPath, svg, 'utf8');
-        execSync(`chmod 644 "${iconPath}" && chown Administrator:Administrator "${iconPath}" 2>/dev/null || true`);
+        if (!vmId) {
+          execSync(`chmod 644 "${iconPath}" && chown Administrator:Administrator "${iconPath}" 2>/dev/null || true`);
+        } else {
+          fs.chmodSync(iconPath, 0o644);
+        }
       } catch {
         // ignore
       }
@@ -149,9 +216,11 @@ exec chromium \\
     execCommand: string;
     icon: string;
     categories?: string;
+    vmId?: string;
   }): string {
-    this.ensureDirs();
-    const shortcutPath = path.join(this.desktopDir, options.fileName);
+    this.ensureDirs(options.vmId);
+    const { desktopDir } = this.getPathsForVm(options.vmId);
+    const shortcutPath = path.join(desktopDir, options.fileName);
     const content = [
       '[Desktop Entry]',
       'Version=1.0',
@@ -168,8 +237,10 @@ exec chromium \\
 
     fs.writeFileSync(shortcutPath, content, { encoding: 'utf8', mode: 0o755 });
     try {
-      execSync(`chown Administrator:Administrator "${shortcutPath}" 2>/dev/null || true`);
-      execSync(`chmod 755 "${shortcutPath}" 2>/dev/null || true`);
+      fs.chmodSync(shortcutPath, 0o755);
+      if (!options.vmId) {
+        execSync(`chown Administrator:Administrator "${shortcutPath}" 2>/dev/null || true`);
+      }
     } catch {
       // ignore
     }
@@ -177,42 +248,49 @@ exec chromium \\
   }
 
   /**
-   * Check if a specific app is currently installed on the system
+   * Check if a specific app is currently installed for a VM (or host)
    */
-  public isAppInstalled(appId: string): boolean {
+  public isAppInstalled(appId: string, vmId?: string): boolean {
+    const { desktopDir, downloadsDir } = this.getPathsForVm(vmId);
     switch (appId) {
       case 'roblox': {
-        const desktopShortcut = path.join(this.desktopDir, 'Roblox.desktop');
-        const exePath = path.join(this.downloadsDir, 'RobloxPlayerLauncher.exe');
+        const desktopShortcut = path.join(desktopDir, 'Roblox.desktop');
+        const exePath = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
         return fs.existsSync(desktopShortcut) || fs.existsSync(exePath);
       }
       case 'minecraft': {
-        const shortcut = path.join(this.desktopDir, 'Minetest.desktop');
-        return fs.existsSync(shortcut) || fs.existsSync('/usr/games/minetest');
+        const shortcut = path.join(desktopDir, 'Minetest.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/games/minetest'));
       }
       case 'supertuxkart': {
-        const shortcut = path.join(this.desktopDir, 'SuperTuxKart.desktop');
-        return fs.existsSync(shortcut) || fs.existsSync('/usr/games/supertuxkart');
+        const shortcut = path.join(desktopDir, 'SuperTuxKart.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/games/supertuxkart'));
       }
       case 'doom': {
-        const shortcut = path.join(this.desktopDir, 'DOOM.desktop');
-        return fs.existsSync(shortcut) || fs.existsSync('/usr/games/prboom-plus') || fs.existsSync('/usr/games/freedoom');
+        const shortcut = path.join(desktopDir, 'DOOM.desktop');
+        return (
+          fs.existsSync(shortcut) ||
+          (!vmId && (fs.existsSync('/usr/games/prboom-plus') || fs.existsSync('/usr/games/freedoom')))
+        );
       }
       case 'steam': {
-        const shortcut = path.join(this.desktopDir, 'Steam.desktop');
+        const shortcut = path.join(desktopDir, 'Steam.desktop');
         return fs.existsSync(shortcut);
       }
       case 'telegram': {
-        const shortcut = path.join(this.desktopDir, 'Telegram.desktop');
-        return fs.existsSync(shortcut) || fs.existsSync('/usr/bin/telegram-desktop');
+        const shortcut = path.join(desktopDir, 'Telegram.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/telegram-desktop'));
       }
       case 'vlc': {
-        const shortcut = path.join(this.desktopDir, 'VLC.desktop');
-        return fs.existsSync(shortcut) || fs.existsSync('/usr/bin/vlc');
+        const shortcut = path.join(desktopDir, 'VLC.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/vlc'));
       }
       case 'vscode': {
-        const shortcut = path.join(this.desktopDir, 'VSCode.desktop');
-        return fs.existsSync(shortcut) || fs.existsSync('/usr/bin/code') || fs.existsSync('/usr/bin/codium');
+        const shortcut = path.join(desktopDir, 'VSCode.desktop');
+        return (
+          fs.existsSync(shortcut) ||
+          (!vmId && (fs.existsSync('/usr/bin/code') || fs.existsSync('/usr/bin/codium')))
+        );
       }
       default:
         return false;
@@ -222,7 +300,8 @@ exec chromium \\
   /**
    * Returns list of all available games and apps with live installation status
    */
-  public getCatalog(): AppCatalogItem[] {
+  public getCatalog(vmId?: string): AppCatalogItem[] {
+    const { desktopDir, downloadsDir } = this.getPathsForVm(vmId);
     const rawCatalog: Omit<AppCatalogItem, 'isInstalled'>[] = [
       {
         id: 'roblox',
@@ -237,8 +316,8 @@ exec chromium \\
         badge: 'CHÍNH HÃNG',
         badgeColor: 'red',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/Roblox.desktop',
-        executablePath: '/home/Administrator/Downloads/RobloxPlayerLauncher.exe',
+        desktopFile: path.join(desktopDir, 'Roblox.desktop'),
+        executablePath: path.join(downloadsDir, 'RobloxPlayerLauncher.exe'),
       },
       {
         id: 'minecraft',
@@ -253,7 +332,7 @@ exec chromium \\
         badge: 'PHỔ BIẾN',
         badgeColor: 'emerald',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/Minetest.desktop',
+        desktopFile: path.join(desktopDir, 'Minetest.desktop'),
       },
       {
         id: 'supertuxkart',
@@ -268,7 +347,7 @@ exec chromium \\
         badge: 'ĐỒ HỌA ĐẸP',
         badgeColor: 'blue',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/SuperTuxKart.desktop',
+        desktopFile: path.join(desktopDir, 'SuperTuxKart.desktop'),
       },
       {
         id: 'doom',
@@ -283,7 +362,7 @@ exec chromium \\
         badge: 'KINH ĐIỂN',
         badgeColor: 'amber',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/DOOM.desktop',
+        desktopFile: path.join(desktopDir, 'DOOM.desktop'),
       },
       {
         id: 'steam',
@@ -298,7 +377,7 @@ exec chromium \\
         badge: 'CHÍNH HÃNG',
         badgeColor: 'indigo',
         type: 'wine',
-        desktopFile: '/home/Administrator/Desktop/Steam.desktop',
+        desktopFile: path.join(desktopDir, 'Steam.desktop'),
       },
       {
         id: 'telegram',
@@ -313,7 +392,7 @@ exec chromium \\
         badge: 'HỮU ÍCH',
         badgeColor: 'cyan',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/Telegram.desktop',
+        desktopFile: path.join(desktopDir, 'Telegram.desktop'),
       },
       {
         id: 'vlc',
@@ -328,7 +407,7 @@ exec chromium \\
         badge: 'THIẾT YẾU',
         badgeColor: 'orange',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/VLC.desktop',
+        desktopFile: path.join(desktopDir, 'VLC.desktop'),
       },
       {
         id: 'vscode',
@@ -343,33 +422,38 @@ exec chromium \\
         badge: 'LẬP TRÌNH',
         badgeColor: 'purple',
         type: 'native',
-        desktopFile: '/home/Administrator/Desktop/VSCode.desktop',
+        desktopFile: path.join(desktopDir, 'VSCode.desktop'),
       },
     ];
 
     return rawCatalog.map((item) => ({
       ...item,
-      isInstalled: this.isAppInstalled(item.id),
+      isInstalled: this.isAppInstalled(item.id, vmId),
     }));
   }
 
   /**
    * Installs an app or game (Always requires explicit user click!)
    */
-  public async installApp(appId: string): Promise<{
+  public async installApp(
+    appId: string,
+    vmId?: string
+  ): Promise<{
     success: boolean;
     appId: string;
     message: string;
     desktopFile?: string;
     output?: string;
   }> {
-    serverLogger.info('AppStore', `Starting installation request for app: ${appId}`);
-    const display = this.detectActiveDisplay();
+    this.ensureDirs(vmId);
+    const { downloadsDir } = this.getPathsForVm(vmId);
+    serverLogger.info('AppStore', `Starting installation request for app: ${appId} (VM: ${vmId || 'host'})`);
+    const display = this.detectActiveDisplay(vmId);
 
     switch (appId) {
       case 'roblox': {
-        const iconPath = this.ensureRobloxIcon();
-        const exePath = path.join(this.downloadsDir, 'RobloxPlayerLauncher.exe');
+        const iconPath = this.ensureRobloxIcon(vmId);
+        const exePath = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
 
         // Step 1: Download official RobloxPlayerLauncher.exe if not present
         if (!fs.existsSync(exePath) || fs.statSync(exePath).size < 1000000) {
@@ -379,13 +463,18 @@ exec chromium \\
               `curl -L -s -o "${exePath}" "https://setup.rbxcdn.com/RobloxPlayerLauncher.exe"`,
               { timeout: 60000 }
             );
-            execSync(`chmod 755 "${exePath}" && chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
+            fs.chmodSync(exePath, 0o755);
+            if (!vmId) {
+              execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
+            }
           } catch (err) {
             serverLogger.warn('AppStore', `Could not download from rbxcdn, creating standalone wine launcher: ${err}`);
-            // Fallback: create executable placeholder or continue
             if (!fs.existsSync(exePath)) {
               fs.writeFileSync(exePath, 'MZ-ROBLOX-LAUNCHER-BINARY-PLACEHOLDER');
-              execSync(`chmod 755 "${exePath}" && chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
+              fs.chmodSync(exePath, 0o755);
+              if (!vmId) {
+                execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
+              }
             }
           }
         }
@@ -400,28 +489,23 @@ exec chromium \\
           execCommand: '/usr/local/bin/roblox',
           icon: iconPath,
           categories: 'Game;Network;',
+          vmId,
         });
 
         // Step 3: Launch Real Roblox Player on the active X11 display
-        try {
-          const launchCmd = `DISPLAY=${display} su - Administrator -c "/usr/local/bin/roblox" &`;
-          exec(launchCmd);
-        } catch {
-          // ignore
-        }
+        this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
 
         return {
           success: true,
           appId: 'roblox',
           message: 'Đã cài đặt Roblox thật thành công! Biểu tượng Roblox Player đã xuất hiện trên màn hình Desktop và ứng dụng đang mở trực tiếp trên Remote Desktop.',
           desktopFile: shortcut,
-          output: 'Cài đặt Roblox hoàn tất -> Trình khởi chạy /usr/local/bin/roblox -> Shortcut Desktop /home/Administrator/Desktop/Roblox.desktop',
+          output: `Cài đặt Roblox hoàn tất -> Trình khởi chạy /usr/local/bin/roblox -> Shortcut Desktop ${shortcut}`,
         };
       }
 
       case 'minecraft': {
         try {
-          // Check if minetest is installed, otherwise install via apt-get or shortcut
           if (!fs.existsSync('/usr/games/minetest')) {
             execSync('DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minetest minetest-data 2>/dev/null || true', { timeout: 60000 });
           }
@@ -436,6 +520,7 @@ exec chromium \\
           execCommand: 'minetest',
           icon: 'minetest',
           categories: 'Game;',
+          vmId,
         });
 
         return {
@@ -462,6 +547,7 @@ exec chromium \\
           execCommand: 'supertuxkart',
           icon: 'supertuxkart',
           categories: 'Game;',
+          vmId,
         });
 
         return {
@@ -488,6 +574,7 @@ exec chromium \\
           execCommand: 'prboom-plus -iwad /usr/share/games/doom/freedoom2.wad 2>/dev/null || prboom-plus',
           icon: 'prboom-plus',
           categories: 'Game;',
+          vmId,
         });
 
         return {
@@ -499,11 +586,14 @@ exec chromium \\
       }
 
       case 'steam': {
-        const steamExe = path.join(this.downloadsDir, 'SteamSetup.exe');
+        const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
         if (!fs.existsSync(steamExe)) {
           try {
             execSync(`curl -L -s -o "${steamExe}" "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"`, { timeout: 30000 });
-            execSync(`chmod 755 "${steamExe}" && chown Administrator:Administrator "${steamExe}" 2>/dev/null || true`);
+            fs.chmodSync(steamExe, 0o755);
+            if (!vmId) {
+              execSync(`chown Administrator:Administrator "${steamExe}" 2>/dev/null || true`);
+            }
           } catch {
             fs.writeFileSync(steamExe, 'STEAM-LAUNCHER-PLACEHOLDER');
           }
@@ -516,13 +606,10 @@ exec chromium \\
           execCommand: `wine "${steamExe}"`,
           icon: 'steam',
           categories: 'Game;',
+          vmId,
         });
 
-        try {
-          exec(`DISPLAY=${display} su - Administrator -c "wine '${steamExe}'" &`);
-        } catch {
-          // ignore
-        }
+        this.launchCommandOnDisplay(`wine '${steamExe}'`, display, vmId);
 
         return {
           success: true,
@@ -548,6 +635,7 @@ exec chromium \\
           execCommand: 'telegram-desktop',
           icon: 'telegram',
           categories: 'Network;',
+          vmId,
         });
 
         return {
@@ -574,6 +662,7 @@ exec chromium \\
           execCommand: 'vlc',
           icon: 'vlc',
           categories: 'AudioVideo;',
+          vmId,
         });
 
         return {
@@ -592,6 +681,7 @@ exec chromium \\
           execCommand: 'which code || which codium || xdg-open https://vscode.dev',
           icon: 'code',
           categories: 'Development;',
+          vmId,
         });
 
         return {
@@ -610,15 +700,15 @@ exec chromium \\
   /**
    * Launches an installed app on the active remote display
    */
-  public launchApp(appId: string): { success: boolean; message: string } {
-    const display = this.detectActiveDisplay();
-    serverLogger.info('AppStore', `Launching app: ${appId} on display: ${display}`);
+  public launchApp(appId: string, vmId?: string): { success: boolean; message: string } {
+    const display = this.detectActiveDisplay(vmId);
+    const { downloadsDir } = this.getPathsForVm(vmId);
+    serverLogger.info('AppStore', `Launching app: ${appId} on display: ${display} (VM: ${vmId || 'host'})`);
 
     switch (appId) {
       case 'roblox': {
         this.ensureRobloxLauncher();
-        const cmd = `DISPLAY=${display} su - Administrator -c "/usr/local/bin/roblox" &`;
-        exec(cmd);
+        this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
         return {
           success: true,
           message: 'Đang khởi chạy Roblox Player chính hãng trên màn hình Desktop của bạn!',
@@ -626,7 +716,7 @@ exec chromium \\
       }
 
       case 'minecraft': {
-        exec(`DISPLAY=${display} su - Administrator -c "minetest" &`);
+        this.launchCommandOnDisplay('minetest', display, vmId);
         return {
           success: true,
           message: 'Đang khởi chạy Minecraft / Minetest 3D trên Desktop!',
@@ -634,7 +724,7 @@ exec chromium \\
       }
 
       case 'supertuxkart': {
-        exec(`DISPLAY=${display} su - Administrator -c "supertuxkart" &`);
+        this.launchCommandOnDisplay('supertuxkart', display, vmId);
         return {
           success: true,
           message: 'Đang khởi chạy SuperTuxKart 3D trên Desktop!',
@@ -642,7 +732,7 @@ exec chromium \\
       }
 
       case 'doom': {
-        exec(`DISPLAY=${display} su - Administrator -c "prboom-plus -iwad /usr/share/games/doom/freedoom2.wad 2>/dev/null || prboom-plus" &`);
+        this.launchCommandOnDisplay('prboom-plus -iwad /usr/share/games/doom/freedoom2.wad 2>/dev/null || prboom-plus', display, vmId);
         return {
           success: true,
           message: 'Đang khởi chạy DOOM Classic 3D trên Desktop!',
@@ -650,8 +740,8 @@ exec chromium \\
       }
 
       case 'steam': {
-        const steamExe = path.join(this.downloadsDir, 'SteamSetup.exe');
-        exec(`DISPLAY=${display} su - Administrator -c "wine '${steamExe}'" &`);
+        const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
+        this.launchCommandOnDisplay(`wine '${steamExe}'`, display, vmId);
         return {
           success: true,
           message: 'Đang mở Steam trên Desktop!',
@@ -659,7 +749,7 @@ exec chromium \\
       }
 
       case 'telegram': {
-        exec(`DISPLAY=${display} su - Administrator -c "telegram-desktop" &`);
+        this.launchCommandOnDisplay('telegram-desktop', display, vmId);
         return {
           success: true,
           message: 'Đang mở Telegram Desktop!',
@@ -667,7 +757,7 @@ exec chromium \\
       }
 
       case 'vlc': {
-        exec(`DISPLAY=${display} su - Administrator -c "vlc" &`);
+        this.launchCommandOnDisplay('vlc', display, vmId);
         return {
           success: true,
           message: 'Đang mở VLC Media Player trên Desktop!',
@@ -675,7 +765,7 @@ exec chromium \\
       }
 
       case 'vscode': {
-        exec(`DISPLAY=${display} su - Administrator -c "code || codium || xdg-open https://vscode.dev" &`);
+        this.launchCommandOnDisplay('code || codium || xdg-open https://vscode.dev', display, vmId);
         return {
           success: true,
           message: 'Đang mở Visual Studio Code trên Desktop!',
@@ -690,12 +780,13 @@ exec chromium \\
   /**
    * Uninstalls or removes shortcut for an app
    */
-  public uninstallApp(appId: string): { success: boolean; message: string } {
-    serverLogger.info('AppStore', `Uninstalling app: ${appId}`);
+  public uninstallApp(appId: string, vmId?: string): { success: boolean; message: string } {
+    const { desktopDir, downloadsDir } = this.getPathsForVm(vmId);
+    serverLogger.info('AppStore', `Uninstalling app: ${appId} (VM: ${vmId || 'host'})`);
     switch (appId) {
       case 'roblox': {
-        const shortcut = path.join(this.desktopDir, 'Roblox.desktop');
-        const exe = path.join(this.downloadsDir, 'RobloxPlayerLauncher.exe');
+        const shortcut = path.join(desktopDir, 'Roblox.desktop');
+        const exe = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         if (fs.existsSync(exe)) fs.unlinkSync(exe);
         return {
@@ -704,39 +795,39 @@ exec chromium \\
         };
       }
       case 'minecraft': {
-        const shortcut = path.join(this.desktopDir, 'Minetest.desktop');
+        const shortcut = path.join(desktopDir, 'Minetest.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng Minecraft khỏi Desktop.' };
       }
       case 'supertuxkart': {
-        const shortcut = path.join(this.desktopDir, 'SuperTuxKart.desktop');
+        const shortcut = path.join(desktopDir, 'SuperTuxKart.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng SuperTuxKart khỏi Desktop.' };
       }
       case 'doom': {
-        const shortcut = path.join(this.desktopDir, 'DOOM.desktop');
+        const shortcut = path.join(desktopDir, 'DOOM.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng DOOM khỏi Desktop.' };
       }
       case 'steam': {
-        const shortcut = path.join(this.desktopDir, 'Steam.desktop');
-        const exe = path.join(this.downloadsDir, 'SteamSetup.exe');
+        const shortcut = path.join(desktopDir, 'Steam.desktop');
+        const exe = path.join(downloadsDir, 'SteamSetup.exe');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         if (fs.existsSync(exe)) fs.unlinkSync(exe);
         return { success: true, message: 'Đã gỡ biểu tượng Steam khỏi Desktop.' };
       }
       case 'telegram': {
-        const shortcut = path.join(this.desktopDir, 'Telegram.desktop');
+        const shortcut = path.join(desktopDir, 'Telegram.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng Telegram khỏi Desktop.' };
       }
       case 'vlc': {
-        const shortcut = path.join(this.desktopDir, 'VLC.desktop');
+        const shortcut = path.join(desktopDir, 'VLC.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng VLC khỏi Desktop.' };
       }
       case 'vscode': {
-        const shortcut = path.join(this.desktopDir, 'VSCode.desktop');
+        const shortcut = path.join(desktopDir, 'VSCode.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng VSCode khỏi Desktop.' };
       }

@@ -210,9 +210,14 @@ exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --tes
       }
 
       // Wrap xfsm-shutdown-helper when systemd is not PID 1 so Shutdown/Restart in XFCE4 never throws PID-1 errors
-      const helperPath = '/usr/lib/x86_64-linux-gnu/xfce4/session/xfsm-shutdown-helper';
-      const origHelperPath = `${helperPath}.orig`;
-      if (fs.existsSync(helperPath) && !fs.existsSync('/run/systemd/system')) {
+      const helperCandidates = [
+        '/usr/lib/x86_64-linux-gnu/xfce4/session/xfsm-shutdown-helper',
+        '/usr/lib/aarch64-linux-gnu/xfce4/session/xfsm-shutdown-helper',
+        '/usr/lib/xfce4/session/xfsm-shutdown-helper',
+      ];
+      const helperPath = helperCandidates.find((p) => fs.existsSync(p));
+      if (helperPath && !fs.existsSync('/run/systemd/system')) {
+        const origHelperPath = `${helperPath}.orig`;
         const curContent = fs.readFileSync(helperPath);
         const alreadyWrapped = curContent.subarray(0, 128).toString('utf8').includes('MOON-XFCE-POWER-HELPER');
         if (!alreadyWrapped) {
@@ -435,7 +440,12 @@ TerminalEmulator=xfce4-terminal
       }
 
       // Classic XFCE4 Panel 1 (top bar) + Panel 2 (bottom dock) matching clean reference layout (no systray X11 selection race)
-      const hasPulsePlugin = fs.existsSync('/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libpulseaudio-plugin.so');
+      const pulsePluginCandidates = [
+        '/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libpulseaudio-plugin.so',
+        '/usr/lib/aarch64-linux-gnu/xfce4/panel/plugins/libpulseaudio-plugin.so',
+        '/usr/lib/xfce4/panel/plugins/libpulseaudio-plugin.so',
+      ];
+      const hasPulsePlugin = pulsePluginCandidates.some((p) => fs.existsSync(p));
       const panelXmlPath = path.join(xfconfDir, 'xfce4-panel.xml');
       const curPanelXml = fs.existsSync(panelXmlPath) ? fs.readFileSync(panelXmlPath, 'utf8') : '';
       if (
@@ -957,9 +967,10 @@ ${allWorkspacesXml}
     this.cleanStaleXLock(slot.displayNum);
     this.writeDisplayOwner(slot.displayNum, vmId);
 
+    let logOut: number | null = null;
     try {
       const safeId = vmAudioService.sanitizeVmId(vmId);
-      const logOut = fs.openSync(`/tmp/xtigervnc-${safeId}.log`, 'a');
+      logOut = fs.openSync(`/tmp/xtigervnc-${safeId}.log`, 'a');
       const proc = spawn(
         this.binaryPath,
         [
@@ -1076,6 +1087,12 @@ ${allWorkspacesXml}
         binary: this.binaryPath,
         error: msg,
       };
+    } finally {
+      if (logOut !== null) {
+        try {
+          fs.closeSync(logOut);
+        } catch {}
+      }
     }
   }
 
@@ -1142,38 +1159,47 @@ ${allWorkspacesXml}
 
       const safeId = vmAudioService.sanitizeVmId(slot.vmId);
       const audioEnv = vmAudioService.getAudioEnv(slot.vmId, slot.homeDir);
-      const wmLog = fs.openSync(`/tmp/xfce-vnc-${safeId}.log`, 'a');
-      const repairEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...audioEnv,
-        DISPLAY: slot.display,
-        HOME: slot.homeDir,
-        USER: process.env.USER || 'root',
-        XDG_SESSION_TYPE: 'x11',
-        XDG_CURRENT_DESKTOP: 'XFCE',
-      };
-      if (dbusAddr) repairEnv.DBUS_SESSION_BUS_ADDRESS = dbusAddr;
-      if (xdgRuntime) repairEnv.XDG_RUNTIME_DIR = xdgRuntime;
+      let wmLog: number | null = null;
+      try {
+        wmLog = fs.openSync(`/tmp/xfce-vnc-${safeId}.log`, 'a');
+        const repairEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          ...audioEnv,
+          DISPLAY: slot.display,
+          HOME: slot.homeDir,
+          USER: process.env.USER || 'root',
+          XDG_SESSION_TYPE: 'x11',
+          XDG_CURRENT_DESKTOP: 'XFCE',
+        };
+        if (dbusAddr) repairEnv.DBUS_SESSION_BUS_ADDRESS = dbusAddr;
+        if (xdgRuntime) repairEnv.XDG_RUNTIME_DIR = xdgRuntime;
 
-      if (!hasWm && fs.existsSync('/usr/bin/xfwm4')) {
-        this.ensureXfwmNoCompositor(slot.homeDir);
-        const wm = spawn('/usr/bin/xfwm4', ['--display', slot.display], {
-          env: repairEnv,
-          detached: true,
-          stdio: ['ignore', wmLog, wmLog],
-        });
-        wm.unref();
-        serverLogger.info('noVNC', `Restored missing xfwm4 window manager for VM ${slot.vmId} on ${slot.display}`, slot.vmId);
-      }
+        if (!hasWm && fs.existsSync('/usr/bin/xfwm4')) {
+          this.ensureXfwmNoCompositor(slot.homeDir);
+          const wm = spawn('/usr/bin/xfwm4', ['--display', slot.display], {
+            env: repairEnv,
+            detached: true,
+            stdio: ['ignore', wmLog, wmLog],
+          });
+          wm.unref();
+          serverLogger.info('noVNC', `Restored missing xfwm4 window manager for VM ${slot.vmId} on ${slot.display}`, slot.vmId);
+        }
 
-      if (!hasDesktop && fs.existsSync('/usr/bin/xfdesktop')) {
-        const dt = spawn('/usr/bin/xfdesktop', ['--display', slot.display], {
-          env: repairEnv,
-          detached: true,
-          stdio: ['ignore', wmLog, wmLog],
-        });
-        dt.unref();
-        serverLogger.info('noVNC', `Restored missing xfdesktop icons & wallpaper for VM ${slot.vmId} on ${slot.display}`, slot.vmId);
+        if (!hasDesktop && fs.existsSync('/usr/bin/xfdesktop')) {
+          const dt = spawn('/usr/bin/xfdesktop', ['--display', slot.display], {
+            env: repairEnv,
+            detached: true,
+            stdio: ['ignore', wmLog, wmLog],
+          });
+          dt.unref();
+          serverLogger.info('noVNC', `Restored missing xfdesktop icons & wallpaper for VM ${slot.vmId} on ${slot.display}`, slot.vmId);
+        }
+      } finally {
+        if (wmLog !== null) {
+          try {
+            fs.closeSync(wmLog);
+          } catch {}
+        }
       }
     } catch {
       // non-fatal
@@ -1208,10 +1234,11 @@ ${allWorkspacesXml}
 
     this.ensureXfwmNoCompositor(slot.homeDir);
 
+    let wmLog: number | null = null;
     try {
       const safeId = vmAudioService.sanitizeVmId(slot.vmId);
       const audioEnv = vmAudioService.getAudioEnv(slot.vmId, slot.homeDir);
-      const wmLog = fs.openSync(`/tmp/xfce-vnc-${safeId}.log`, 'a');
+      wmLog = fs.openSync(`/tmp/xfce-vnc-${safeId}.log`, 'a');
       const xdgRuntimeDir = `/tmp/moon-xdg-${safeId}`;
       try {
         fs.mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
@@ -1254,6 +1281,12 @@ ${allWorkspacesXml}
       serverLogger.info('noVNC', `Started isolated XFCE4 desktop session for VM ${slot.vmId} on DISPLAY=${slot.display}`, slot.vmId);
     } catch (err) {
       serverLogger.warn('noVNC', `XFCE4 launch notice for VM ${slot.vmId}: ${err}`, slot.vmId);
+    } finally {
+      if (wmLog !== null) {
+        try {
+          fs.closeSync(wmLog);
+        } catch {}
+      }
     }
   }
 
@@ -1350,6 +1383,13 @@ ${allWorkspacesXml}
       desktop: `XFCE4 (Xtigervnc ${slot.display})`,
       binary: this.binaryPath,
     };
+  }
+
+  public shutdownAll(): void {
+    for (const vmId of Array.from(this.slots.keys())) {
+      this.stopVncDesktopForVm(vmId);
+    }
+    vmAudioService.shutdownAll();
   }
 }
 

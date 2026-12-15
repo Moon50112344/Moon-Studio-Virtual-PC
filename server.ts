@@ -8,6 +8,7 @@ import { vmManager } from './src/server/vmManager';
 import { hypervisor } from './src/server/hypervisor';
 import { attachNovncWsUpgrade, attachAudioWsUpgrade } from './src/server/novncWsProxy';
 import { vncDesktopService } from './src/server/vncService';
+import { tunnelManager } from './src/server/tunnel';
 import { extractClientIp, isVmOwnedByIp } from './src/server/ipQuota';
 import { serverLogger } from './src/server/logger';
 import './src/server/credentialPolicy';
@@ -57,8 +58,9 @@ function resolveListenHost(): string {
 }
 
 async function startServer() {
+  fs.mkdirSync('/tmp/uploads', { recursive: true });
   const app = express();
-  app.set('trust proxy', true);
+  app.set('trust proxy', process.env.TRUST_PROXY === 'false' ? false : true);
   const PORT = resolveListenPort();
   const HOST = resolveListenHost();
   const isProd = process.env.NODE_ENV === 'production';
@@ -240,6 +242,18 @@ async function startServer() {
 
   const shutdown = (signal: string) => {
     serverLogger.info('Server', `Received ${signal}, shutting down HTTP server gracefully...`);
+    try {
+      rdpSessionMonitor.stop();
+    } catch {}
+    try {
+      vmManager.shutdown();
+    } catch {}
+    try {
+      tunnelManager.stop();
+    } catch {}
+    try {
+      vncDesktopService.shutdownAll();
+    } catch {}
     httpServer.close(() => {
       process.exit(0);
     });

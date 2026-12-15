@@ -425,10 +425,19 @@ export class FileTransferService {
     appIconUrl?: string | null;
     desktopShortcutPath?: string | null;
   }> {
-    if (!fs.existsSync(filePath)) {
-      return { success: false, output: `File not found: ${filePath}` };
+    const resolvedPath = path.resolve(String(filePath || ''));
+    if (!resolvedPath || !this.isInsideAllowedBase(resolvedPath, vmId)) {
+      return {
+        success: false,
+        output: 'Từ chối thực thi: tệp tin nằm ngoài thư mục máy ảo được phép.',
+      };
     }
 
+    if (!fs.existsSync(resolvedPath)) {
+      return { success: false, output: `File not found: ${resolvedPath}` };
+    }
+
+    filePath = resolvedPath;
     this.ensureDefaultDirs(vmId);
     const ext = path.extname(filePath).toLowerCase();
     const fileName = path.basename(filePath);

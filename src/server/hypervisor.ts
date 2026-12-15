@@ -468,7 +468,7 @@ export class HypervisorController {
         vmId
       );
 
-      const vncDisplay = (hostPort % 100) + 1;
+      const vncDisplay = 91 + (Math.max(0, hostPort - 3390) % 100);
       vncPort = 5900 + vncDisplay;
       try {
         await vncBridgeManager.ensureBridge(vncPort);
@@ -551,7 +551,7 @@ export class HypervisorController {
         vmId
       );
 
-      const vncDisplay = (hostPort % 100) + 1;
+      const vncDisplay = 91 + (Math.max(0, hostPort - 3390) % 100);
       vncPort = 5900 + vncDisplay;
       try {
         await vncBridgeManager.ensureBridge(vncPort);
@@ -669,8 +669,8 @@ export class HypervisorController {
         cores,
         status: 'RUNNING',
         hardwareProfile: {
-          chipset: 'Google Cloud Host / gVisor Container',
-          virtualization: 'Native Host Container (4 vCPU, 12GB RAM)',
+          chipset: 'Native Linux Host / Container Runtime',
+          virtualization: 'Native Host Container',
           networkInterface: hostPort !== 3389
             ? `Direct Cloud Network (TCP Bridge 127.0.0.1:${hostPort} -> 3389)`
             : 'Direct Cloud Network (IPv4 Egress)',

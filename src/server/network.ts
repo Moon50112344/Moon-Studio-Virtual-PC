@@ -1,4 +1,5 @@
 import net from 'node:net';
+import os from 'node:os';
 import { execSync } from 'node:child_process';
 import { serverLogger } from './logger';
 
@@ -47,6 +48,13 @@ export class NetworkManager {
   }
 
   public async getRealPublicIp(): Promise<string> {
+    const envPublicIp = process.env.PUBLIC_EGRESS_IP?.trim();
+    if (envPublicIp && /^[0-9.]+$/.test(envPublicIp)) {
+      this.cachedRealPublicIp = envPublicIp;
+      this.lastIpFetchTime = Date.now();
+      return envPublicIp;
+    }
+
     const now = Date.now();
     // Cache for 60 seconds
     if (this.cachedRealPublicIp && now - this.lastIpFetchTime < 60000) {
@@ -67,10 +75,22 @@ export class NetworkManager {
         return curlOut;
       }
     } catch {
-      // fallback
+      // fallback to local non-internal IPv4 interface
     }
 
-    return this.cachedRealPublicIp || '34.34.244.22';
+    if (!this.cachedRealPublicIp) {
+      const ifaces = os.networkInterfaces();
+      for (const addrs of Object.values(ifaces)) {
+        if (!addrs) continue;
+        for (const iface of addrs) {
+          if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('169.254.')) {
+            return iface.address;
+          }
+        }
+      }
+    }
+
+    return this.cachedRealPublicIp || '127.0.0.1';
   }
 
   public async checkPortOpen(host: string, port: number, timeoutMs = 3000): Promise<boolean> {

@@ -8,14 +8,24 @@ services:
         DOWNLOAD_WIN10: "false"
         DOWNLOAD_WIN7: "false"
     container_name: moon-cloud-windows
+    shm_size: "1gb"
     environment:
-      PORT: "3000"
-      KVM: "N"
-      ACCEL: "tcg"
+      PORT: "${PORT:-3000}"
+      HOST: "${HOST:-0.0.0.0}"
+      KVM: "${KVM:-N}"
+      ACCEL: "${ACCEL:-tcg}"
+      TRUST_PROXY: "${TRUST_PROXY:-true}"
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     volumes:
       - ./data:/app/data
+    # On Linux hosts with hardware virtualization, set KVM=Y and ACCEL=kvm and mount the host KVM device.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PORT:-3000}/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
   iso-downloader:

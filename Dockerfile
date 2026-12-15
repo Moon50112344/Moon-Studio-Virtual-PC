@@ -154,15 +154,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-color-emoji \
     ffmpeg \
     dbus-x11 \
-  && rm -rf /var/lib/apt/lists/* \
-  && cat <<'WINE_WRAPPER' > /usr/local/bin/wine-launcher
+  && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+       dpkg --add-architecture i386 \
+       && apt-get update \
+       && apt-get install -y --no-install-recommends wine32:i386; \
+     fi \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY <<'EOF' /usr/local/bin/wine-launcher
 #!/usr/bin/env bash
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 exec wine "$@"
-WINE_WRAPPER
-  && chmod 755 /usr/local/bin/wine-launcher \
-  && cat <<'WINE_DESKTOP' > /usr/share/applications/wine-exe-runner.desktop
+EOF
+
+COPY <<'EOF' /usr/share/applications/wine-exe-runner.desktop
 [Desktop Entry]
 Type=Application
 Name=Wine Windows Program Loader
@@ -172,9 +178,11 @@ Terminal=false
 Categories=System;Emulator;
 MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;
 NoDisplay=true
-WINE_DESKTOP
-  && sed -i 's/application\/x-ms-dos-executable;//g' /usr/share/applications/engrampa.desktop || true \
-  && update-desktop-database /usr/share/applications || true
+EOF
+
+RUN chmod 755 /usr/local/bin/wine-launcher \
+  && (sed -i 's/application\/x-ms-dos-executable;//g' /usr/share/applications/engrampa.desktop || true) \
+  && (update-desktop-database /usr/share/applications || true)
 
 WORKDIR /app
 
@@ -188,10 +196,13 @@ COPY --from=iso-downloader /app/data/iso /app/data/iso
 RUN npm run build \
   && npm prune --omit=dev \
   && npm cache clean --force \
-  && mkdir -p /app/data/disks /app/data/tpm /app/data/provisioning /app/data/iso
+  && mkdir -p /app/data/disks /app/data/tpm /app/data/provisioning /app/data/iso /app/data/homes /app/data/logs /tmp/uploads
 
 ENV NODE_ENV=production
 
 EXPOSE 3000 3389
 
-CMD ["npm", "start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
+
+CMD ["./node_modules/.bin/tsx", "server.ts"]

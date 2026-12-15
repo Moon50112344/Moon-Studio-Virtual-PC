@@ -13,7 +13,7 @@
     "start": "tsx server.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test"
+    "test": "tsx --test --test-concurrency=1"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

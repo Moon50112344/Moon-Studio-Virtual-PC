@@ -647,7 +647,7 @@ export default function App() {
               </span>
               {data?.networkNotice || (
                 <>
-                  Địa chỉ IPv4 hiển thị là địa chỉ Egress thực tế của máy chủ Google Cloud ({data?.ipAddress || '159.223.110.159'}). Bạn có thể điều khiển qua <strong>QEMU Framebuffer</strong> hoặc <strong>Cloud Web Shell</strong> bên dưới.
+                  Địa chỉ IPv4 hiển thị là địa chỉ Egress thực tế của máy chủ Cloud VPS{data?.ipAddress ? ` (${data.ipAddress})` : ''}. Bạn có thể điều khiển qua <strong>QEMU Framebuffer</strong> hoặc <strong>Cloud Web Shell</strong> bên dưới.
                 </>
               )}
             </div>
@@ -885,7 +885,7 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
                       <span className="text-amber-200/90 text-[11px] sm:text-xs">
-                        <strong>Không thể kết nối bằng Window App / mstsc?</strong> Tường lửa Cloud Run chặn cổng TCP 3389 trực tiếp từ bên ngoài.
+                        <strong>Không thể kết nối bằng Window App / mstsc?</strong> Tường lửa hạ tầng Cloud chặn cổng TCP 3389 trực tiếp từ bên ngoài.
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -1099,7 +1099,7 @@ export default function App() {
         />
 
         {/* File Upload & Execution Manager (2 Modes: Upload to Folder & Auto-Install .exe) */}
-        <FileUploadManager />
+        <FileUploadManager vmId={data?.vmId} />
 
         {/* Real Cloud Web Terminal / Interactive Shell */}
         <CloudWebTerminal />
@@ -1123,7 +1123,7 @@ export default function App() {
         <WindowsAppTroubleshootModal
           isOpen={isTroubleshootModalOpen}
           onClose={() => setIsTroubleshootModalOpen(false)}
-          publicIp={data?.ipAddress || '34.34.244.22'}
+          publicIp={data?.ipAddress || ''}
           port={data?.port || 3389}
         />
 

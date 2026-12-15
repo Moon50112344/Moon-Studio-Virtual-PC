@@ -29,10 +29,15 @@ export class VmAudioService {
   }
 
   public isPulseAudioAvailable(): boolean {
+    const pulseAlsaPluginCandidates = [
+      '/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so',
+      '/usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so',
+      '/usr/lib/alsa-lib/libasound_module_pcm_pulse.so',
+    ];
     return (
       fs.existsSync('/usr/bin/pulseaudio') &&
       fs.existsSync('/usr/bin/parec') &&
-      fs.existsSync('/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so')
+      pulseAlsaPluginCandidates.some((p) => fs.existsSync(p))
     );
   }
 
@@ -218,8 +223,9 @@ load-module module-always-sink
       // ignore
     }
 
+    let pulseLog: number | null = null;
     try {
-      const pulseLog = fs.openSync(`/tmp/moon-pulse-${session.safeId}.log`, 'a');
+      pulseLog = fs.openSync(`/tmp/moon-pulse-${session.safeId}.log`, 'a');
       const daemon = spawn(
         '/usr/bin/pulseaudio',
         [
@@ -254,6 +260,12 @@ load-module module-always-sink
       });
     } catch (err) {
       serverLogger.warn('Audio', `Could not spawn PulseAudio for ${session.vmId}: ${err}`);
+    } finally {
+      if (pulseLog !== null) {
+        try {
+          fs.closeSync(pulseLog);
+        } catch {}
+      }
     }
   }
 
@@ -547,6 +559,12 @@ load-module module-always-sink
       }
     } catch {
       // ignore
+    }
+  }
+
+  public shutdownAll(): void {
+    for (const vmId of Array.from(this.sessions.keys())) {
+      this.stopVmAudio(vmId);
     }
   }
 }

@@ -34,6 +34,8 @@ interface FileItem {
   modifiedAt: string;
   extension: string;
   isExecutable: boolean;
+  appName?: string;
+  appIconUrl?: string | null;
 }
 
 interface UploadResult {
@@ -56,7 +58,7 @@ interface UploadResult {
   };
 }
 
-export function FileUploadManager() {
+export function FileUploadManager({ vmId }: { vmId?: string }) {
   const [activeTab, setActiveTab] = useState<'folder' | 'install' | 'explorer' | 'appstore'>('folder');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [presetDir, setPresetDir] = useState<string>('/home/Administrator/Desktop');
@@ -81,7 +83,9 @@ export function FileUploadManager() {
   const fetchFileList = async (dirToFetch: string) => {
     setLoadingFiles(true);
     try {
-      const res = await fetch(`/api/v1/files/list?dir=${encodeURIComponent(dirToFetch)}`);
+      const qs = new URLSearchParams({ dir: dirToFetch });
+      if (vmId) qs.set('vmId', vmId);
+      const res = await fetch(`/api/v1/files/list?${qs.toString()}`);
       if (res.ok) {
         const json = await res.json();
         if (json.success && Array.isArray(json.files)) {
@@ -99,7 +103,7 @@ export function FileUploadManager() {
     if (activeTab === 'explorer') {
       fetchFileList(explorerDir);
     }
-  }, [activeTab, explorerDir]);
+  }, [activeTab, explorerDir, vmId]);
 
   const handleFileDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -134,6 +138,9 @@ export function FileUploadManager() {
     formData.append('file', selectedFile);
     formData.append('mode', activeTab === 'install' ? 'install' : 'folder');
     formData.append('targetDir', activeTab === 'install' ? '/home/Administrator/Downloads' : targetDirectory);
+    if (vmId) {
+      formData.append('vmId', vmId);
+    }
 
     try {
       setUploadProgress(60);
@@ -173,13 +180,13 @@ export function FileUploadManager() {
       const res = await fetch('/api/v1/files/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath }),
+        body: JSON.stringify({ filePath, ...(vmId ? { vmId } : {}) }),
       });
       const json = await res.json();
       if (res.ok && json.success) {
         setActionNotice(json.output || `Đã khởi chạy tệp ${filePath}!`);
       } else {
-        setActionNotice(`Lỗi thực thi: ${json.error || 'Không thể chạy tệp tin'}`);
+        setActionNotice(`Lỗi thực thi: ${json.error || json.output || 'Không thể chạy tệp tin'}`);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -194,7 +201,9 @@ export function FileUploadManager() {
       return;
     }
     try {
-      const res = await fetch(`/api/v1/files?path=${encodeURIComponent(filePath)}`, {
+      const qs = new URLSearchParams({ path: filePath });
+      if (vmId) qs.set('vmId', vmId);
+      const res = await fetch(`/api/v1/files?${qs.toString()}`, {
         method: 'DELETE',
       });
       const json = await res.json();
@@ -638,6 +647,12 @@ export function FileUploadManager() {
                         <td className="p-3 font-medium text-white flex items-center gap-2">
                           {file.isDirectory ? (
                             <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                          ) : file.appIconUrl ? (
+                            <img
+                              src={file.appIconUrl}
+                              alt={file.appName || file.name}
+                              className="w-5 h-5 rounded border border-white/15 bg-[#0a101d] object-contain shrink-0"
+                            />
                           ) : file.isExecutable ? (
                             <PlayCircle className="w-4 h-4 text-[#42d6a0] shrink-0" />
                           ) : (
@@ -687,7 +702,7 @@ export function FileUploadManager() {
       )}
 
       {/* Tab 4: App & Game Store (Roblox featured, installs only on button click!) */}
-      {activeTab === 'appstore' && <AppGameStore />}
+      {activeTab === 'appstore' && <AppGameStore vmId={vmId} />}
     </section>
   );
 }

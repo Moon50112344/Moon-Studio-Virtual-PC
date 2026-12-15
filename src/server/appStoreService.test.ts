@@ -39,3 +39,33 @@ test('AppStoreService installs Roblox and creates Desktop shortcut', async () =>
   assert.equal(fs.existsSync(result.desktopFile), false);
   assert.equal(appStoreService.isAppInstalled('roblox'), false);
 });
+
+test('AppStoreService isolates app installations per vmId', async () => {
+  const vmA = 'vm-app-iso-a';
+  const vmB = 'vm-app-iso-b';
+  const homeA = path.resolve(process.cwd(), 'data', 'homes', vmA);
+  const homeB = path.resolve(process.cwd(), 'data', 'homes', vmB);
+  try {
+    const res = await appStoreService.installApp('vscode', vmA);
+    assert.equal(res.success, true);
+    assert.ok(res.desktopFile?.startsWith(homeA));
+    assert.equal(fs.existsSync(res.desktopFile!), true);
+
+    assert.equal(appStoreService.isAppInstalled('vscode', vmA), true);
+    assert.equal(appStoreService.isAppInstalled('vscode', vmB), false);
+
+    const catalogA = appStoreService.getCatalog(vmA);
+    const catalogB = appStoreService.getCatalog(vmB);
+    assert.equal(catalogA.find((c) => c.id === 'vscode')?.isInstalled, true);
+    assert.equal(catalogB.find((c) => c.id === 'vscode')?.isInstalled, false);
+    assert.ok(catalogA.find((c) => c.id === 'roblox')?.desktopFile?.startsWith(homeA));
+
+    const uninst = appStoreService.uninstallApp('vscode', vmA);
+    assert.equal(uninst.success, true);
+    assert.equal(appStoreService.isAppInstalled('vscode', vmA), false);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+

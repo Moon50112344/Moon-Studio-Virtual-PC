@@ -116,7 +116,7 @@ export function CloudWebTerminal() {
               </span>
             </div>
             <p className="text-xs text-[#8a99ad]">
-              Mọi câu lệnh thực thi trực tiếp trên máy chủ Google Cloud — Cam kết KHÔNG tạo dữ liệu hoặc IP giả mạo
+              Mọi câu lệnh thực thi trực tiếp trên máy chủ Cloud VPS — Cam kết KHÔNG tạo dữ liệu hoặc IP giả mạo
             </p>
           </div>
         </div>

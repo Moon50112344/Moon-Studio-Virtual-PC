@@ -87,6 +87,54 @@ function requireOwnedVm(req: Request, res: Response, vmId: string) {
   return auth ? auth.vm : null;
 }
 
+function resolveScopedVmId(
+  req: Request,
+  res: Response,
+  explicitVmId?: string,
+  options?: { requireOwner?: boolean }
+): { resolved: boolean; vmId?: string } {
+  const trimmed = typeof explicitVmId === 'string' ? explicitVmId.trim() : '';
+  if (trimmed) {
+    const auth = authorizeVmAccess(req, res, trimmed, options);
+    if (!auth) return { resolved: false };
+    return { resolved: true, vmId: auth.vm.id };
+  }
+
+  const clientIp = extractClientIp(req);
+  const owned = getOwnedVmForIp(vmManager.getAllVms(), clientIp);
+  if (owned) {
+    return { resolved: true, vmId: owned.id };
+  }
+
+  const shareToken = extractShareToken(req);
+  if (shareToken) {
+    const sharedVm = vmManager.getAllVms().find((v) => vmManager.validateShareToken(v.id, shareToken));
+    if (sharedVm) {
+      if (options?.requireOwner) {
+        res.status(403).json({
+          success: false,
+          code: 'SHARE_OWNER_ONLY',
+          error: 'Phiên chia sẻ không được phép thực hiện thao tác quản trị này.',
+        });
+        return { resolved: false };
+      }
+      return { resolved: true, vmId: sharedVm.id };
+    }
+  }
+
+  if (clientIp === '127.0.0.1') {
+    return { resolved: true, vmId: undefined };
+  }
+
+  res.status(403).json({
+    success: false,
+    code: 'VM_REQUIRED',
+    clientIp,
+    error: `Địa chỉ IP ${clientIp} hiện chưa có máy ảo riêng. Vui lòng khởi tạo máy ảo trước khi thao tác tệp hoặc ứng dụng.`,
+  });
+  return { resolved: false };
+}
+
 /**
  * Main User Connection Endpoint (Section VIII & VI)
  * Strictly isolated per client IP: 1 IP / 1 dedicated machine.
@@ -94,7 +142,7 @@ function requireOwnedVm(req: Request, res: Response, vmId: string) {
 apiRouter.get('/connection', async (req: Request, res: Response) => {
   const clientIp = extractClientIp(req);
   const ipQuota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
-  const info = vmManager.getPublicConnectionInfo(clientIp);
+  const info = vmManager.getPublicConnectionInfo(clientIp, req.get('host'));
   if (!info) {
     return res.json({
       success: true,
@@ -328,6 +376,25 @@ apiRouter.post('/logs/diagnostic', async (_req: Request, res: Response) => {
  * Real Cloud Web Terminal / Interactive Shell Execution (100% Real, zero fake)
  */
 apiRouter.post('/terminal/exec', async (req: Request, res: Response) => {
+  const clientIp = extractClientIp(req);
+  const shareToken = extractShareToken(req);
+  const owned = getOwnedVmForIp(vmManager.getAllVms(), clientIp);
+  if (shareToken && !owned) {
+    return res.status(403).json({
+      success: false,
+      code: 'SHARE_OWNER_ONLY',
+      error: 'Phiên chia sẻ không được phép sử dụng Cloud Web Terminal.',
+    });
+  }
+  if (clientIp !== '127.0.0.1' && !owned) {
+    return res.status(403).json({
+      success: false,
+      code: 'VM_REQUIRED',
+      clientIp,
+      error: `Địa chỉ IP ${clientIp} chưa có máy ảo riêng để thực thi lệnh Cloud Web Terminal.`,
+    });
+  }
+
   const cmd = (req.body?.command || '').trim();
   if (!cmd) {
     return res.status(400).json({ success: false, error: 'Câu lệnh không được để trống.' });
@@ -338,9 +405,15 @@ apiRouter.post('/terminal/exec', async (req: Request, res: Response) => {
     return res.status(403).json({ success: false, error: 'Lệnh xóa hệ thống bị chặn để bảo vệ máy chủ.' });
   }
 
+  let execCwd: string | undefined;
+  if (owned) {
+    fileTransferService.ensureDefaultDirs(owned.id);
+    execCwd = fileTransferService.getBaseHomeForVm(owned.id);
+  }
+
   const { exec } = await import('node:child_process');
   const startTime = Date.now();
-  exec(cmd, { timeout: 8000, maxBuffer: 1024 * 512 }, (err, stdout, stderr) => {
+  exec(cmd, { timeout: 8000, maxBuffer: 1024 * 512, ...(execCwd ? { cwd: execCwd } : {}) }, (err, stdout, stderr) => {
     const durationMs = Date.now() - startTime;
     serverLogger.info('WebTerminal', `Executed: "${cmd.substring(0, 50)}" (${durationMs}ms, exit: ${err ? err.code || 1 : 0})`);
     return res.json({
@@ -385,7 +458,7 @@ apiRouter.get('/system-info', async (_req: Request, res: Response) => {
  */
 apiRouter.get('/rdp-download', (req: Request, res: Response) => {
   const clientIp = extractClientIp(req);
-  const info = vmManager.getPublicConnectionInfo(clientIp);
+  const info = vmManager.getPublicConnectionInfo(clientIp, req.get('host'));
   if (!info) {
     return res.status(404).send('VM not available for your IP');
   }
@@ -922,11 +995,14 @@ apiRouter.post('/files/upload', upload.single('file'), async (req: Request, res:
     const mode = (req.body.mode === 'install' ? 'install' : 'folder') as 'folder' | 'install';
     const targetDir = req.body.targetDir as string | undefined;
     const requestedVmId = typeof req.body.vmId === 'string' ? req.body.vmId.trim() : '';
-    let effectiveVmId: string | undefined = requestedVmId || undefined;
-    if (requestedVmId) {
-      const auth = authorizeVmAccess(req, res, requestedVmId);
-      if (!auth) return;
-      effectiveVmId = auth.vm.id;
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) {
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch {
+        // ignore temp cleanup
+      }
+      return;
     }
 
     const result = await fileTransferService.handleUploadedFile({
@@ -934,7 +1010,7 @@ apiRouter.post('/files/upload', upload.single('file'), async (req: Request, res:
       originalFileName: req.file.originalname,
       targetDir,
       mode,
-      vmId: effectiveVmId,
+      vmId: scope.vmId,
     });
 
     return res.json({
@@ -958,13 +1034,9 @@ apiRouter.get('/files/list', (req: Request, res: Response) => {
   try {
     const dir = req.query.dir as string | undefined;
     const requestedVmId = typeof req.query.vmId === 'string' ? req.query.vmId.trim() : '';
-    let effectiveVmId: string | undefined = requestedVmId || undefined;
-    if (requestedVmId) {
-      const auth = authorizeVmAccess(req, res, requestedVmId);
-      if (!auth) return;
-      effectiveVmId = auth.vm.id;
-    }
-    const result = fileTransferService.listFiles(dir, effectiveVmId);
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const result = fileTransferService.listFiles(dir, scope.vmId);
     return res.json({ success: true, ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -982,11 +1054,9 @@ apiRouter.get('/files/icon', (req: Request, res: Response) => {
     if (!file) {
       return res.status(400).json({ success: false, error: 'Missing icon file name' });
     }
-    if (requestedVmId) {
-      const auth = authorizeVmAccess(req, res, requestedVmId);
-      if (!auth) return;
-    }
-    const resolved = fileTransferService.resolveIconPath(file, requestedVmId || undefined);
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const resolved = fileTransferService.resolveIconPath(file, scope.vmId);
     if (!resolved) {
       return res.status(404).json({ success: false, error: 'Icon not found' });
     }
@@ -1013,11 +1083,9 @@ apiRouter.post('/files/execute', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Thiếu đường dẫn tệp tin (filePath).' });
     }
     const requestedVmId = typeof vmId === 'string' ? vmId.trim() : '';
-    if (requestedVmId) {
-      const auth = authorizeVmAccess(req, res, requestedVmId);
-      if (!auth) return;
-    }
-    const result = await fileTransferService.executeFile(String(filePath), requestedVmId || undefined);
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const result = await fileTransferService.executeFile(String(filePath), scope.vmId);
     return res.json({ ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1035,11 +1103,9 @@ apiRouter.delete('/files', (req: Request, res: Response) => {
     if (!filePath) {
       return res.status(400).json({ success: false, error: 'Thiếu đường dẫn tệp tin (path).' });
     }
-    if (requestedVmId) {
-      const auth = authorizeVmAccess(req, res, requestedVmId, { requireOwner: true });
-      if (!auth) return;
-    }
-    const ok = fileTransferService.deleteFile(filePath, requestedVmId || undefined);
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined, { requireOwner: true });
+    if (!scope.resolved) return;
+    const ok = fileTransferService.deleteFile(filePath, scope.vmId);
     return res.json({ success: ok, message: 'Đã xóa tệp tin thành công.' });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1050,9 +1116,12 @@ apiRouter.delete('/files', (req: Request, res: Response) => {
 /**
  * App & Game Store Catalog Endpoint
  */
-apiRouter.get('/apps', (_req: Request, res: Response) => {
+apiRouter.get('/apps', (req: Request, res: Response) => {
   try {
-    const catalog = appStoreService.getCatalog();
+    const requestedVmId = typeof req.query.vmId === 'string' ? req.query.vmId.trim() : '';
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const catalog = appStoreService.getCatalog(scope.vmId);
     return res.json({ success: true, catalog });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1066,7 +1135,15 @@ apiRouter.get('/apps', (_req: Request, res: Response) => {
 apiRouter.post('/apps/:appId/install', async (req: Request, res: Response) => {
   try {
     const { appId } = req.params;
-    const result = await appStoreService.installApp(appId);
+    const requestedVmId =
+      typeof req.query.vmId === 'string'
+        ? req.query.vmId.trim()
+        : typeof req.body?.vmId === 'string'
+        ? req.body.vmId.trim()
+        : '';
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const result = await appStoreService.installApp(appId, scope.vmId);
     return res.json({ ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1080,7 +1157,15 @@ apiRouter.post('/apps/:appId/install', async (req: Request, res: Response) => {
 apiRouter.post('/apps/:appId/launch', (req: Request, res: Response) => {
   try {
     const { appId } = req.params;
-    const result = appStoreService.launchApp(appId);
+    const requestedVmId =
+      typeof req.query.vmId === 'string'
+        ? req.query.vmId.trim()
+        : typeof req.body?.vmId === 'string'
+        ? req.body.vmId.trim()
+        : '';
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const result = appStoreService.launchApp(appId, scope.vmId);
     return res.json({ ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1094,7 +1179,15 @@ apiRouter.post('/apps/:appId/launch', (req: Request, res: Response) => {
 apiRouter.post('/apps/:appId/uninstall', (req: Request, res: Response) => {
   try {
     const { appId } = req.params;
-    const result = appStoreService.uninstallApp(appId);
+    const requestedVmId =
+      typeof req.query.vmId === 'string'
+        ? req.query.vmId.trim()
+        : typeof req.body?.vmId === 'string'
+        ? req.body.vmId.trim()
+        : '';
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined, { requireOwner: true });
+    if (!scope.resolved) return;
+    const result = appStoreService.uninstallApp(appId, scope.vmId);
     return res.json({ ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
