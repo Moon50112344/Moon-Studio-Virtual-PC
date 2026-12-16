@@ -14,6 +14,7 @@ import { appStoreService } from './appStoreService';
 import { extractClientIp, checkIpMachineQuota, isVmOwnedByIp, getOwnedVmForIp } from './ipQuota';
 import { vncDesktopService } from './vncService';
 import { vmAudioService } from './audioService';
+import { rfbControlManager } from './rfbControl';
 import { sanitizePublicRecord } from './credentialPolicy';
 
 const upload = multer({
@@ -721,6 +722,12 @@ apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
   const qmpSocket = proc?.qmpSocketPath || `/tmp/qmp-${vm.id}.sock`;
   const qmpAvailable = Boolean(proc?.pid && fs.existsSync(qmpSocket));
   const shareQs = shareToken ? `&share=${encodeURIComponent(shareToken)}` : '';
+  const shareOnlyQs = shareToken ? `?share=${encodeURIComponent(shareToken)}` : '';
+  const streamCapable = Boolean((vncAvailable && resolvedDisplay && vncDesktopService.isFfmpegAvailable()) || qmpAvailable);
+  const jpgCapable = Boolean(
+    (vncAvailable && resolvedDisplay && (vncDesktopService.isFfmpegAvailable() || fs.existsSync('/usr/bin/import'))) ||
+      qmpAvailable
+  );
 
   return res.json({
     success: true,
@@ -736,6 +743,11 @@ apiRouter.get('/vms/:id/novnc-info', async (req: Request, res: Response) => {
     vncSource,
     desktopName,
     qmpAvailable,
+    streamAvailable: streamCapable,
+    jpgAvailable: jpgCapable,
+    screenJpgPath: `/api/v1/vms/${encodeURIComponent(vm.id)}/screen.jpg${shareOnlyQs}`,
+    streamMjpegPath: `/api/v1/vms/${encodeURIComponent(vm.id)}/stream.mjpeg${shareOnlyQs}`,
+    vncInputPath: `/api/v1/vms/${encodeURIComponent(vm.id)}/vnc-input${shareOnlyQs}`,
     wsPath: `/ws/novnc?vmId=${encodeURIComponent(vm.id)}${shareQs}`,
     audioAvailable: vmAudioService.isAudioPipelineAvailable(),
     audioWsPath: `/ws/audio?vmId=${encodeURIComponent(vm.id)}${shareQs}`,
@@ -878,6 +890,249 @@ apiRouter.get('/vms/:id/screenshot', async (req: Request, res: Response) => {
     res.setHeader('X-Framebuffer-Height', String(shot.height));
   }
   return res.send(shot.buffer);
+});
+
+async function resolveVmDisplayTarget(vmId: string, osId: string, status: string) {
+  const proc = hypervisor.getVmProcess(vmId);
+  if (proc?.vncPort && Number.isInteger(proc.vncPort)) {
+    const open = await vncDesktopService.isPortOpen(proc.vncPort, '127.0.0.1', 450);
+    if (open) {
+      return { source: 'qemu' as const, vncPort: proc.vncPort, display: null as string | null };
+    }
+  }
+  if (osId === 'debian-12' && status !== 'Stopped' && status !== 'Failed') {
+    const vncStatus = await vncDesktopService.ensureDebianVncDesktop(vmId);
+    if (vncStatus.running) {
+      return { source: 'tigervnc-xfce4' as const, vncPort: vncStatus.port, display: vncStatus.display };
+    }
+  }
+  return null;
+}
+
+/**
+ * Lightweight JPG Snapshot Endpoint (for JPG Polling Mode or Instant Snapshot Download)
+ */
+apiRouter.get('/vms/:id/screen.jpg', async (req: Request, res: Response) => {
+  const auth = authorizeVmAccess(req, res, req.params.id);
+  if (!auth) return;
+  const { vm } = auth;
+  const quality = Math.max(20, Math.min(98, Number(req.query.q) || 75));
+  const maxWidthRaw = Number(req.query.w);
+  const maxWidth = Number.isFinite(maxWidthRaw) && maxWidthRaw >= 320 ? Math.min(1920, maxWidthRaw) : undefined;
+  const download = req.query.download === '1' || req.query.download === 'true';
+
+  const target = await resolveVmDisplayTarget(vm.id, vm.osId, vm.status);
+  if (target?.source === 'tigervnc-xfce4' && target.display) {
+    const jpgBuf = await vncDesktopService.captureX11Jpeg(target.display, { quality, maxWidth });
+    if (jpgBuf) {
+      const dims = await rfbControlManager.getDimensions(vm.id, '127.0.0.1', target.vncPort);
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('X-Screen-Width', String(dims.width));
+      res.setHeader('X-Screen-Height', String(dims.height));
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="moon-desktop-${vm.id}.jpg"`);
+      }
+      return res.send(jpgBuf);
+    }
+  }
+
+  const shot = await hypervisor.takeScreenshotBuffer(vm.id);
+  if (shot) {
+    const jpgBuf = await vncDesktopService.convertPngToJpeg(shot.buffer, { quality, maxWidth });
+    if (jpgBuf) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      if (shot.width > 0 && shot.height > 0) {
+        res.setHeader('X-Screen-Width', String(shot.width));
+        res.setHeader('X-Screen-Height', String(shot.height));
+      }
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="moon-desktop-${vm.id}.jpg"`);
+      }
+      return res.send(jpgBuf);
+    }
+  }
+
+  return res.status(503).json({
+    success: false,
+    code: 'SCREEN_CAPTURE_UNAVAILABLE',
+    error: 'Màn hình đồ họa hoặc ffmpeg x11grab hiện chưa sẵn sàng trên máy chủ này.',
+  });
+});
+
+/**
+ * Live MJPEG Stream Endpoint (`multipart/x-mixed-replace; boundary=moonframe`)
+ */
+apiRouter.get('/vms/:id/stream.mjpeg', async (req: Request, res: Response) => {
+  const auth = authorizeVmAccess(req, res, req.params.id);
+  if (!auth) return;
+  const { vm } = auth;
+  const fps = Math.max(2, Math.min(25, Math.round(Number(req.query.fps) || 12)));
+  const quality = Math.max(20, Math.min(95, Math.round(Number(req.query.q) || 68)));
+  const maxWidthRaw = Number(req.query.w);
+  const maxWidth = Number.isFinite(maxWidthRaw) && maxWidthRaw >= 320 ? Math.min(1920, maxWidthRaw) : undefined;
+  const boundary = 'moonframe';
+
+  const target = await resolveVmDisplayTarget(vm.id, vm.osId, vm.status);
+  if (target?.source === 'tigervnc-xfce4' && target.display) {
+    const proc = vncDesktopService.spawnX11MjpegStream(target.display, { fps, quality, maxWidth, boundary });
+    if (!proc || !proc.stdout) {
+      return res.status(503).json({
+        success: false,
+        code: 'STREAM_UNAVAILABLE',
+        error: 'ffmpeg không sẵn sàng để truyền luồng MJPEG.',
+      });
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', `multipart/x-mixed-replace; boundary=${boundary}`);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    const stopProc = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        proc.stdout?.unpipe(res);
+      } catch {}
+      try {
+        if (proc.exitCode === null) proc.kill('SIGKILL');
+      } catch {}
+    };
+
+    proc.stdout.pipe(res, { end: false });
+    proc.on('close', () => {
+      if (!closed && !res.writableEnded) {
+        try {
+          res.end();
+        } catch {}
+      }
+      closed = true;
+    });
+    proc.on('error', stopProc);
+    req.on('close', stopProc);
+    res.on('close', stopProc);
+    res.on('error', stopProc);
+    return;
+  }
+
+  // Fallback for QEMU VMs (QMP PNG -> MJPEG loop)
+  const testShot = await hypervisor.takeScreenshotBuffer(vm.id);
+  if (!testShot) {
+    return res.status(503).json({
+      success: false,
+      code: 'STREAM_UNAVAILABLE',
+      error: 'Máy ảo chưa bật hiển thị đồ họa để truyền stream.',
+    });
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', `multipart/x-mixed-replace; boundary=${boundary}`);
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  req.on('close', () => {
+    closed = true;
+  });
+  res.on('close', () => {
+    closed = true;
+  });
+
+  const frameDelayMs = Math.max(40, Math.round(1000 / fps));
+  while (!closed && !res.writableEnded) {
+    const started = Date.now();
+    const shot = await hypervisor.takeScreenshotBuffer(vm.id);
+    if (closed || res.writableEnded) break;
+    if (shot) {
+      const jpg = await vncDesktopService.convertPngToJpeg(shot.buffer, { quality, maxWidth });
+      if (jpg && !closed && !res.writableEnded) {
+        const header = `--${boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpg.length}\r\n\r\n`;
+        res.write(header);
+        res.write(jpg);
+        res.write('\r\n');
+      }
+    }
+    const elapsed = Date.now() - started;
+    const wait = Math.max(15, frameDelayMs - elapsed);
+    await new Promise((r) => setTimeout(r, wait));
+  }
+  if (!res.writableEnded) {
+    try {
+      res.end();
+    } catch {}
+  }
+});
+
+/**
+ * Lightweight VNC RFB Control Input Endpoint for Stream (MJPEG) & JPG Snapshot Modes
+ * Forwards mouse move/click/down/up/wheel and keysyms directly over local RFB control socket.
+ */
+apiRouter.post('/vms/:id/vnc-input', async (req: Request, res: Response) => {
+  const auth = authorizeVmAccess(req, res, req.params.id);
+  if (!auth) return;
+  const { vm } = auth;
+  const body = req.body || {};
+  const inputType = typeof body.type === 'string' ? body.type : '';
+
+  const target = await resolveVmDisplayTarget(vm.id, vm.osId, vm.status);
+  if (!target?.vncPort) {
+    return res.status(503).json({ success: false, error: 'VNC target unavailable for input forwarding' });
+  }
+
+  const mouseActionMap: Record<string, 'move' | 'click' | 'down' | 'up' | 'wheel'> = {
+    mouse_move: 'move',
+    mouse_click: 'click',
+    mouse_down: 'down',
+    mouse_up: 'up',
+    mouse_wheel: 'wheel',
+  };
+  const mouseAction = mouseActionMap[inputType];
+  if (mouseAction) {
+    const ok = await rfbControlManager.sendMouse(vm.id, '127.0.0.1', target.vncPort, {
+      action: mouseAction,
+      normX: typeof body.normX === 'number' ? body.normX : undefined,
+      normY: typeof body.normY === 'number' ? body.normY : undefined,
+      button: body.button === 'right' || body.button === 'middle' ? body.button : 'left',
+      direction: body.direction === 'up' ? 'up' : 'down',
+      ticks: typeof body.ticks === 'number' ? body.ticks : undefined,
+    });
+    return res.json({ success: ok });
+  }
+
+  if (inputType === 'key_combo' && Array.isArray(body.keysyms)) {
+    const ok = await rfbControlManager.sendKeys(vm.id, '127.0.0.1', target.vncPort, {
+      combo: body.keysyms.map((k: unknown) => Number(k)),
+    });
+    return res.json({ success: ok });
+  }
+
+  if (inputType === 'key_seq' && Array.isArray(body.keysyms)) {
+    const ok = await rfbControlManager.sendKeys(vm.id, '127.0.0.1', target.vncPort, {
+      sequence: body.keysyms.map((k: unknown) => Number(k)),
+    });
+    return res.json({ success: ok });
+  }
+
+  if (inputType === 'key' && Number.isFinite(Number(body.keysym))) {
+    const ok = await rfbControlManager.sendKeys(vm.id, '127.0.0.1', target.vncPort, {
+      single: {
+        keysym: Number(body.keysym),
+        down: typeof body.down === 'boolean' ? body.down : undefined,
+      },
+    });
+    return res.json({ success: ok });
+  }
+
+  return res.status(400).json({ success: false, error: 'Unsupported vnc-input payload' });
 });
 
 /**

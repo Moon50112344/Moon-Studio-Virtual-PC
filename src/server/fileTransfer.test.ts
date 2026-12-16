@@ -124,3 +124,34 @@ test('FileTransferService rejects executeFile outside allowed VM sandbox', async
   }
 });
 
+test('FileTransferService enforces Windows 10 Wine prefix and upgrades Win7 registry entries', () => {
+  const vmHome = fileTransferService.getBaseHomeForVm('vm-win10-prefix-test');
+  const winePrefix = path.join(vmHome, '.wine');
+  try {
+    fs.mkdirSync(winePrefix, { recursive: true });
+    // Simulate an old Windows 7 Wine registry file
+    fs.writeFileSync(
+      path.join(winePrefix, 'user.reg'),
+      'WINE REGISTRY Version 2\n\n[Software\\\\Wine]\n"Version"="win7"\n'
+    );
+    fs.writeFileSync(
+      path.join(winePrefix, 'system.reg'),
+      'WINE REGISTRY Version 2\n\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]\n"CurrentVersion"="6.1"\n"CurrentBuildNumber"="7601"\n"ProductName"="Microsoft Windows 7"\n'
+    );
+
+    fileTransferService.ensureWineWin10Prefix(winePrefix, vmHome);
+
+    const userReg = fs.readFileSync(path.join(winePrefix, 'user.reg'), 'utf8');
+    const systemReg = fs.readFileSync(path.join(winePrefix, 'system.reg'), 'utf8');
+    assert.ok(userReg.includes('"Version"="win10"'), 'Expected user.reg to be upgraded to win10');
+    assert.ok(!userReg.includes('"Version"="win7"'), 'Expected old win7 version entry to be replaced');
+    assert.ok(systemReg.includes('"CurrentVersion"="10.0"'));
+    assert.ok(systemReg.includes('"CurrentBuildNumber"="19045"'));
+    assert.ok(systemReg.includes('"ProductName"="Windows 10 Pro"'));
+    assert.ok(fs.existsSync(path.join(winePrefix, '.moon-win10-v1')));
+  } finally {
+    fs.rmSync(vmHome, { recursive: true, force: true });
+  }
+});
+
+

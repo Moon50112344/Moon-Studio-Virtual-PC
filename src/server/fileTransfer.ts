@@ -413,6 +413,123 @@ export class FileTransferService {
     return info;
   }
 
+  /**
+   * Ensures a Wine prefix reports Windows 10 (Build 19045) instead of Wine's default Windows 7.
+   * Uses both fast registry file patching and `wine reg import` (when Wine is installed),
+   * gated by a `.moon-win10-v1` marker file so subsequent .exe launches have zero overhead.
+   */
+  public ensureWineWin10Prefix(
+    winePrefix: string,
+    baseHome?: string
+  ): { configured: boolean; alreadyConfigured: boolean; win10Version: string } {
+    const markerPath = path.join(winePrefix, '.moon-win10-v1');
+    const userRegPath = path.join(winePrefix, 'user.reg');
+
+    try {
+      fs.mkdirSync(winePrefix, { recursive: true });
+    } catch {
+      return { configured: false, alreadyConfigured: false, win10Version: 'win10' };
+    }
+
+    if (fs.existsSync(markerPath)) {
+      if (!fs.existsSync(userRegPath) || fs.readFileSync(userRegPath, 'utf8').includes('"Version"="win10"')) {
+        return { configured: true, alreadyConfigured: true, win10Version: 'win10' };
+      }
+    }
+
+    const wineBin = fs.existsSync('/usr/bin/wine')
+      ? '/usr/bin/wine'
+      : fs.existsSync('/usr/bin/wine64')
+      ? '/usr/bin/wine64'
+      : null;
+
+    if (wineBin) {
+      const regContent = [
+        'Windows Registry Editor Version 5.00',
+        '',
+        '[HKEY_CURRENT_USER\\Software\\Wine]',
+        '"Version"="win10"',
+        '',
+        '[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]',
+        '"ProductName"="Windows 10 Pro"',
+        '"CurrentVersion"="10.0"',
+        '"CurrentBuild"="19045"',
+        '"CurrentBuildNumber"="19045"',
+        '"CSDVersion"=""',
+        '"CurrentMajorVersionNumber"=dword:0000000a',
+        '"CurrentMinorVersionNumber"=dword:00000000',
+        '',
+        '[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Windows]',
+        '"CSDVersion"=dword:00000000',
+        '',
+      ].join('\r\n');
+
+      const tmpReg = path.join(os.tmpdir(), `moon-win10-${process.pid}-${Date.now()}.reg`);
+      const regEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: baseHome || path.dirname(winePrefix),
+        WINEPREFIX: winePrefix,
+        WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
+        WINEDEBUG: '-all',
+      };
+      delete regEnv.DISPLAY;
+
+      try {
+        fs.writeFileSync(tmpReg, regContent, 'utf8');
+        if (!fs.existsSync(path.join(winePrefix, 'system.reg')) && fs.existsSync('/usr/bin/wineboot')) {
+          try {
+            execFileSync('/usr/bin/wineboot', ['--init'], { env: regEnv, timeout: 15000, stdio: 'ignore' });
+          } catch {
+            // proceed to reg import even if wineboot times out
+          }
+        }
+        execFileSync(wineBin, ['reg', 'import', tmpReg], {
+          env: regEnv,
+          timeout: 12000,
+          stdio: 'ignore',
+        });
+      } catch (err) {
+        serverLogger.warn('FileTransfer', `Wine reg import win10 notice: ${err}`);
+      } finally {
+        try {
+          if (fs.existsSync(tmpReg)) fs.unlinkSync(tmpReg);
+        } catch {}
+      }
+    }
+
+    // Also guarantee deterministic user.reg / system.reg markers even in environments without live Wine
+    try {
+      let userReg = fs.existsSync(userRegPath) ? fs.readFileSync(userRegPath, 'utf8') : 'WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21\n\n';
+      if (!userReg.includes('[Software\\\\Wine]')) {
+        userReg += '\n[Software\\\\Wine]\n"Version"="win10"\n';
+      } else if (!userReg.includes('"Version"="win10"')) {
+        userReg = userReg.replace(/"Version"="[^"]*"/g, '"Version"="win10"');
+        if (!userReg.includes('"Version"="win10"')) {
+          userReg = userReg.replace('[Software\\\\Wine]', '[Software\\\\Wine]\n"Version"="win10"');
+        }
+      }
+      fs.writeFileSync(userRegPath, userReg, 'utf8');
+
+      const systemRegPath = path.join(winePrefix, 'system.reg');
+      if (fs.existsSync(systemRegPath)) {
+        let sysReg = fs.readFileSync(systemRegPath, 'utf8');
+        if (sysReg.includes('[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]')) {
+          sysReg = sysReg
+            .replace(/"ProductName"="[^"]*"/, '"ProductName"="Windows 10 Pro"')
+            .replace(/"CurrentVersion"="[^"]*"/, '"CurrentVersion"="10.0"')
+            .replace(/"CurrentBuild"="[^"]*"/, '"CurrentBuild"="19045"')
+            .replace(/"CurrentBuildNumber"="[^"]*"/, '"CurrentBuildNumber"="19045"');
+          fs.writeFileSync(systemRegPath, sysReg, 'utf8');
+        }
+      }
+
+      fs.writeFileSync(markerPath, 'win10\n', 'utf8');
+      return { configured: true, alreadyConfigured: false, win10Version: 'win10' };
+    } catch {
+      return { configured: false, alreadyConfigured: false, win10Version: 'win10' };
+    }
+  }
+
   public async executeFile(
     filePath: string,
     vmId?: string
@@ -450,18 +567,28 @@ export class FileTransferService {
       `Initiating execution for ${filePath} (Type: ${ext}, VM: ${vmId || 'host'}, DISPLAY: ${display})`
     );
 
-    // 1. Windows Executable (.exe / .msi) -> Create Desktop shortcut with extracted icon, then run with Wine
+    // 1. Windows Executable (.exe / .msi) -> Upgrade Wine prefix to Windows 10, create Desktop shortcut, run with Wine
     if (ext === '.exe' || ext === '.msi') {
       const winePrefix = path.join(baseHome, '.wine');
+      this.ensureWineWin10Prefix(winePrefix, baseHome);
+
       const desktopDir = path.join(baseHome, 'Desktop');
       fs.mkdirSync(desktopDir, { recursive: true });
       const safeDesktopSlug = path.parse(fileName).name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'app';
       const desktopShortcutPath = path.join(desktopDir, `${safeDesktopSlug}.desktop`);
       const isMsi = ext === '.msi';
+      const isRobloxExe = fileName.toLowerCase().includes('roblox');
+      const hasWineLauncher = fs.existsSync('/usr/local/bin/wine-launcher');
       const wineBin = fs.existsSync('/usr/bin/wine') ? 'wine' : 'wine64';
-      const execLine = isMsi
+      const execLine = hasWineLauncher
+        ? `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" /usr/local/bin/wine-launcher "${filePath}"`
+        : isMsi
         ? `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" ${wineBin} msiexec /i "${filePath}"`
         : `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" ${wineBin} "${filePath}"`;
+
+      const robloxNotice = isRobloxExe
+        ? '\nLưu ý Roblox trên Linux/Wine: Đã chuyển Wine sang Windows 10 (Build 19045) để vượt lỗi Win 7/8.1, tuy nhiên chống gian lận Hyperion/Byfron của Roblox hiện chặn game 3D gốc chạy trong Wine Linux. Để chơi trực tiếp nên dùng trình duyệt Chromium (Cloud Gaming) hoặc máy ảo Windows 10 có KVM.'
+        : '';
 
       try {
         const desktopEntry = [
@@ -469,7 +596,7 @@ export class FileTransferService {
           'Version=1.0',
           'Type=Application',
           `Name=${iconMeta.appTitle}`,
-          `Comment=Windows Application (${fileName}) via Wine`,
+          `Comment=Windows Application (${fileName}) via Wine (Windows 10)`,
           `Exec=${execLine}`,
           `Icon=${iconMeta.iconPath || 'wine'}`,
           'Terminal=false',
@@ -491,7 +618,7 @@ export class FileTransferService {
       if (!fs.existsSync('/usr/bin/wine') && !fs.existsSync('/usr/bin/wine64')) {
         return {
           success: false,
-          output: 'Wine chưa được cài đặt trong container (đã tạo shortcut & icon trên Desktop).',
+          output: `Wine chưa được cài đặt trong container (đã cấu hình prefix Win 10 & tạo shortcut trên Desktop).${robloxNotice}`,
           command: execLine,
           appName: iconMeta.appTitle,
           appIconUrl: iconMeta.iconApiUrl,
@@ -558,7 +685,7 @@ export class FileTransferService {
         child.on('error', (err) => {
           finish({
             success: false,
-            output: `Lỗi khởi chạy Wine cho ${fileName}: ${err.message}`,
+            output: `Lỗi khởi chạy Wine cho ${fileName}: ${err.message}${robloxNotice}`,
             pid: child.pid,
             command: execLine,
             appName: iconMeta.appTitle,
@@ -574,8 +701,9 @@ export class FileTransferService {
             finish({
               success: true,
               output:
-                combined ||
-                `Đã cài đặt & khởi chạy ${iconMeta.appTitle} (${fileName}) qua Wine (shortcut trên Desktop).`,
+                (combined ||
+                  `Đã cài đặt & khởi chạy ${iconMeta.appTitle} (${fileName}) qua Wine Windows 10 (shortcut trên Desktop).`) +
+                robloxNotice,
               pid: child.pid,
               command: execLine,
               appName: iconMeta.appTitle,
@@ -585,9 +713,10 @@ export class FileTransferService {
           } else {
             finish({
               success: hasShortcut,
-              output: hasShortcut
-                ? `Đã tạo shortcut ${iconMeta.appTitle} trên Desktop và chạy Wine (mã thoát ${code}). ${combined.slice(0, 240)}`
-                : `Wine exited with code ${code}: ${combined.slice(0, 300)}`,
+              output:
+                (hasShortcut
+                  ? `Đã tạo shortcut ${iconMeta.appTitle} trên Desktop và chạy Wine Windows 10 (mã thoát ${code}). ${combined.slice(0, 240)}`
+                  : `Wine exited with code ${code}: ${combined.slice(0, 300)}`) + robloxNotice,
               pid: child.pid,
               command: execLine,
               appName: iconMeta.appTitle,
@@ -602,7 +731,7 @@ export class FileTransferService {
         const timer = setTimeout(() => {
           finish({
             success: true,
-            output: `Đã khởi chạy ${iconMeta.appTitle} (${fileName}) qua Wine trên màn hình ${display} và tạo icon truy cập nhanh trên Desktop.`,
+            output: `Đã khởi chạy ${iconMeta.appTitle} (${fileName}) qua Wine (Windows 10) trên màn hình ${display} và tạo icon truy cập nhanh trên Desktop.${robloxNotice}`,
             pid: child.pid,
             command: execLine,
             appName: iconMeta.appTitle,

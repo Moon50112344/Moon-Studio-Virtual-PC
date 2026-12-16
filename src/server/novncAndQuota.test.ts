@@ -24,6 +24,12 @@ import {
   attachAudioWsUpgrade,
 } from './novncWsProxy';
 import { vmAudioService } from './audioService';
+import {
+  computeScaledPixelCoords,
+  encodeRfbPointerPacket,
+  encodeRfbKeyPacket,
+  RfbControlManager,
+} from './rfbControl';
 
 describe('IP Single-Machine Quota Utilities', () => {
   it('normalizes IPv6-mapped IPv4, ports, brackets, and loopback', () => {
@@ -651,3 +657,152 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     }
   });
 });
+
+describe('Stream MJPEG, JPG Snapshot & Control-Only RFB Bridge', () => {
+  it('encodes RFB PointerEvent & KeyEvent binary packets and scales normalized coordinates accurately', () => {
+    assert.deepEqual(computeScaledPixelCoords(0.5, 0.5, 1280, 720), { x: 640, y: 360 });
+    assert.deepEqual(computeScaledPixelCoords(-1, 2, 1280, 720), { x: 0, y: 719 });
+
+    const ptr = encodeRfbPointerPacket(4, 640, 360);
+    assert.equal(ptr.length, 6);
+    assert.equal(ptr[0], 5);
+    assert.equal(ptr[1], 4);
+    assert.equal(ptr.readUInt16BE(2), 640);
+    assert.equal(ptr.readUInt16BE(4), 360);
+
+    const key = encodeRfbKeyPacket(0xff0d, true);
+    assert.equal(key.length, 8);
+    assert.equal(key[0], 4);
+    assert.equal(key[1], 1);
+    assert.equal(key.readUInt32BE(4), 0xff0d);
+  });
+
+  it('connects control-only RFB client without requesting framebuffer updates and forwards mouse/keys', async () => {
+    const receivedChunks: Buffer[] = [];
+    const sockets = new Set<net.Socket>();
+    const serverInit = Buffer.alloc(24 + 4);
+    serverInit.writeUInt16BE(1280, 0);
+    serverInit.writeUInt16BE(720, 2);
+    serverInit.writeUInt32BE(4, 20);
+    serverInit.write('Moon', 24, 'ascii');
+
+    const mockRfb = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.once('close', () => sockets.delete(sock));
+      let step = 0;
+      sock.write(Buffer.from('RFB 003.008\n', 'ascii'));
+      sock.on('data', (chunk) => {
+        receivedChunks.push(chunk);
+        if (step === 0) {
+          step = 1;
+          sock.write(Buffer.from([1, 1])); // SecurityType None
+        } else if (step === 1) {
+          step = 2;
+          sock.write(Buffer.alloc(4, 0)); // SecurityResult OK
+        } else if (step === 2) {
+          step = 3;
+          sock.write(serverInit); // ServerInit 1280x720
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => mockRfb.listen(0, '127.0.0.1', resolve));
+    const addr = mockRfb.address() as net.AddressInfo;
+    const ctrl = new RfbControlManager();
+
+    try {
+      const dims = await ctrl.getDimensions('vm-ctrl-test', '127.0.0.1', addr.port);
+      assert.deepEqual(dims, { width: 1280, height: 720 });
+
+      const mouseOk = await ctrl.sendMouse('vm-ctrl-test', '127.0.0.1', addr.port, {
+        action: 'click',
+        normX: 0.5,
+        normY: 0.5,
+        button: 'right',
+      });
+      assert.equal(mouseOk, true);
+
+      const keyOk = await ctrl.sendKeys('vm-ctrl-test', '127.0.0.1', addr.port, {
+        combo: [0xffeb, 0x0072],
+      });
+      assert.equal(keyOk, true);
+
+      await new Promise((r) => setTimeout(r, 40));
+      const allBytes = Buffer.concat(receivedChunks);
+      // After handshake (12 + 1 + 1 = 14 bytes), packets should only be PointerEvent(5) or KeyEvent(4), never FramebufferUpdateRequest(3)
+      const tail = allBytes.subarray(14);
+      assert.ok(tail.length >= 6 + 8);
+      assert.ok(tail.includes(encodeRfbPointerPacket(4, 640, 360)));
+      assert.ok(tail.includes(encodeRfbKeyPacket(0xffeb, true)));
+      assert.ok(tail.includes(encodeRfbKeyPacket(0x0072, true)));
+      assert.notEqual(tail[0], 3);
+    } finally {
+      ctrl.closeAll();
+      for (const s of sockets) s.destroy();
+      mockRfb.close();
+    }
+  });
+
+  it('exposes Stream MJPEG / JPG Snapshot UI controls in public/novnc.html with SVG icons and zero emojis', () => {
+    const html = fs.readFileSync(path.join(process.cwd(), 'public', 'novnc.html'), 'utf8');
+    for (const id of [
+      'btn-mode-rfb',
+      'btn-mode-stream',
+      'btn-mode-jpg',
+      'range-stream-fps',
+      'range-jpg-quality',
+      'select-stream-width',
+      'btn-capture-jpg-now',
+      'stream-stage',
+      'stream-img',
+    ]) {
+      assert.ok(html.includes(id), `Expected public/novnc.html to include #${id}`);
+    }
+    const emojiRegex = /[\u{1F300}-\u{1FAFF}]/u;
+    assert.equal(emojiRegex.test(html), false, 'public/novnc.html must use inline SVG icons instead of emojis');
+  });
+
+  it('enforces auth on /screen.jpg, /stream.mjpeg, and /vnc-input endpoints', async () => {
+    const app = express();
+    app.set('trust proxy', true);
+    app.use(express.json());
+    app.use('/api/v1', apiRouter);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as net.AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}/api/v1`;
+
+    try {
+      const otherIp = '198.51.100.200';
+      const jpgBlocked = await fetch(`${baseUrl}/vms/vm-moon-win-01/screen.jpg`, {
+        headers: { 'X-Forwarded-For': otherIp },
+      });
+      assert.equal(jpgBlocked.status, 403);
+
+      const streamBlocked = await fetch(`${baseUrl}/vms/vm-moon-win-01/stream.mjpeg`, {
+        headers: { 'X-Forwarded-For': otherIp },
+      });
+      assert.equal(streamBlocked.status, 403);
+
+      const inputBlocked = await fetch(`${baseUrl}/vms/vm-moon-win-01/vnc-input`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': otherIp },
+        body: JSON.stringify({ type: 'mouse_click', normX: 0.5, normY: 0.5, button: 'left' }),
+      });
+      assert.equal(inputBlocked.status, 403);
+
+      const infoOwner = await fetch(`${baseUrl}/vms/vm-moon-win-01/novnc-info`, {
+        headers: { 'X-Forwarded-For': '127.0.0.1' },
+      });
+      assert.equal(infoOwner.status, 200);
+      const infoJson = await infoOwner.json();
+      assert.equal(infoJson.screenJpgPath, '/api/v1/vms/vm-moon-win-01/screen.jpg');
+      assert.equal(infoJson.streamMjpegPath, '/api/v1/vms/vm-moon-win-01/stream.mjpeg');
+      assert.equal(infoJson.vncInputPath, '/api/v1/vms/vm-moon-win-01/vnc-input');
+    } finally {
+      server.close();
+      server.closeAllConnections?.();
+    }
+  });
+});
+

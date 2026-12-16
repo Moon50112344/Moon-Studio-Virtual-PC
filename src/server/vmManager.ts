@@ -232,6 +232,24 @@ export class VmManager {
               this.syncVmLifecycle(item, 'READY');
               delete item.failureReason;
             } else if (
+              item.osId === 'debian-12' &&
+              (item.status === 'Booting' ||
+                item.status === 'Installing' ||
+                item.status === 'Queued' ||
+                item.status === 'Preparing' ||
+                item.status === 'Downloading Image' ||
+                item.status === 'Creating Disk' ||
+                (item.status === 'Failed' &&
+                  typeof item.failureReason === 'string' &&
+                  /xrdp|X\.224|RDP/i.test(item.failureReason)))
+            ) {
+              item.isExternalVerified = false;
+              this.autoResumeVmIds.add(item.id);
+              item.status = 'Booting';
+              delete item.failureReason;
+              item.statusMessage = 'Đang tự động khôi phục dịch vụ Debian 12 RDP...';
+              this.syncVmLifecycle(item, 'BOOTING');
+            } else if (
               (item.osId === 'windows-10' || item.osId === 'windows-7') &&
               (item.status === 'Ready' ||
                 item.status === 'Booting' ||

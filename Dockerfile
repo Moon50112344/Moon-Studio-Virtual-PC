@@ -163,9 +163,42 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY <<'EOF' /usr/local/bin/wine-launcher
 #!/usr/bin/env bash
+TARGET="$1"
+[ -z "$TARGET" ] && exit 1
+shift
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
 export WINEDEBUG="${WINEDEBUG:--all}"
-exec wine "$@"
+export WINEPREFIX="${WINEPREFIX:-${HOME}/.wine}"
+mkdir -p "$WINEPREFIX"
+if [ ! -f "$WINEPREFIX/.moon-win10-v1" ]; then
+  TMP_REG=$(mktemp /tmp/moon-win10-XXXXXX.reg)
+  cat <<'REG' > "$TMP_REG"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine]
+"Version"="win10"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
+"ProductName"="Windows 10 Pro"
+"CurrentVersion"="10.0"
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+"CSDVersion"=""
+"CurrentMajorVersionNumber"=dword:0000000a
+"CurrentMinorVersionNumber"=dword:00000000
+REG
+  DISPLAY="" wine reg import "$TMP_REG" >/dev/null 2>&1 || true
+  rm -f "$TMP_REG"
+  touch "$WINEPREFIX/.moon-win10-v1"
+fi
+case "$TARGET" in
+  *.msi|*.MSI)
+    exec wine msiexec /i "$TARGET" "$@"
+    ;;
+  *)
+    exec wine "$TARGET" "$@"
+    ;;
+esac
 EOF
 
 COPY <<'EOF' /usr/share/applications/wine-exe-runner.desktop

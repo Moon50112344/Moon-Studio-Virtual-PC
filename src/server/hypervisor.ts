@@ -8,6 +8,11 @@ import { SupportedOsId } from './imageManager';
 import { resolveOvmfPaths } from './infrastructure';
 import { vncBridgeManager } from './vncBridge';
 import { isMemoryBackedOverlayfs, getContainerMemAvailableBytes } from './dockurEngine';
+import {
+  buildResilientAptInstallCommand,
+  detectBrokenDpkgPackagesFromHost,
+  resolveAptSourceOverrideArgs,
+} from './aptHelper';
 import { NbdIsoServer, NbdSource } from './nbdIsoServer';
 import {
   convertP6PpmToPng,
@@ -223,15 +228,15 @@ export class HypervisorController {
         vmId
       );
       try {
+        const installCmd = buildResilientAptInstallCommand(
+          ['qemu-system-x86', 'qemu-utils', 'ovmf', 'swtpm', 'swtpm-tools', 'genisoimage', 'p7zip-full'],
+          {
+            brokenPackages: detectBrokenDpkgPackagesFromHost(),
+            aptSourceArgs: resolveAptSourceOverrideArgs(),
+          }
+        );
         await new Promise<void>((resolve, reject) => {
-          const proc = spawn(
-            'bash',
-            [
-              '-lc',
-              'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=120 --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools genisoimage p7zip-full && apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*',
-            ],
-            { stdio: ['ignore', 'pipe', 'pipe'] }
-          );
+          const proc = spawn('bash', ['-lc', installCmd], { stdio: ['ignore', 'pipe', 'pipe'] });
           let errTail = '';
           proc.stderr?.on('data', (d) => {
             errTail = `${errTail}${d.toString()}`.slice(-800);

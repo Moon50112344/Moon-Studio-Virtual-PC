@@ -498,7 +498,8 @@ exec chromium \\
         return {
           success: true,
           appId: 'roblox',
-          message: 'Đã cài đặt Roblox thật thành công! Biểu tượng Roblox Player đã xuất hiện trên màn hình Desktop và ứng dụng đang mở trực tiếp trên Remote Desktop.',
+          message:
+            'Đã cài đặt Roblox Player trên Desktop (mở trang web Roblox trên Chromium). Lưu ý: Roblox gốc (.exe) bị chống gian lận Hyperion chặn trên Wine Linux; bạn có thể đăng nhập chơi Cloud Gaming trên Chromium hoặc tạo máy ảo Windows 10 có KVM.',
           desktopFile: shortcut,
           output: `Cài đặt Roblox hoàn tất -> Trình khởi chạy /usr/local/bin/roblox -> Shortcut Desktop ${shortcut}`,
         };
@@ -586,6 +587,9 @@ exec chromium \\
       }
 
       case 'steam': {
+        const { baseDir } = this.getPathsForVm(vmId);
+        const winePrefix = path.join(baseDir, '.wine');
+        fileTransferService.ensureWineWin10Prefix(winePrefix, baseDir);
         const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
         if (!fs.existsSync(steamExe)) {
           try {
@@ -599,22 +603,25 @@ exec chromium \\
           }
         }
 
+        const wineCmd = fs.existsSync('/usr/local/bin/wine-launcher')
+          ? `/usr/local/bin/wine-launcher "${steamExe}"`
+          : `wine "${steamExe}"`;
         const shortcut = this.createDesktopShortcut({
           fileName: 'Steam.desktop',
           name: 'Steam',
-          comment: 'Cửa hàng game Steam (Wine)',
-          execCommand: `wine "${steamExe}"`,
+          comment: 'Cửa hàng game Steam (Wine Windows 10)',
+          execCommand: wineCmd,
           icon: 'steam',
           categories: 'Game;',
           vmId,
         });
 
-        this.launchCommandOnDisplay(`wine '${steamExe}'`, display, vmId);
+        this.launchCommandOnDisplay(`WINEPREFIX='${winePrefix}' ${wineCmd}`, display, vmId);
 
         return {
           success: true,
           appId: 'steam',
-          message: 'Đã cài đặt Steam thành công! Bạn có thể mở Steam trực tiếp trên màn hình Desktop.',
+          message: 'Đã cài đặt Steam (Wine Windows 10) thành công! Bạn có thể mở Steam trực tiếp trên màn hình Desktop.',
           desktopFile: shortcut,
         };
       }

@@ -3,6 +3,69 @@ import fs from 'node:fs';
 import { serverLogger } from './logger';
 import { rdpHealthChecker, RdpHealthResult } from './rdpHealth';
 import { vncBridgeManager } from './vncBridge';
+import {
+  buildResilientAptInstallCommand,
+  detectBrokenDpkgPackagesFromHost,
+  resolveAptSourceOverrideArgs,
+} from './aptHelper';
+
+const CORE_RDP_PACKAGES = [
+  'xrdp',
+  'xorgxrdp',
+  'tigervnc-standalone-server',
+  'xfce4-session',
+  'xfwm4',
+  'xfce4-panel',
+  'xfdesktop4',
+  'xfce4-terminal',
+  'thunar',
+  'exo-utils',
+  'gvfs',
+  'dbus',
+  'dbus-x11',
+  'ssl-cert',
+  'sudo',
+  'x11-xserver-utils',
+  'xauth',
+  'tango-icon-theme',
+  'procps',
+  'ca-certificates',
+  'xterm',
+];
+
+const DESKTOP_SUITE_PACKAGES = [
+  'chromium',
+  'xfce4-appfinder',
+  'xfce4-taskmanager',
+  'xfce4-screenshooter',
+  'xfce4-settings',
+  'xfce4-power-manager',
+  'xfce4-notifyd',
+  'xfce4-pulseaudio-plugin',
+  'polkitd',
+  'upower',
+  'libnotify-bin',
+  'shared-mime-info',
+  'pulseaudio',
+  'pulseaudio-utils',
+  'pavucontrol',
+  'libasound2-plugins',
+  'mousepad',
+  'engrampa',
+  'galculator',
+  'ristretto',
+  'wine',
+  'wine64',
+  'icoutils',
+  'p7zip-full',
+  'cabextract',
+  'gvfs-backends',
+  'lxpolkit',
+  'xdg-user-dirs',
+  'alsa-utils',
+  'desktop-base',
+  'ffmpeg',
+];
 
 export class RdpServiceManager {
   private isRunning = false;
@@ -19,12 +82,12 @@ export class RdpServiceManager {
     return run;
   }
 
-  private async runShellAsync(command: string, timeoutMs = 180000): Promise<void> {
+  private async runShellAsync(command: string, timeoutMs = 300000): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const child = spawn('/bin/sh', ['-c', command], { stdio: 'pipe' });
+      const child = spawn('/bin/sh', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] });
       let stderr = '';
       child.stderr?.on('data', (d) => {
-        stderr += d.toString();
+        stderr = `${stderr}${d.toString()}`.slice(-1200);
       });
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
@@ -75,31 +138,71 @@ export class RdpServiceManager {
 
     serverLogger.info('RDPService', `Configuring Remote Desktop Services for user ${username}...`);
 
-    // 0. Ensure xrdp, PulseAudio, VNC, and complete XFCE4 system packages are installed (async, non-blocking)
-    if (
+    // 0. Ensure core xrdp, D-Bus, TigerVNC, Thunar, Terminal, and XFCE4 session packages are installed
+    const missingCoreBinaries =
       !fs.existsSync('/usr/sbin/xrdp') ||
+      !fs.existsSync('/usr/sbin/xrdp-sesman') ||
       !fs.existsSync('/usr/bin/startxfce4') ||
       !fs.existsSync('/usr/bin/dbus-daemon') ||
       !fs.existsSync('/usr/bin/Xtigervnc') ||
-      !fs.existsSync('/usr/bin/ffmpeg') ||
-      !fs.existsSync('/usr/bin/pulseaudio') ||
-      !fs.existsSync('/usr/bin/xfce4-settings-manager')
-    ) {
-      serverLogger.info('RDPService', 'Desktop, audio, VNC, or system packages missing. Installing required packages...');
-      const installCmd =
-        'rm -rf /var/cache/apt/archives/partial/* && mkdir -p /var/cache/apt/archives/partial && DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" --no-install-recommends xrdp xorgxrdp tigervnc-standalone-server xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar chromium dbus dbus-x11 ssl-cert xfce4-terminal xfce4-appfinder xfce4-taskmanager xfce4-screenshooter xfce4-settings xfce4-power-manager xfce4-notifyd xfce4-pulseaudio-plugin polkitd upower sudo libnotify-bin shared-mime-info pulseaudio pulseaudio-utils pavucontrol libasound2-plugins mousepad engrampa galculator ristretto wine wine64 icoutils p7zip-full cabextract gvfs lxpolkit exo-utils tango-icon-theme xdg-user-dirs alsa-utils desktop-base ffmpeg && apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*';
+      !fs.existsSync('/usr/bin/thunar') ||
+      !fs.existsSync('/usr/bin/xfce4-terminal');
+
+    const aptSourceArgs = resolveAptSourceOverrideArgs();
+
+    if (missingCoreBinaries) {
+      serverLogger.info('RDPService', 'Core Remote Desktop (xrdp, VNC, XFCE4, Thunar) packages missing. Installing with dpkg recovery...');
       let installed = false;
       for (let attempt = 1; attempt <= 2 && !installed; attempt++) {
         try {
-          await this.runShellAsync(installCmd);
+          const brokenPackages = detectBrokenDpkgPackagesFromHost();
+          if (brokenPackages.length > 0) {
+            serverLogger.warn(
+              'RDPService',
+              `Detected interrupted/broken dpkg packages (${brokenPackages.join(', ')}); auto-repairing before xrdp install...`
+            );
+          }
+          const installCmd = buildResilientAptInstallCommand(CORE_RDP_PACKAGES, {
+            brokenPackages,
+            aptSourceArgs,
+          });
+          await this.runShellAsync(installCmd, 300000);
           installed = true;
-          serverLogger.info('RDPService', 'xrdp, D-Bus and XFCE4 packages installed successfully.');
+          serverLogger.info('RDPService', 'Core xrdp, D-Bus, VNC, Thunar and XFCE4 packages installed successfully.');
         } catch (installErr) {
           serverLogger.warn('RDPService', `Auto-install attempt ${attempt} notice: ${installErr}`);
           if (attempt === 2 && strict && !fs.existsSync('/usr/sbin/xrdp')) {
             throw new Error(`XRDP package installation failed: ${installErr}`);
           }
         }
+      }
+    }
+
+    // 0.5 Ensure full desktop application suite (Chromium, Wine, PulseAudio, Task Manager, App Finder, Editor, Calculator, etc.)
+    const missingDesktopSuite =
+      !fs.existsSync('/usr/bin/chromium') ||
+      !fs.existsSync('/usr/bin/xfce4-appfinder') ||
+      !fs.existsSync('/usr/bin/xfce4-taskmanager') ||
+      !fs.existsSync('/usr/bin/xfce4-settings-manager') ||
+      !fs.existsSync('/usr/bin/mousepad') ||
+      !fs.existsSync('/usr/bin/engrampa') ||
+      !fs.existsSync('/usr/bin/galculator') ||
+      !fs.existsSync('/usr/bin/ristretto') ||
+      !fs.existsSync('/usr/bin/pulseaudio') ||
+      !fs.existsSync('/usr/bin/wine');
+
+    if (missingDesktopSuite) {
+      serverLogger.info('RDPService', 'Installing desktop application suite (Chromium, Wine, Audio, XFCE4 apps)...');
+      try {
+        const brokenPackages = detectBrokenDpkgPackagesFromHost();
+        const suiteCmd = buildResilientAptInstallCommand(DESKTOP_SUITE_PACKAGES, {
+          brokenPackages,
+          aptSourceArgs,
+        });
+        await this.runShellAsync(suiteCmd, 360000);
+        serverLogger.info('RDPService', 'Desktop application suite installed successfully.');
+      } catch (suiteErr) {
+        serverLogger.warn('RDPService', `Desktop suite install notice (continuing with core RDP): ${suiteErr}`);
       }
     }
 
@@ -168,6 +271,7 @@ export class RdpServiceManager {
         if (!fs.existsSync('/run/dbus')) {
           fs.mkdirSync('/run/dbus', { recursive: true });
         }
+        execSync('dbus-uuidgen --ensure=/etc/machine-id || true', { stdio: 'ignore' });
         execSync('dbus-daemon --system --fork', { stdio: 'ignore' });
         serverLogger.info('RDPService', 'D-Bus system daemon started successfully.');
       } catch (dbusErr) {
@@ -237,12 +341,15 @@ export class RdpServiceManager {
       serverLogger.warn('RDPService', `Session script configuration notice: ${sessionErr}`);
     }
 
-    // 4. Ensure xrdp configuration is tuned for standard RDP clients
+    // 4. Ensure xrdp configuration, RSA keys, and TLS keys are ready for standard RDP clients
     try {
       try {
         execSync('adduser xrdp ssl-cert || true', { stdio: 'ignore' });
         if (fs.existsSync('/etc/ssl/private/ssl-cert-snakeoil.key')) {
           execSync('chmod 644 /etc/ssl/private/ssl-cert-snakeoil.key', { stdio: 'ignore' });
+        }
+        if (!fs.existsSync('/etc/xrdp/rsakeys.ini') && fs.existsSync('/usr/bin/xrdp-keygen')) {
+          execSync('/usr/bin/xrdp-keygen xrdp auto || true', { stdio: 'ignore' });
         }
       } catch {
         // ignore
@@ -286,6 +393,7 @@ export class RdpServiceManager {
         if (!fs.existsSync('/var/run/xrdp')) {
           fs.mkdirSync('/var/run/xrdp', { recursive: true });
         }
+        execSync('chown xrdp:xrdp /var/run/xrdp 2>/dev/null || chmod 1777 /var/run/xrdp', { stdio: 'ignore' });
         // Remove stale pid file if process wasn't actually running
         if (fs.existsSync('/var/run/xrdp/xrdp-sesman.pid')) {
           fs.unlinkSync('/var/run/xrdp/xrdp-sesman.pid');
@@ -306,6 +414,7 @@ export class RdpServiceManager {
         if (!fs.existsSync('/var/run/xrdp')) {
           fs.mkdirSync('/var/run/xrdp', { recursive: true });
         }
+        execSync('chown xrdp:xrdp /var/run/xrdp 2>/dev/null || chmod 1777 /var/run/xrdp', { stdio: 'ignore' });
         if (fs.existsSync('/var/run/xrdp/xrdp.pid')) {
           fs.unlinkSync('/var/run/xrdp/xrdp.pid');
         }
@@ -318,7 +427,7 @@ export class RdpServiceManager {
     }
 
     // 7. Test RDP port and real X.224 Connection Confirm (0xD0) with bounded retry
-    const check = await this.verifyRdpOnPort(3389, { timeoutMs: 2500, retries: 6, retryDelayMs: 500 });
+    const check = await this.verifyRdpOnPort(3389, { timeoutMs: 2500, retries: 8, retryDelayMs: 500 });
     return check.connected && check.rdpNegotiated;
   }
 

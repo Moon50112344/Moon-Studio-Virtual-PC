@@ -9,6 +9,9 @@ import {
   shouldSubmitOnEnter,
   resolveVirtualKeyDispatch,
   computeClientToElement,
+  normalizeDisplayPrefs,
+  resolveInitialDisplayPrefs,
+  computeNormalizedPointerCoords,
 } from '../../public/vendor/novnc/novncInput.js';
 
 describe('noVNC Text & Enter Key Sequence Helpers', () => {
@@ -149,4 +152,56 @@ describe('noVNC PC Web Virtual Keyboard & Right-Click Coordinate Mapping', () =>
     assert.deepEqual(computeClientToElement(20, 10, bounds), { x: 0, y: 0 });
     assert.deepEqual(computeClientToElement(1200, 800, bounds), { x: 799, y: 499 });
   });
+
+  it('normalizes display transmission prefs (RFB, Stream MJPEG, JPG Snapshot) and pointer coordinates', () => {
+    assert.deepEqual(normalizeDisplayPrefs(), {
+      mode: 'rfb',
+      streamFps: 12,
+      jpgFps: 4,
+      jpgQuality: 70,
+      maxWidth: 0,
+    });
+    assert.deepEqual(
+      normalizeDisplayPrefs({ mode: 'stream', streamFps: 60, jpgFps: 0, jpgQuality: 10, maxWidth: 720 }),
+      {
+        mode: 'stream',
+        streamFps: 24,
+        jpgFps: 4,
+        jpgQuality: 25,
+        maxWidth: 720,
+      }
+    );
+    assert.deepEqual(
+      normalizeDisplayPrefs({ mode: 'jpg', jpgFps: 8, jpgQuality: 85, maxWidth: 999 }),
+      {
+        mode: 'jpg',
+        streamFps: 12,
+        jpgFps: 8,
+        jpgQuality: 85,
+        maxWidth: 0,
+      }
+    );
+
+    const bounds = { left: 100, top: 50, width: 800, height: 400 };
+    assert.deepEqual(computeNormalizedPointerCoords(500, 250, bounds), { normX: 0.5, normY: 0.5 });
+    assert.deepEqual(computeNormalizedPointerCoords(10, 0, bounds), { normX: 0, normY: 0 });
+    assert.deepEqual(computeNormalizedPointerCoords(1200, 900, bounds), { normX: 1, normY: 1 });
+
+    // Even if localStorage previously saved 'stream' or 'jpg', initial mode must always default to 'rfb'
+    assert.deepEqual(resolveInitialDisplayPrefs({ mode: 'stream', streamFps: 18, jpgQuality: 80 }), {
+      mode: 'rfb',
+      streamFps: 18,
+      jpgFps: 4,
+      jpgQuality: 80,
+      maxWidth: 0,
+    });
+    assert.deepEqual(resolveInitialDisplayPrefs({ mode: 'jpg', jpgFps: 6 }, 'jpg'), {
+      mode: 'jpg',
+      streamFps: 12,
+      jpgFps: 6,
+      jpgQuality: 70,
+      maxWidth: 0,
+    });
+  });
 });
+

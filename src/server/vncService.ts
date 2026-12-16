@@ -4,6 +4,7 @@ import net from 'node:net';
 import { spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { serverLogger } from './logger';
 import { vmAudioService } from './audioService';
+import { rfbControlManager } from './rfbControl';
 
 export interface VncDesktopStatus {
   available: boolean;
@@ -147,9 +148,74 @@ export class VncDesktopService {
   }
 
   private ensureChromiumWrapper(): void {
-    if (this.wrapperConfigured) return;
+    const sysTermDesktop = '/usr/share/applications/xfce4-terminal.desktop';
+    const sysTermNeedsPatch =
+      fs.existsSync(sysTermDesktop) &&
+      /^Exec=xfce4-terminal(?:\s|$)/m.test(fs.readFileSync(sysTermDesktop, 'utf8'));
+    const sysChromiumDesktop = '/usr/share/applications/chromium.desktop';
+    const sysChromiumNeedsPatch =
+      fs.existsSync(sysChromiumDesktop) &&
+      /^Exec=\/usr\/bin\/chromium(?:\s|$)/m.test(fs.readFileSync(sysChromiumDesktop, 'utf8'));
+    const needsChromium =
+      fs.existsSync('/usr/bin/chromium') &&
+      (!fs.existsSync('/usr/local/bin/chromium-desktop') || sysChromiumNeedsPatch);
+    const needsWine =
+      (fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/bin/wine64')) &&
+      !fs.existsSync('/usr/local/bin/wine-launcher');
+    const moonTermPath = '/usr/local/bin/moon-terminal';
+    const moonTermNeedsUpdate =
+      !fs.existsSync(moonTermPath) ||
+      !fs.readFileSync(moonTermPath, 'utf8').includes('exec /usr/bin/xfce4-terminal');
+    const needsTerm =
+      moonTermNeedsUpdate ||
+      !fs.existsSync('/usr/share/xfce4/helpers/moon-terminal.desktop') ||
+      sysTermNeedsPatch;
+    if (this.wrapperConfigured && !needsChromium && !needsWine && !needsTerm) return;
     this.wrapperConfigured = true;
     try {
+      fs.writeFileSync(
+        moonTermPath,
+        `#!/bin/sh
+unset SESSION_MANAGER
+if [ -x /usr/bin/xfce4-terminal ]; then
+  exec /usr/bin/xfce4-terminal --disable-server "$@"
+fi
+if [ -x /usr/bin/xterm ]; then
+  exec /usr/bin/xterm "$@"
+fi
+exit 1
+`,
+        { mode: 0o755 }
+      );
+
+      if (fs.existsSync('/usr/share/xfce4/helpers')) {
+        fs.writeFileSync(
+          '/usr/share/xfce4/helpers/moon-terminal.desktop',
+          `[Desktop Entry]
+Version=1.0
+Type=X-XFCE-Helper
+Name=Moon Terminal
+StartupNotify=false
+Icon=utilities-terminal
+X-XFCE-Binaries=moon-terminal;xfce4-terminal;xterm;
+X-XFCE-Category=TerminalEmulator
+X-XFCE-Commands=/usr/local/bin/moon-terminal;
+X-XFCE-CommandsWithParameter=/usr/local/bin/moon-terminal -x %s;
+`,
+          'utf8'
+        );
+      }
+
+      if (fs.existsSync(sysTermDesktop)) {
+        const rawTerm = fs.readFileSync(sysTermDesktop, 'utf8');
+        const patchedTerm = rawTerm
+          .replace(/^Exec=xfce4-terminal(\s|$)/gm, 'Exec=/usr/local/bin/moon-terminal$1')
+          .replace(/^StartupNotify=true/gm, 'StartupNotify=false');
+        if (patchedTerm !== rawTerm) {
+          fs.writeFileSync(sysTermDesktop, patchedTerm, 'utf8');
+        }
+      }
+
       const wrapperPath = '/usr/local/bin/chromium-desktop';
       if (fs.existsSync('/usr/bin/chromium')) {
         fs.writeFileSync(
@@ -165,7 +231,6 @@ exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --tes
         );
       }
 
-      const sysChromiumDesktop = '/usr/share/applications/chromium.desktop';
       if (fs.existsSync(sysChromiumDesktop) && fs.existsSync(wrapperPath)) {
         const raw = fs.readFileSync(sysChromiumDesktop, 'utf8');
         const patched = raw.replace(/^Exec=\/usr\/bin\/chromium/gm, 'Exec=/usr/local/bin/chromium-desktop');
@@ -253,9 +318,10 @@ esac
           );
         }
       }
-      // Ensure .exe / .msi files launch with Wine (never Engrampa archive manager)
+      // Ensure .exe / .msi files launch with Wine (Windows 10 mode, never Engrampa archive manager)
       const wineLauncherPath = '/usr/local/bin/wine-launcher';
       if (fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/bin/wine64')) {
+        const wineBinPath = fs.existsSync('/usr/bin/wine') ? '/usr/bin/wine' : '/usr/bin/wine64';
         fs.writeFileSync(
           wineLauncherPath,
           `#!/bin/sh
@@ -267,12 +333,34 @@ export WINEDEBUG="\${WINEDEBUG:--all}"
 if [ -z "$WINEPREFIX" ]; then
   export WINEPREFIX="\${HOME}/.wine"
 fi
+mkdir -p "$WINEPREFIX"
+if [ ! -f "$WINEPREFIX/.moon-win10-v1" ]; then
+  TMP_REG=$(mktemp /tmp/moon-win10-XXXXXX.reg 2>/dev/null || echo "/tmp/moon-win10-$$.reg")
+  cat <<'REG' > "$TMP_REG"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\\Software\\Wine]
+"Version"="win10"
+
+[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]
+"ProductName"="Windows 10 Pro"
+"CurrentVersion"="10.0"
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+"CSDVersion"=""
+"CurrentMajorVersionNumber"=dword:0000000a
+"CurrentMinorVersionNumber"=dword:00000000
+REG
+  DISPLAY="" ${wineBinPath} reg import "$TMP_REG" >/dev/null 2>&1 || true
+  rm -f "$TMP_REG"
+  touch "$WINEPREFIX/.moon-win10-v1" 2>/dev/null || true
+fi
 case "$TARGET" in
   *.msi|*.MSI)
-    exec /usr/bin/wine msiexec /i "$TARGET" "$@"
+    exec ${wineBinPath} msiexec /i "$TARGET" "$@"
     ;;
   *)
-    exec /usr/bin/wine "$TARGET" "$@"
+    exec ${wineBinPath} "$TARGET" "$@"
     ;;
 esac
 `,
@@ -343,8 +431,13 @@ Categories=System;Utility;
     }
   }
 
-  public configureXfceDesktopEnvironment(homeDir: string, force = false): void {
+  public configureXfceDesktopEnvironment(
+    homeDir: string,
+    force = false
+  ): { changedDesktop: boolean; changedPanel: boolean } {
     this.ensureChromiumWrapper();
+    let changedDesktop = false;
+    let changedPanel = false;
 
     try {
       fs.mkdirSync(homeDir, { recursive: true });
@@ -374,12 +467,18 @@ X-XFCE-CommandsWithParameter=/usr/local/bin/chromium-desktop %s;
       }
 
       const helpersRc = path.join(xfceConfigDir, 'helpers.rc');
-      if (force || !fs.existsSync(helpersRc)) {
+      const curHelpersRc = fs.existsSync(helpersRc) ? fs.readFileSync(helpersRc, 'utf8') : '';
+      if (
+        force ||
+        !curHelpersRc ||
+        !curHelpersRc.includes('TerminalEmulator=moon-terminal') ||
+        !curHelpersRc.includes('FileManager=Thunar')
+      ) {
         fs.writeFileSync(
           helpersRc,
           `WebBrowser=moon-chromium
 FileManager=Thunar
-TerminalEmulator=xfce4-terminal
+TerminalEmulator=moon-terminal
 `,
           'utf8'
         );
@@ -448,14 +547,85 @@ TerminalEmulator=xfce4-terminal
       const hasPulsePlugin = pulsePluginCandidates.some((p) => fs.existsSync(p));
       const panelXmlPath = path.join(xfconfDir, 'xfce4-panel.xml');
       const curPanelXml = fs.existsSync(panelXmlPath) ? fs.readFileSync(panelXmlPath, 'utf8') : '';
+      const panelDir = path.join(xfceConfigDir, 'panel');
+
+      const ensurePanelLauncherFile = (pluginNum: number, desktopName: string): string => {
+        const dir = path.join(panelDir, `launcher-${pluginNum}`);
+        fs.mkdirSync(dir, { recursive: true });
+        try {
+          const existingFiles = fs.readdirSync(dir).filter((f) => f.endsWith('.desktop'));
+          if (existingFiles.length > 0) {
+            return existingFiles[0];
+          }
+        } catch {}
+        const sysSrc = `/usr/share/applications/${desktopName}`;
+        const destFile = path.join(dir, desktopName);
+        if (fs.existsSync(sysSrc)) {
+          fs.copyFileSync(sysSrc, destFile);
+          fs.chmodSync(destFile, 0o644);
+        }
+        return desktopName;
+      };
+
+      const launcher17Missing =
+        !fs.existsSync(path.join(panelDir, 'launcher-17')) ||
+        fs.readdirSync(path.join(panelDir, 'launcher-17')).filter((f) => f.endsWith('.desktop')).length === 0;
+      const launcher18Missing =
+        !fs.existsSync(path.join(panelDir, 'launcher-18')) ||
+        fs.readdirSync(path.join(panelDir, 'launcher-18')).filter((f) => f.endsWith('.desktop')).length === 0;
+      const launcher19Missing =
+        !fs.existsSync(path.join(panelDir, 'launcher-19')) ||
+        fs.readdirSync(path.join(panelDir, 'launcher-19')).filter((f) => f.endsWith('.desktop')).length === 0;
+      const launcher20Missing =
+        fs.existsSync('/usr/share/applications/xfce4-appfinder.desktop') &&
+        (!fs.existsSync(path.join(panelDir, 'launcher-20')) ||
+          fs.readdirSync(path.join(panelDir, 'launcher-20')).filter((f) => f.endsWith('.desktop')).length === 0);
+
+      const hasEmptyLauncherItems =
+        !/plugin-17[\s\S]{0,220}\.desktop/.test(curPanelXml) ||
+        !/plugin-18[\s\S]{0,220}\.desktop/.test(curPanelXml) ||
+        !/plugin-19[\s\S]{0,220}\.desktop/.test(curPanelXml) ||
+        (fs.existsSync('/usr/share/applications/xfce4-appfinder.desktop') &&
+          !/plugin-20[\s\S]{0,220}\.desktop/.test(curPanelXml));
+
       if (
         force ||
         !curPanelXml ||
         !curPanelXml.includes('applicationsmenu') ||
         !curPanelXml.includes('panel-2') ||
         !curPanelXml.includes('actions') ||
-        curPanelXml.includes('systray')
+        curPanelXml.includes('systray') ||
+        (hasPulsePlugin && !curPanelXml.includes('pulseaudio')) ||
+        launcher17Missing ||
+        launcher18Missing ||
+        launcher19Missing ||
+        launcher20Missing ||
+        hasEmptyLauncherItems
       ) {
+        changedPanel = true;
+        // Stop live xfce4-panel & xfconfd for this HOME before rewriting panel XML so neither flushes stale/empty state over disk
+        try {
+          const procEntries = fs.readdirSync('/proc');
+          for (const name of procEntries) {
+            if (!/^\d+$/.test(name)) continue;
+            const pid = Number(name);
+            if (pid === process.pid || pid <= 1) continue;
+            try {
+              const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+              if (comm !== 'xfce4-panel' && comm !== 'xfconfd') continue;
+              const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+              if (envRaw.includes(`HOME=${homeDir}`)) {
+                process.kill(pid, 'SIGKILL');
+              }
+            } catch {}
+          }
+        } catch {}
+
+        const launcher17Item = ensurePanelLauncherFile(17, 'xfce4-terminal-emulator.desktop');
+        const launcher18Item = ensurePanelLauncherFile(18, 'xfce4-file-manager.desktop');
+        const launcher19Item = ensurePanelLauncherFile(19, 'xfce4-web-browser.desktop');
+        const launcher20Item = ensurePanelLauncherFile(20, 'xfce4-appfinder.desktop');
+
         const panel1PluginIds = hasPulsePlugin
           ? `        <value type="int" value="1"/>
         <value type="int" value="2"/>
@@ -540,22 +710,22 @@ ${panel1PluginIds}
     <property name="plugin-16" type="string" value="separator"/>
     <property name="plugin-17" type="string" value="launcher">
       <property name="items" type="array">
-        <value type="string" value="xfce4-terminal-emulator.desktop"/>
+        <value type="string" value="${launcher17Item}"/>
       </property>
     </property>
     <property name="plugin-18" type="string" value="launcher">
       <property name="items" type="array">
-        <value type="string" value="xfce4-file-manager.desktop"/>
+        <value type="string" value="${launcher18Item}"/>
       </property>
     </property>
     <property name="plugin-19" type="string" value="launcher">
       <property name="items" type="array">
-        <value type="string" value="xfce4-web-browser.desktop"/>
+        <value type="string" value="${launcher19Item}"/>
       </property>
     </property>
     <property name="plugin-20" type="string" value="launcher">
       <property name="items" type="array">
-        <value type="string" value="xfce4-appfinder.desktop"/>
+        <value type="string" value="${launcher20Item}"/>
       </property>
     </property>
     <property name="plugin-21" type="string" value="separator"/>
@@ -586,10 +756,12 @@ ${panel1PluginIds}
       }
 
       const shortcutsXmlPath = path.join(xfconfDir, 'xfce4-keyboard-shortcuts.xml');
+      const curShortcutsXml = fs.existsSync(shortcutsXmlPath) ? fs.readFileSync(shortcutsXmlPath, 'utf8') : '';
       if (
         force ||
-        !fs.existsSync(shortcutsXmlPath) ||
-        !fs.readFileSync(shortcutsXmlPath, 'utf8').includes('&lt;Super&gt;r')
+        !curShortcutsXml ||
+        !curShortcutsXml.includes('&lt;Super&gt;r') ||
+        !curShortcutsXml.includes('/usr/local/bin/moon-terminal')
       ) {
         fs.writeFileSync(
           shortcutsXmlPath,
@@ -600,17 +772,17 @@ ${panel1PluginIds}
       <property name="override" type="bool" value="true"/>
       <property name="F2" type="string" value="xfce4-appfinder --collapsed"/>
       <property name="F3" type="string" value="xfce4-appfinder"/>
-      <property name="F4" type="string" value="xfce4-terminal"/>
+      <property name="F4" type="string" value="/usr/local/bin/moon-terminal"/>
       <property name="&lt;Alt&gt;F1" type="string" value="xfce4-popup-applicationsmenu"/>
       <property name="&lt;Alt&gt;F2" type="string" value="xfce4-appfinder --collapsed"/>
       <property name="&lt;Alt&gt;F3" type="string" value="xfce4-appfinder"/>
       <property name="Super_L" type="string" value="xfce4-popup-applicationsmenu"/>
       <property name="&lt;Super&gt;r" type="string" value="xfce4-appfinder --collapsed"/>
       <property name="&lt;Super&gt;e" type="string" value="thunar"/>
-      <property name="&lt;Super&gt;t" type="string" value="xfce4-terminal"/>
+      <property name="&lt;Super&gt;t" type="string" value="/usr/local/bin/moon-terminal"/>
       <property name="&lt;Super&gt;b" type="string" value="/usr/local/bin/chromium-desktop"/>
       <property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/>
-      <property name="&lt;Primary&gt;&lt;Alt&gt;t" type="string" value="xfce4-terminal"/>
+      <property name="&lt;Primary&gt;&lt;Alt&gt;t" type="string" value="/usr/local/bin/moon-terminal"/>
       <property name="&lt;Primary&gt;&lt;Alt&gt;b" type="string" value="/usr/local/bin/chromium-desktop"/>
       <property name="&lt;Primary&gt;&lt;Alt&gt;f" type="string" value="thunar"/>
       <property name="Print" type="string" value="xfce4-screenshooter"/>
@@ -689,10 +861,10 @@ ${panel1PluginIds}
         {
           file: 'terminal.desktop',
           name: 'Terminal (F4)',
-          exec: 'xfce4-terminal',
+          exec: '/usr/local/bin/moon-terminal',
           icon: 'utilities-terminal',
           comment: 'Open command-line terminal',
-          bin: '/usr/bin/xfce4-terminal',
+          bin: '/usr/local/bin/moon-terminal',
         },
       ];
 
@@ -708,7 +880,31 @@ ${panel1PluginIds}
         }
       }
 
-      // Clear stale icon coordinate cache if it references deleted icons so xfdesktop packs icons without gaps
+      for (const item of launchers) {
+        if (!fs.existsSync(item.bin)) continue;
+        const dest = path.join(desktopDir, item.file);
+        const existing = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : '';
+        if (force || !existing || (item.file === 'terminal.desktop' && !existing.includes('/usr/local/bin/moon-terminal'))) {
+          changedDesktop = true;
+          const notifyFlag = item.file === 'terminal.desktop' ? 'false' : 'true';
+          fs.writeFileSync(
+            dest,
+            `[Desktop Entry]
+Version=1.0
+Type=Application
+Name=${item.name}
+Comment=${item.comment}
+Exec=${item.exec}
+Icon=${item.icon}
+Terminal=false
+StartupNotify=${notifyFlag}
+`,
+            { mode: 0o755 }
+          );
+        }
+      }
+
+      // Clear stale icon coordinate cache if icons were added or deleted so xfdesktop packs icons cleanly
       const desktopIconCacheDir = path.join(xfceConfigDir, 'desktop');
       if (fs.existsSync(desktopIconCacheDir)) {
         try {
@@ -716,6 +912,7 @@ ${panel1PluginIds}
           const hasStaleLayout =
             force ||
             removedAnyExtraDesktop ||
+            changedDesktop ||
             rcFiles.some((f) => {
               if (!f.endsWith('.rc')) return false;
               const raw = fs.readFileSync(path.join(desktopIconCacheDir, f), 'utf8');
@@ -729,27 +926,6 @@ ${panel1PluginIds}
             fs.rmSync(desktopIconCacheDir, { recursive: true, force: true });
           }
         } catch {}
-      }
-
-      for (const item of launchers) {
-        if (!fs.existsSync(item.bin)) continue;
-        const dest = path.join(desktopDir, item.file);
-        if (force || !fs.existsSync(dest)) {
-          fs.writeFileSync(
-            dest,
-            `[Desktop Entry]
-Version=1.0
-Type=Application
-Name=${item.name}
-Comment=${item.comment}
-Exec=${item.exec}
-Icon=${item.icon}
-Terminal=false
-StartupNotify=true
-`,
-            { mode: 0o755 }
-          );
-        }
       }
 
       // Per-VM user MIME defaults so .exe / .msi always open with Wine
@@ -820,6 +996,7 @@ ${allWorkspacesXml}
     } catch (err) {
       serverLogger.warn('noVNC', `XFCE4 desktop app setup notice: ${err}`);
     }
+    return { changedDesktop, changedPanel };
   }
 
   private isDisplayLockedByLiveProcess(displayNum: number): boolean {
@@ -942,15 +1119,19 @@ ${allWorkspacesXml}
     }
 
     const alreadyUp = await this.isPortOpen(slot.port, '127.0.0.1', 350);
-    if (!slot.desktopConfigured || !alreadyUp) {
-      this.configureXfceDesktopEnvironment(slot.homeDir);
-      slot.desktopConfigured = true;
-    }
+    const configResult = this.configureXfceDesktopEnvironment(slot.homeDir);
+    slot.desktopConfigured = true;
     vmAudioService.ensureVmAudioSetup(vmId, slot.homeDir);
 
     if (alreadyUp) {
       this.writeDisplayOwner(slot.displayNum, vmId);
       this.ensureXfceSessionRunning(slot);
+      if ((configResult.changedDesktop || configResult.changedPanel) && this.isXfceSessionLiveForHome(slot.homeDir)) {
+        this.refreshLiveXfceDesktop(slot, {
+          reloadDesktop: configResult.changedDesktop,
+          restartPanel: configResult.changedPanel,
+        });
+      }
       return {
         available: true,
         running: true,
@@ -1206,6 +1387,87 @@ ${allWorkspacesXml}
     }
   }
 
+  private refreshLiveXfceDesktop(
+    slot: VncDesktopSlot,
+    options: { reloadDesktop: boolean; restartPanel: boolean }
+  ): void {
+    try {
+      let dbusAddr = '';
+      let xdgRuntime = '';
+      const entries = fs.readdirSync('/proc');
+      for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid || pid <= 1) continue;
+        try {
+          const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+          if (comm !== 'xfce4-session') continue;
+          const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+          if (!envRaw.includes(`HOME=${slot.homeDir}`)) continue;
+          for (const item of envRaw.split('\0')) {
+            if (item.startsWith('DBUS_SESSION_BUS_ADDRESS=')) {
+              dbusAddr = item.slice('DBUS_SESSION_BUS_ADDRESS='.length);
+            } else if (item.startsWith('XDG_RUNTIME_DIR=')) {
+              xdgRuntime = item.slice('XDG_RUNTIME_DIR='.length);
+            }
+          }
+          break;
+        } catch {}
+      }
+
+      const refreshEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        DISPLAY: slot.display,
+        HOME: slot.homeDir,
+        USER: process.env.USER || 'root',
+        XDG_SESSION_TYPE: 'x11',
+        XDG_CURRENT_DESKTOP: 'XFCE',
+      };
+      if (dbusAddr) refreshEnv.DBUS_SESSION_BUS_ADDRESS = dbusAddr;
+      if (xdgRuntime) refreshEnv.XDG_RUNTIME_DIR = xdgRuntime;
+
+      if (options.restartPanel && fs.existsSync('/usr/bin/xfce4-panel')) {
+        let panelAliveForHome = false;
+        try {
+          const procEntries = fs.readdirSync('/proc');
+          for (const name of procEntries) {
+            if (!/^\d+$/.test(name)) continue;
+            const pid = Number(name);
+            try {
+              const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+              if (comm !== 'xfce4-panel') continue;
+              const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+              if (envRaw.includes(`HOME=${slot.homeDir}`)) {
+                panelAliveForHome = true;
+                break;
+              }
+            } catch {}
+          }
+        } catch {}
+        const cmd = panelAliveForHome
+          ? 'sleep 0.2 && /usr/bin/xfce4-panel --restart'
+          : 'sleep 0.2 && /usr/bin/xfce4-panel --disable-wm-check';
+        const p = spawn('/bin/sh', ['-c', cmd], {
+          env: refreshEnv,
+          detached: true,
+          stdio: 'ignore',
+        });
+        p.unref();
+      }
+
+      if (options.reloadDesktop && fs.existsSync('/usr/bin/xfdesktop')) {
+        const d = spawn('/bin/sh', ['-c', 'sleep 0.25 && /usr/bin/xfdesktop --reload'], {
+          env: refreshEnv,
+          detached: true,
+          stdio: 'ignore',
+        });
+        d.unref();
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   private ensureXfceSessionRunning(slot: VncDesktopSlot): void {
     if (!slot.desktopConfigured) {
       this.configureXfceDesktopEnvironment(slot.homeDir);
@@ -1290,9 +1552,249 @@ ${allWorkspacesXml}
     }
   }
 
+  public qualityToFfmpegQscale(qualityPct = 72): number {
+    const q = Math.max(20, Math.min(98, Math.round(Number(qualityPct) || 72)));
+    // ffmpeg mjpeg q:v runs 2 (best) .. 26 (smallest)
+    return Math.max(2, Math.min(26, Math.round(2 + ((100 - q) / 80) * 22)));
+  }
+
+  public isFfmpegAvailable(): boolean {
+    return fs.existsSync('/usr/bin/ffmpeg');
+  }
+
+  private buildFfmpegScaleArgs(maxWidth?: number): string[] {
+    if (!maxWidth || !Number.isFinite(maxWidth)) return [];
+    const clamped = Math.max(320, Math.min(1920, Math.round(maxWidth)));
+    // Keep aspect ratio and ensure even height for JPEG encoders
+    return ['-vf', `scale='min(iw,${clamped})':-2`];
+  }
+
+  public async captureX11Jpeg(
+    display: string,
+    options?: { quality?: number; maxWidth?: number }
+  ): Promise<Buffer | null> {
+    const qscale = this.qualityToFfmpegQscale(options?.quality ?? 75);
+    const scaleArgs = this.buildFfmpegScaleArgs(options?.maxWidth);
+
+    if (this.isFfmpegAvailable()) {
+      const buf = await new Promise<Buffer | null>((resolve) => {
+        const args = [
+          '-loglevel',
+          'error',
+          '-f',
+          'x11grab',
+          '-draw_mouse',
+          '1',
+          '-i',
+          display,
+          ...scaleArgs,
+          '-frames:v',
+          '1',
+          '-q:v',
+          String(qscale),
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          'pipe:1',
+        ];
+        const proc = spawn('/usr/bin/ffmpeg', args, {
+          env: { ...process.env, DISPLAY: display },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const done = (out: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(out);
+        };
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          done(null);
+        }, 4000);
+        proc.stdout.on('data', (d: Buffer) => chunks.push(d));
+        proc.on('error', () => done(null));
+        proc.on('close', (code) => {
+          if (code === 0 && chunks.length > 0) {
+            done(Buffer.concat(chunks));
+          } else {
+            done(null);
+          }
+        });
+      });
+      if (buf && buf.length > 100) return buf;
+    }
+
+    if (fs.existsSync('/usr/bin/import')) {
+      const qPct = Math.max(20, Math.min(98, Math.round(Number(options?.quality ?? 75))));
+      return new Promise<Buffer | null>((resolve) => {
+        const proc = spawn('/usr/bin/import', ['-display', display, '-window', 'root', '-quality', String(qPct), 'jpg:-'], {
+          env: { ...process.env, DISPLAY: display },
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const done = (out: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(out);
+        };
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          done(null);
+        }, 4000);
+        proc.stdout.on('data', (d: Buffer) => chunks.push(d));
+        proc.on('error', () => done(null));
+        proc.on('close', (code) => {
+          done(code === 0 && chunks.length > 0 ? Buffer.concat(chunks) : null);
+        });
+      });
+    }
+
+    return null;
+  }
+
+  public async convertPngToJpeg(
+    pngBuffer: Buffer,
+    options?: { quality?: number; maxWidth?: number }
+  ): Promise<Buffer | null> {
+    if (!pngBuffer || pngBuffer.length === 0) return null;
+    const qscale = this.qualityToFfmpegQscale(options?.quality ?? 75);
+    const scaleArgs = this.buildFfmpegScaleArgs(options?.maxWidth);
+
+    if (this.isFfmpegAvailable()) {
+      const buf = await new Promise<Buffer | null>((resolve) => {
+        const args = [
+          '-loglevel',
+          'error',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'png',
+          '-i',
+          'pipe:0',
+          ...scaleArgs,
+          '-frames:v',
+          '1',
+          '-q:v',
+          String(qscale),
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          'pipe:1',
+        ];
+        const proc = spawn('/usr/bin/ffmpeg', args, { stdio: ['pipe', 'pipe', 'ignore'] });
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const done = (out: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(out);
+        };
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          done(null);
+        }, 4000);
+        proc.stdout.on('data', (d: Buffer) => chunks.push(d));
+        proc.on('error', () => done(null));
+        proc.on('close', (code) => {
+          done(code === 0 && chunks.length > 0 ? Buffer.concat(chunks) : null);
+        });
+        proc.stdin.on('error', () => {});
+        proc.stdin.end(pngBuffer);
+      });
+      if (buf && buf.length > 100) return buf;
+    }
+
+    if (fs.existsSync('/usr/bin/convert')) {
+      const qPct = Math.max(20, Math.min(98, Math.round(Number(options?.quality ?? 75))));
+      return new Promise<Buffer | null>((resolve) => {
+        const proc = spawn('/usr/bin/convert', ['png:-', '-quality', String(qPct), 'jpg:-'], {
+          stdio: ['pipe', 'pipe', 'ignore'],
+        });
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const done = (out: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(out);
+        };
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          done(null);
+        }, 4000);
+        proc.stdout.on('data', (d: Buffer) => chunks.push(d));
+        proc.on('error', () => done(null));
+        proc.on('close', (code) => {
+          done(code === 0 && chunks.length > 0 ? Buffer.concat(chunks) : null);
+        });
+        proc.stdin.on('error', () => {});
+        proc.stdin.end(pngBuffer);
+      });
+    }
+
+    return null;
+  }
+
+  public spawnX11MjpegStream(
+    display: string,
+    options?: { fps?: number; quality?: number; maxWidth?: number; boundary?: string }
+  ): ChildProcess | null {
+    if (!this.isFfmpegAvailable()) return null;
+    const fps = Math.max(2, Math.min(25, Math.round(Number(options?.fps ?? 12))));
+    const qscale = this.qualityToFfmpegQscale(options?.quality ?? 68);
+    const scaleArgs = this.buildFfmpegScaleArgs(options?.maxWidth);
+    const boundary = options?.boundary || 'moonframe';
+
+    const args = [
+      '-loglevel',
+      'error',
+      '-fflags',
+      'nobuffer',
+      '-f',
+      'x11grab',
+      '-framerate',
+      String(fps),
+      '-draw_mouse',
+      '1',
+      '-i',
+      display,
+      ...scaleArgs,
+      '-flush_packets',
+      '1',
+      '-q:v',
+      String(qscale),
+      '-f',
+      'mpjpeg',
+      '-boundary_tag',
+      boundary,
+      'pipe:1',
+    ];
+
+    return spawn('/usr/bin/ffmpeg', args, {
+      env: { ...process.env, DISPLAY: display },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }
+
   public stopVncDesktopForVm(vmId: string): void {
     const slot = this.slots.get(vmId);
     this.slots.delete(vmId);
+    rfbControlManager.closeVm(vmId);
     vmAudioService.stopVmAudio(vmId);
 
     const safeId = vmAudioService.sanitizeVmId(vmId);
@@ -1389,6 +1891,7 @@ ${allWorkspacesXml}
     for (const vmId of Array.from(this.slots.keys())) {
       this.stopVncDesktopForVm(vmId);
     }
+    rfbControlManager.closeAll();
     vmAudioService.shutdownAll();
   }
 }

@@ -318,3 +318,43 @@ export function computeClientToElement(clientX, clientY, bounds) {
         : clientY - bounds.top;
   return { x, y };
 }
+
+/**
+ * Clamp and normalize display transmission settings (RFB vs MJPEG Stream vs JPG Snapshot).
+ * @param {object} prefs
+ */
+export function normalizeDisplayPrefs(prefs = {}) {
+  const mode = prefs.mode === 'stream' || prefs.mode === 'jpg' ? prefs.mode : 'rfb';
+  const streamFps = Math.max(2, Math.min(24, Math.round(Number(prefs.streamFps) || 12)));
+  const jpgFps = Math.max(1, Math.min(12, Math.round(Number(prefs.jpgFps) || 4)));
+  const jpgQuality = Math.max(25, Math.min(95, Math.round(Number(prefs.jpgQuality) || 70)));
+  const maxWidthRaw = Number(prefs.maxWidth);
+  const maxWidth =
+    maxWidthRaw === 720 || maxWidthRaw === 960 || maxWidthRaw === 1280 ? maxWidthRaw : 0;
+  return { mode, streamFps, jpgFps, jpgQuality, maxWidth };
+}
+
+/**
+ * Always default initial display transport to 'rfb' (noVNC RFB) on page open
+ * unless explicitly requested via URL query parameter (?mode=stream or ?mode=jpg).
+ */
+export function resolveInitialDisplayPrefs(savedPrefs = {}, queryMode = '') {
+  const normalized = normalizeDisplayPrefs(savedPrefs);
+  const explicitMode = queryMode === 'stream' || queryMode === 'jpg' ? queryMode : 'rfb';
+  return { ...normalized, mode: explicitMode };
+}
+
+/**
+ * Compute clamped normalized pointer coordinates [0..1] on an image or canvas bounds rectangle.
+ */
+export function computeNormalizedPointerCoords(clientX, clientY, bounds) {
+  const w = Math.max(1, Number(bounds?.width) || 1);
+  const h = Math.max(1, Number(bounds?.height) || 1);
+  const left = Number(bounds?.left) || 0;
+  const top = Number(bounds?.top) || 0;
+  return {
+    normX: Math.max(0, Math.min(1, (clientX - left) / w)),
+    normY: Math.max(0, Math.min(1, (clientY - top) / h)),
+  };
+}
+

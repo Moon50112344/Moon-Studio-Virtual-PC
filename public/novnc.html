@@ -686,6 +686,28 @@
         outline: none;
       }
 
+      #stream-stage {
+        width: 100%;
+        height: 100%;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: var(--novnc-bg);
+        overflow: hidden;
+        cursor: default;
+        touch-action: none;
+      }
+
+      #stream-img {
+        display: block;
+        user-select: none;
+        -webkit-user-drag: none;
+        cursor: default;
+        background: #000000;
+        outline: none;
+        flex-shrink: 0;
+      }
+
       #vnc-auth-panel {
         position: fixed;
         top: 50%;
@@ -1302,6 +1324,55 @@
           </div>
 
           <div class="field-group" style="padding: 9px 10px; border-radius: 8px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12);">
+            <span class="field-label">Chế độ truyền màn hình (Chống lag)</span>
+            <div class="keys-grid-3" role="group" aria-label="Chế độ truyền màn hình">
+              <button type="button" id="btn-mode-rfb" class="panel-btn active" style="padding:6px 4px;font-size:11px;">noVNC RFB</button>
+              <button type="button" id="btn-mode-stream" class="panel-btn" style="padding:6px 4px;font-size:11px;">Stream MJPEG</button>
+              <button type="button" id="btn-mode-jpg" class="panel-btn" style="padding:6px 4px;font-size:11px;">Chụp JPG</button>
+            </div>
+            <div id="display-mode-note" style="font-size:11px;color:#cbd5e1;line-height:1.4;">
+              noVNC RFB: Điều khiển trực tiếp qua WebSocket. Chọn Stream MJPEG hoặc Chụp JPG để giảm giật lag.
+            </div>
+
+            <div class="field-group">
+              <label for="range-stream-fps" class="field-label">Tốc độ khung hình (FPS Stream / JPG)</label>
+              <div class="hud-slider-row">
+                <button type="button" id="btn-stream-fps-dec" class="hud-step-btn" aria-label="Giảm FPS 1">-1</button>
+                <input type="range" id="range-stream-fps" class="hud-range" min="2" max="24" step="1" value="12" aria-label="Tốc độ khung hình FPS" />
+                <button type="button" id="btn-stream-fps-inc" class="hud-step-btn" aria-label="Tăng FPS 1">+1</button>
+                <span id="stream-fps-val" class="hud-val-badge">12 FPS</span>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="range-jpg-quality" class="field-label">Chất lượng nén JPG (%)</label>
+              <div class="hud-slider-row">
+                <button type="button" id="btn-jpg-quality-dec" class="hud-step-btn" aria-label="Giảm chất lượng JPG 5%">-5</button>
+                <input type="range" id="range-jpg-quality" class="hud-range" min="25" max="95" step="5" value="70" aria-label="Chất lượng nén JPG" />
+                <button type="button" id="btn-jpg-quality-inc" class="hud-step-btn" aria-label="Tăng chất lượng JPG 5%">+5</button>
+                <span id="jpg-quality-val" class="hud-val-badge">70%</span>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="select-stream-width" class="field-label">Độ rộng truyền (Stream / JPG)</label>
+              <select id="select-stream-width" class="panel-select" aria-label="Độ rộng truyền Stream hoặc JPG">
+                <option value="0">Gốc (1280px HD)</option>
+                <option value="960">960px (Cân bằng nhanh)</option>
+                <option value="720">720px (Mobile siêu mượt)</option>
+              </select>
+            </div>
+
+            <button type="button" id="btn-capture-jpg-now" class="panel-btn" style="font-size:11.5px;">
+              <svg class="svg-ic" viewBox="0 0 24 24">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                <circle cx="12" cy="13" r="4" />
+              </svg>
+              <span>Chụp &amp; tải ảnh JPG ngay</span>
+            </button>
+          </div>
+
+          <div class="field-group" style="padding: 9px 10px; border-radius: 8px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12);">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <span class="field-label">Tùy chỉnh HUD &amp; Bong bóng nổi</span>
               <button type="button" id="btn-toggle-bubble-mode" class="panel-btn" style="padding:4px 9px;font-size:11px;">
@@ -1397,9 +1468,12 @@
         <button type="submit" class="panel-btn panel-btn-primary">Send Credentials</button>
       </form>
 
-      <!-- Real noVNC RFB Surface -->
+      <!-- Real noVNC RFB Surface & Low-Lag Stream/JPG Surface -->
       <div id="vnc-screen" aria-label="noVNC Graphical Desktop Display"></div>
       <canvas id="vnc-canvas" tabindex="0" aria-label="QMP Fallback Display Canvas"></canvas>
+      <div id="stream-stage" aria-label="Stream / JPG Remote Desktop Display">
+        <img id="stream-img" alt="VM Stream Display" tabindex="0" draggable="false" />
+      </div>
 
       <!-- Fallback Web Shell Panel (hidden unless user switches in Settings or desktop unavailable) -->
       <div id="native-shell-panel">
@@ -1493,9 +1567,13 @@
       import KeyTable from '/vendor/novnc/core/input/keysym.js';
       import {
         PC_KEYBOARD_ROWS,
+        charToVncKeySpec,
         buildKeySequenceForText,
         resolveVirtualKeyDispatch,
         computeClientToElement,
+        normalizeDisplayPrefs,
+        resolveInitialDisplayPrefs,
+        computeNormalizedPointerCoords,
       } from '/vendor/novnc/novncInput.js';
 
       const params = new URLSearchParams(window.location.search);
@@ -1576,6 +1654,21 @@
       const bubbleSizeVal = document.getElementById('bubble-size-val');
       const btnResizeSession = document.getElementById('btn-resize-session');
 
+      const btnModeRfb = document.getElementById('btn-mode-rfb');
+      const btnModeStream = document.getElementById('btn-mode-stream');
+      const btnModeJpg = document.getElementById('btn-mode-jpg');
+      const displayModeNote = document.getElementById('display-mode-note');
+      const rangeStreamFps = document.getElementById('range-stream-fps');
+      const btnStreamFpsDec = document.getElementById('btn-stream-fps-dec');
+      const btnStreamFpsInc = document.getElementById('btn-stream-fps-inc');
+      const streamFpsVal = document.getElementById('stream-fps-val');
+      const rangeJpgQuality = document.getElementById('range-jpg-quality');
+      const btnJpgQualityDec = document.getElementById('btn-jpg-quality-dec');
+      const btnJpgQualityInc = document.getElementById('btn-jpg-quality-inc');
+      const jpgQualityVal = document.getElementById('jpg-quality-val');
+      const selectStreamWidth = document.getElementById('select-stream-width');
+      const btnCaptureJpgNow = document.getElementById('btn-capture-jpg-now');
+
       const flyoutUpload = document.getElementById('flyout-upload');
       const flyoutShare = document.getElementById('flyout-share');
       const flyoutSettings = document.getElementById('flyout-settings');
@@ -1638,6 +1731,8 @@
       const vncScreen = document.getElementById('vnc-screen');
       const canvas = document.getElementById('vnc-canvas');
       const ctx = canvas.getContext('2d', { alpha: false });
+      const streamStage = document.getElementById('stream-stage');
+      const streamImg = document.getElementById('stream-img');
       const nativeShellPanel = document.getElementById('native-shell-panel');
       const shellOutput = document.getElementById('shell-output');
       const shellForm = document.getElementById('shell-form');
@@ -1701,6 +1796,10 @@
         if (shellMode) return;
         if (localKeyboardAlwaysOn) {
           focusLocalKeyboardNow();
+        } else if (streamStage.style.display === 'flex') {
+          try {
+            streamImg.focus({ preventScroll: true });
+          } catch {}
         } else {
           rfb?.focus();
         }
@@ -2218,6 +2317,100 @@
         rfb.resizeSession = resizeSessionEnabled;
       }
 
+      // Display Transmission Preferences (Always default to noVNC RFB on open)
+      const DISPLAY_PREFS_KEY = 'moon_novnc_display_prefs_v1';
+      const queryDisplayMode = params.get('mode') || '';
+      let displayPrefs = resolveInitialDisplayPrefs({}, queryDisplayMode);
+      try {
+        const rawDisplay = localStorage.getItem(DISPLAY_PREFS_KEY);
+        if (rawDisplay) {
+          displayPrefs = resolveInitialDisplayPrefs(JSON.parse(rawDisplay), queryDisplayMode);
+        }
+      } catch {}
+
+      let jpgLoopAbort = null;
+      let jpgActiveObjectUrl = null;
+      let streamModeActive = false;
+      let streamRestartTimer = null;
+
+      function saveDisplayPrefs() {
+        try {
+          const { streamFps, jpgFps, jpgQuality, maxWidth } = displayPrefs;
+          localStorage.setItem(DISPLAY_PREFS_KEY, JSON.stringify({ mode: 'rfb', streamFps, jpgFps, jpgQuality, maxWidth }));
+        } catch {}
+      }
+
+      function isStreamOrJpgActive() {
+        return streamModeActive && streamStage.style.display === 'flex';
+      }
+
+      function fitStreamImage() {
+        if (streamStage.style.display !== 'flex') return;
+        const stageW = Math.max(1, streamStage.clientWidth || window.innerWidth);
+        const stageH = Math.max(1, streamStage.clientHeight || window.innerHeight);
+        const natW = streamImg.naturalWidth || Number(streamImg.dataset.screenWidth) || 1280;
+        const natH = streamImg.naturalHeight || Number(streamImg.dataset.screenHeight) || 720;
+        if (scaleFit) {
+          const ratio = Math.min(stageW / natW, stageH / natH);
+          streamImg.style.width = `${Math.max(1, Math.round(natW * ratio))}px`;
+          streamImg.style.height = `${Math.max(1, Math.round(natH * ratio))}px`;
+          streamStage.style.overflow = 'hidden';
+        } else {
+          streamImg.style.width = `${natW}px`;
+          streamImg.style.height = `${natH}px`;
+          streamStage.style.overflow = 'auto';
+        }
+      }
+
+      function syncDisplayPrefsUi() {
+        btnModeRfb.classList.toggle('active', displayPrefs.mode === 'rfb');
+        btnModeStream.classList.toggle('active', displayPrefs.mode === 'stream');
+        btnModeJpg.classList.toggle('active', displayPrefs.mode === 'jpg');
+
+        const isJpg = displayPrefs.mode === 'jpg';
+        const activeFps = isJpg ? displayPrefs.jpgFps : displayPrefs.streamFps;
+        rangeStreamFps.min = isJpg ? '1' : '2';
+        rangeStreamFps.max = isJpg ? '12' : '24';
+        rangeStreamFps.value = String(activeFps);
+        streamFpsVal.textContent = `${activeFps} FPS`;
+
+        rangeJpgQuality.value = String(displayPrefs.jpgQuality);
+        jpgQualityVal.textContent = `${displayPrefs.jpgQuality}%`;
+        selectStreamWidth.value = String(displayPrefs.maxWidth);
+
+        if (displayPrefs.mode === 'stream') {
+          displayModeNote.textContent = `Stream MJPEG (${displayPrefs.streamFps} FPS · JPG ${displayPrefs.jpgQuality}%): Truyền luồng ảnh nén liên tục, mượt và chống lag hiệu quả.`;
+        } else if (displayPrefs.mode === 'jpg') {
+          displayModeNote.textContent = `Chụp JPG (${displayPrefs.jpgFps} FPS · JPG ${displayPrefs.jpgQuality}%): Tải từng ảnh JPG tuần tự, tiết kiệm băng thông tối đa cho mạng yếu.`;
+        } else {
+          displayModeNote.textContent = 'noVNC RFB: Điều khiển trực tiếp qua WebSocket. Chọn Stream MJPEG hoặc Chụp JPG để giảm giật lag.';
+        }
+      }
+
+      function stopStreamOrJpgTransport() {
+        streamModeActive = false;
+        if (streamRestartTimer) {
+          clearTimeout(streamRestartTimer);
+          streamRestartTimer = null;
+        }
+        if (jpgLoopAbort) {
+          try {
+            jpgLoopAbort.abort();
+          } catch {}
+          jpgLoopAbort = null;
+        }
+        if (jpgActiveObjectUrl) {
+          try {
+            URL.revokeObjectURL(jpgActiveObjectUrl);
+          } catch {}
+          jpgActiveObjectUrl = null;
+        }
+        streamImg.onload = null;
+        streamImg.onerror = null;
+        streamImg.removeAttribute('src');
+        streamStage.style.display = 'none';
+      }
+
       function cleanupSession(showSplash = false) {
         if (qmpTimer) {
           clearInterval(qmpTimer);
@@ -2227,6 +2420,7 @@
           vncCursorObserver.disconnect();
           vncCursorObserver = null;
         }
+        stopStreamOrJpgTransport();
         stopAudioStream();
         audioPermissionBar.style.display = 'none';
         if (rfb) {
@@ -2406,14 +2600,272 @@
         qmpTimer = setInterval(() => void fetchQmpFrame(info.vmId), 650);
       }
 
+      function startMjpegStream(info) {
+        if (!info.streamAvailable && !info.vncAvailable && !info.qmpAvailable) {
+          showShellPanel(true);
+          return;
+        }
+        streamModeActive = true;
+        connectDlg.style.display = 'none';
+        nativeShellPanel.style.display = 'none';
+        vncScreen.style.display = 'none';
+        canvas.style.display = 'none';
+        streamStage.style.display = 'flex';
+        btnBackToVnc.style.display = 'inline-flex';
+
+        const widthParam = displayPrefs.maxWidth > 0 ? displayPrefs.maxWidth : undefined;
+        transportLabel.textContent = `Transport: Stream MJPEG (${displayPrefs.streamFps} FPS · JPG ${displayPrefs.jpgQuality}%)`;
+        setStatus(`Đang kết nối Stream MJPEG (${displayPrefs.streamFps} FPS)...`, 'warn');
+
+        let connectedAnnounced = false;
+        streamImg.onload = () => {
+          if (!streamModeActive || displayPrefs.mode !== 'stream') return;
+          if (streamImg.naturalWidth > 0 && streamImg.naturalHeight > 0) {
+            resLabel.textContent = `Resolution: ${streamImg.naturalWidth} x ${streamImg.naturalHeight}`;
+          }
+          fitStreamImage();
+          if (!connectedAnnounced) {
+            connectedAnnounced = true;
+            setStatus(`Stream MJPEG đang chạy (${displayPrefs.streamFps} FPS · JPG ${displayPrefs.jpgQuality}%)`, 'ok', 6000);
+            if (audioDecision === 'allowed') {
+              void enableVmAudio(false);
+            } else if (audioDecision === 'prompt') {
+              audioPermissionBar.style.display = 'flex';
+            }
+            syncAudioUi();
+          }
+        };
+        streamImg.onerror = () => {
+          if (!streamModeActive || displayPrefs.mode !== 'stream') return;
+          setStatus('Stream MJPEG bị gián đoạn — kiểm tra kết nối hoặc chuyển Chụp JPG / RFB', 'err', 5000);
+        };
+
+        streamImg.src = buildApiUrl(
+          info.streamMjpegPath || `/api/v1/vms/${encodeURIComponent(info.vmId)}/stream.mjpeg`,
+          {
+            fps: displayPrefs.streamFps,
+            q: displayPrefs.jpgQuality,
+            w: widthParam,
+            t: Date.now(),
+          }
+        );
+        fitStreamImage();
+      }
+
+      async function startJpgSnapshotLoop(info) {
+        if (!info.jpgAvailable && !info.vncAvailable && !info.qmpAvailable) {
+          showShellPanel(true);
+          return;
+        }
+        streamModeActive = true;
+        connectDlg.style.display = 'none';
+        nativeShellPanel.style.display = 'none';
+        vncScreen.style.display = 'none';
+        canvas.style.display = 'none';
+        streamStage.style.display = 'flex';
+        btnBackToVnc.style.display = 'inline-flex';
+
+        transportLabel.textContent = `Transport: Chụp JPG (${displayPrefs.jpgFps} FPS · ${displayPrefs.jpgQuality}%)`;
+        setStatus(`Chế độ Chụp JPG đang chạy (${displayPrefs.jpgFps} FPS)...`, 'ok', 6000);
+
+        if (audioDecision === 'allowed') {
+          void enableVmAudio(false);
+        } else if (audioDecision === 'prompt') {
+          audioPermissionBar.style.display = 'flex';
+        }
+        syncAudioUi();
+
+        const abortCtrl = new AbortController();
+        jpgLoopAbort = abortCtrl;
+        let errorCount = 0;
+
+        while (streamModeActive && jpgLoopAbort === abortCtrl && !abortCtrl.signal.aborted) {
+          const startedAt = Date.now();
+          try {
+            const widthParam = displayPrefs.maxWidth > 0 ? displayPrefs.maxWidth : undefined;
+            const url = buildApiUrl(
+              info.screenJpgPath || `/api/v1/vms/${encodeURIComponent(info.vmId)}/screen.jpg`,
+              {
+                q: displayPrefs.jpgQuality,
+                w: widthParam,
+                t: startedAt,
+              }
+            );
+            const res = await fetch(url, { cache: 'no-store', signal: abortCtrl.signal });
+            if (!res.ok) {
+              errorCount++;
+              if (errorCount >= 3) {
+                setStatus('Không chụp được ảnh JPG từ máy ảo lúc này', 'err', 4000);
+              }
+              await new Promise((r) => setTimeout(r, 800));
+              continue;
+            }
+            errorCount = 0;
+            const sw = Number(res.headers.get('X-Screen-Width'));
+            const sh = Number(res.headers.get('X-Screen-Height'));
+            if (sw > 0 && sh > 0) {
+              streamImg.dataset.screenWidth = String(sw);
+              streamImg.dataset.screenHeight = String(sh);
+            }
+            const blob = await res.blob();
+            if (abortCtrl.signal.aborted || !streamModeActive) break;
+
+            const nextUrl = URL.createObjectURL(blob);
+            await new Promise((resolve) => {
+              streamImg.onload = () => {
+                if (jpgActiveObjectUrl && jpgActiveObjectUrl !== nextUrl) {
+                  try {
+                    URL.revokeObjectURL(jpgActiveObjectUrl);
+                  } catch {}
+                }
+                jpgActiveObjectUrl = nextUrl;
+                const wText = sw > 0 ? sw : streamImg.naturalWidth;
+                const hText = sh > 0 ? sh : streamImg.naturalHeight;
+                if (wText > 0 && hText > 0) {
+                  resLabel.textContent = `Resolution: ${wText} x ${hText}`;
+                }
+                fitStreamImage();
+                resolve();
+              };
+              streamImg.onerror = () => {
+                try {
+                  URL.revokeObjectURL(nextUrl);
+                } catch {}
+                resolve();
+              };
+              streamImg.src = nextUrl;
+            });
+          } catch (err) {
+            if (abortCtrl.signal.aborted) break;
+            await new Promise((r) => setTimeout(r, 600));
+          }
+
+          if (abortCtrl.signal.aborted || !streamModeActive) break;
+          const elapsed = Date.now() - startedAt;
+          const targetDelay = Math.round(1000 / Math.max(1, displayPrefs.jpgFps));
+          const waitMs = Math.max(60, targetDelay - elapsed);
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+
+      async function captureAndDownloadJpg() {
+        const targetId = currentVmId || activeInfo?.vmId;
+        if (!targetId) {
+          setStatus('Chưa chọn máy ảo để chụp ảnh JPG', 'warn', 3500);
+          return;
+        }
+        setStatus('Đang chụp ảnh JPG màn hình máy ảo...', 'warn');
+        try {
+          const url = buildApiUrl(
+            activeInfo?.screenJpgPath || `/api/v1/vms/${encodeURIComponent(targetId)}/screen.jpg`,
+            { q: 92, download: 1, t: Date.now() }
+          );
+          const res = await fetch(url, { cache: 'no-store' });
+          if (!res.ok) {
+            throw new Error('Màn hình đồ họa chưa sẵn sàng để chụp JPG');
+          }
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = `moon-desktop-${targetId}.jpg`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+          setStatus('Đã chụp và tải xuống ảnh JPG thành công', 'ok', 4000);
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : 'Chụp JPG thất bại', 'err', 4500);
+        }
+      }
+
+      function activateSelectedDisplayTransport(info) {
+        if (!info) return;
+        const canGraphic = Boolean(info.vncAvailable || info.qmpAvailable || info.streamAvailable || info.jpgAvailable);
+        if (!canGraphic) {
+          showShellPanel(true);
+          return;
+        }
+        if (displayPrefs.mode === 'stream' && (info.streamAvailable || info.vncAvailable || info.qmpAvailable)) {
+          startMjpegStream(info);
+          return;
+        }
+        if (displayPrefs.mode === 'jpg' && (info.jpgAvailable || info.vncAvailable || info.qmpAvailable)) {
+          void startJpgSnapshotLoop(info);
+          return;
+        }
+        if (info.vncAvailable) {
+          startRealNoVnc(info);
+        } else if (info.qmpAvailable) {
+          startQmpFramebuffer(info);
+        } else {
+          showShellPanel(true);
+        }
+      }
+
+      function applyDisplayModeChange(nextPartial, immediateRestart = true) {
+        displayPrefs = normalizeDisplayPrefs({ ...displayPrefs, ...nextPartial });
+        saveDisplayPrefs();
+        syncDisplayPrefsUi();
+        if (!activeInfo || shellMode || connectDlg.style.display === 'flex') return;
+
+        const runRestart = () => {
+          cleanupSession(false);
+          activateSelectedDisplayTransport(activeInfo);
+        };
+        if (immediateRestart) {
+          runRestart();
+        } else {
+          if (streamRestartTimer) clearTimeout(streamRestartTimer);
+          streamRestartTimer = setTimeout(runRestart, 220);
+        }
+      }
+
+      syncDisplayPrefsUi();
+      btnModeRfb.addEventListener('click', () => applyDisplayModeChange({ mode: 'rfb' }, true));
+      btnModeStream.addEventListener('click', () => applyDisplayModeChange({ mode: 'stream' }, true));
+      btnModeJpg.addEventListener('click', () => applyDisplayModeChange({ mode: 'jpg' }, true));
+
+      function updateFpsSetting(nextVal, immediate) {
+        if (displayPrefs.mode === 'jpg') {
+          applyDisplayModeChange({ jpgFps: nextVal }, immediate);
+        } else {
+          applyDisplayModeChange({ streamFps: nextVal }, immediate);
+        }
+      }
+      rangeStreamFps.addEventListener('input', () => updateFpsSetting(Number(rangeStreamFps.value), false));
+      btnStreamFpsDec.addEventListener('click', () =>
+        updateFpsSetting((displayPrefs.mode === 'jpg' ? displayPrefs.jpgFps : displayPrefs.streamFps) - 1, true)
+      );
+      btnStreamFpsInc.addEventListener('click', () =>
+        updateFpsSetting((displayPrefs.mode === 'jpg' ? displayPrefs.jpgFps : displayPrefs.streamFps) + 1, true)
+      );
+
+      rangeJpgQuality.addEventListener('input', () =>
+        applyDisplayModeChange({ jpgQuality: Number(rangeJpgQuality.value) }, false)
+      );
+      btnJpgQualityDec.addEventListener('click', () =>
+        applyDisplayModeChange({ jpgQuality: displayPrefs.jpgQuality - 5 }, true)
+      );
+      btnJpgQualityInc.addEventListener('click', () =>
+        applyDisplayModeChange({ jpgQuality: displayPrefs.jpgQuality + 5 }, true)
+      );
+
+      selectStreamWidth.addEventListener('change', () =>
+        applyDisplayModeChange({ maxWidth: Number(selectStreamWidth.value) }, true)
+      );
+      btnCaptureJpgNow.addEventListener('click', () => void captureAndDownloadJpg());
+      window.addEventListener('resize', () => fitStreamImage());
+
       function showShellPanel(autoProbe = false) {
         shellMode = true;
         closeAllFlyouts();
         connectDlg.style.display = 'none';
         vncScreen.style.display = 'none';
         canvas.style.display = 'none';
+        streamStage.style.display = 'none';
         nativeShellPanel.style.display = 'flex';
-        if (!rfb && !activeInfo?.qmpAvailable) {
+        if (!rfb && !activeInfo?.qmpAvailable && !streamModeActive) {
           transportLabel.textContent = 'Transport: HTTPS Browser Shell';
           resLabel.textContent = 'Resolution: Cloud Host';
           setStatus('HTTPS Console Active', 'ok');
@@ -2427,7 +2879,10 @@
       function hideShellPanel() {
         shellMode = false;
         nativeShellPanel.style.display = 'none';
-        if (rfb) {
+        if (streamModeActive) {
+          streamStage.style.display = 'flex';
+          fitStreamImage();
+        } else if (rfb) {
           vncScreen.style.display = 'block';
           rfb.focus();
         } else if (activeInfo?.qmpAvailable) {
@@ -2490,13 +2945,7 @@
             shareGuestBanner.style.display = 'none';
           }
 
-          if (info.vncAvailable) {
-            startRealNoVnc(info);
-          } else if (info.qmpAvailable) {
-            startQmpFramebuffer(info);
-          } else {
-            showShellPanel(true);
-          }
+          activateSelectedDisplayTransport(info);
         } catch (err) {
           connectDlg.style.display = 'flex';
           setStatus(err instanceof Error ? err.message : String(err), 'err');
@@ -2795,6 +3244,17 @@
         shellOutput.scrollTop = shellOutput.scrollHeight;
       }
 
+      function sendVncControlInput(payload) {
+        const targetId = currentVmId || activeInfo?.vmId;
+        if (!targetId || viewOnly) return Promise.resolve();
+        const url = buildApiUrl(activeInfo?.vncInputPath || `/api/v1/vms/${encodeURIComponent(targetId)}/vnc-input`);
+        return fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+      }
+
       function sendKeyCombo(seq, qmpKeys, options = {}) {
         const keepFocusEl = options.keepFocusEl || null;
         if (rfb) {
@@ -2826,8 +3286,15 @@
               else if (!webKeyboardOpen) rfb.focus();
             }, 25);
           }, 25);
+        } else if (isStreamOrJpgActive()) {
+          void sendVncControlInput({
+            type: 'key_combo',
+            keysyms: seq.map((pair) => pair[0]),
+          });
+          if (keepFocusEl) keepFocusEl.focus();
+          else if (localKeyboardAlwaysOn) focusLocalKeyboardNow();
         } else if (activeInfo?.qmpAvailable && qmpKeys) {
-          fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`, {
+          fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ type: 'key_combo', keys: qmpKeys }),
@@ -2839,8 +3306,11 @@
         if (rfb) {
           rfb.sendKey(KeyTable.XK_Return, 'Enter');
           if (!keepFocusElement) refocusActiveSurface();
+        } else if (isStreamOrJpgActive()) {
+          void sendVncControlInput({ type: 'key_combo', keysyms: [KeyTable.XK_Return] });
+          if (!keepFocusElement) refocusActiveSurface();
         } else if (activeInfo?.qmpAvailable) {
-          fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`, {
+          fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ type: 'key_combo', keys: ['ret'] }),
@@ -2883,10 +3353,22 @@
           return typingQueue;
         }
 
+        if (isStreamOrJpgActive()) {
+          const sequence = buildKeySequenceForText(raw, appendEnter);
+          if (sequence.length === 0) return Promise.resolve();
+          return sendVncControlInput({
+            type: 'key_seq',
+            keysyms: sequence.map((s) => s.keysym),
+          }).then(() => {
+            if (restoreFocusEl) restoreFocusEl.focus();
+            else refocusActiveSurface();
+          });
+        }
+
         if (activeInfo?.qmpAvailable) {
           const payloadText = appendEnter ? `${raw}\n` : raw;
           if (!payloadText) return Promise.resolve();
-          return fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`, {
+          return fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ type: 'text', text: payloadText }),
@@ -3026,6 +3508,7 @@
         if (rfb) {
           rfb.scaleViewport = scaleFit;
         }
+        fitStreamImage();
       });
 
       // Local Keyboard IME Proxy
@@ -3119,6 +3602,14 @@
               rfb._handleMouseButton?.(pos.x, pos.y, 0x0);
             }
           } catch {}
+          return;
+        }
+        if (isStreamOrJpgActive()) {
+          void sendVncControlInput({
+            type: 'mouse_wheel',
+            direction: isUp ? 'up' : 'down',
+            ticks,
+          });
           return;
         }
         if (activeInfo?.qmpAvailable) {
@@ -3253,9 +3744,11 @@
 
       document.addEventListener('fullscreenchange', () => {
         enforceVisibleVncCursor();
+        fitStreamImage();
         setTimeout(() => {
           enforceVisibleVncCursor();
           syncVncCanvasResolution();
+          fitStreamImage();
           refocusActiveSurface();
         }, 120);
       });
@@ -3277,11 +3770,167 @@
         const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
         const button = rightClickArmed || e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
         if (rightClickArmed) setRightClickArmed(false);
-        fetch(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`, {
+        fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/input`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ type: 'mouse_click', normX, normY, button }),
         }).catch(() => {});
+      });
+
+      // Full Mouse, Touch Right-Click & Keyboard Forwarding on Stream (MJPEG) / JPG Snapshot Surface
+      let streamMouseDownBtn = null;
+      let lastStreamMoveSentAt = 0;
+      let lastStreamWheelSentAt = 0;
+      let suppressStreamFollowUpUntil = 0;
+
+      streamImg.addEventListener('contextmenu', (e) => e.preventDefault());
+      streamImg.addEventListener('pointerdown', (e) => {
+        if (!isStreamOrJpgActive() || viewOnly) return;
+        const bounds = streamImg.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) return;
+        const { normX, normY } = computeNormalizedPointerCoords(e.clientX, e.clientY, bounds);
+        if (!localKeyboardAlwaysOn) {
+          try {
+            streamImg.focus({ preventScroll: true });
+          } catch {}
+        }
+        if (rightClickArmed) {
+          e.preventDefault();
+          suppressStreamFollowUpUntil = Date.now() + 260;
+          setRightClickArmed(false);
+          void sendVncControlInput({ type: 'mouse_click', normX, normY, button: 'right' });
+          setStatus('Đã gửi Chuột phải', 'ok', true);
+          return;
+        }
+        if (e.button === 2) {
+          e.preventDefault();
+        }
+        const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
+        streamMouseDownBtn = button;
+        void sendVncControlInput({ type: 'mouse_down', normX, normY, button });
+      });
+
+      streamImg.addEventListener('pointermove', (e) => {
+        if (!isStreamOrJpgActive() || viewOnly) return;
+        const now = Date.now();
+        if (now - lastStreamMoveSentAt < 45 && !streamMouseDownBtn) return;
+        if (now - lastStreamMoveSentAt < 25) return;
+        const bounds = streamImg.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) return;
+        lastStreamMoveSentAt = now;
+        const { normX, normY } = computeNormalizedPointerCoords(e.clientX, e.clientY, bounds);
+        void sendVncControlInput({ type: 'mouse_move', normX, normY });
+      });
+
+      const releaseStreamPointer = (e) => {
+        if (!streamMouseDownBtn) return;
+        const btn = streamMouseDownBtn;
+        streamMouseDownBtn = null;
+        if (Date.now() < suppressStreamFollowUpUntil) return;
+        const bounds = streamImg.getBoundingClientRect();
+        const { normX, normY } = computeNormalizedPointerCoords(e.clientX, e.clientY, bounds);
+        void sendVncControlInput({ type: 'mouse_up', normX, normY, button: btn });
+      };
+      streamImg.addEventListener('pointerup', releaseStreamPointer);
+      streamImg.addEventListener('pointercancel', releaseStreamPointer);
+
+      streamImg.addEventListener(
+        'wheel',
+        (e) => {
+          if (!isStreamOrJpgActive() || viewOnly) return;
+          e.preventDefault();
+          const now = Date.now();
+          if (now - lastStreamWheelSentAt < 65) return;
+          lastStreamWheelSentAt = now;
+          const bounds = streamImg.getBoundingClientRect();
+          const { normX, normY } = computeNormalizedPointerCoords(e.clientX, e.clientY, bounds);
+          void sendVncControlInput({
+            type: 'mouse_wheel',
+            normX,
+            normY,
+            direction: e.deltaY < 0 ? 'up' : 'down',
+            ticks: 2,
+          });
+        },
+        { passive: false }
+      );
+
+      streamImg.addEventListener(
+        'touchstart',
+        (e) => {
+          if (!isStreamOrJpgActive() || !rightClickArmed || !e.touches?.[0]) return;
+          e.preventDefault();
+          e.stopPropagation();
+          suppressStreamFollowUpUntil = Date.now() + 260;
+          const bounds = streamImg.getBoundingClientRect();
+          const { normX, normY } = computeNormalizedPointerCoords(
+            e.touches[0].clientX,
+            e.touches[0].clientY,
+            bounds
+          );
+          setRightClickArmed(false);
+          void sendVncControlInput({ type: 'mouse_click', normX, normY, button: 'right' });
+          setStatus('Đã gửi Chuột phải', 'ok', true);
+        },
+        { passive: false }
+      );
+
+      const STREAM_SPECIAL_KEYS = {
+        Enter: KeyTable.XK_Return,
+        Backspace: KeyTable.XK_BackSpace,
+        Delete: KeyTable.XK_Delete,
+        Tab: KeyTable.XK_Tab,
+        Escape: KeyTable.XK_Escape,
+        ArrowLeft: KeyTable.XK_Left,
+        ArrowUp: KeyTable.XK_Up,
+        ArrowDown: KeyTable.XK_Down,
+        ArrowRight: KeyTable.XK_Right,
+        Home: KeyTable.XK_Home,
+        End: KeyTable.XK_End,
+        PageUp: KeyTable.XK_Page_Up,
+        PageDown: KeyTable.XK_Page_Down,
+        Insert: KeyTable.XK_Insert,
+        F1: KeyTable.XK_F1,
+        F2: KeyTable.XK_F2,
+        F3: KeyTable.XK_F3,
+        F4: KeyTable.XK_F4,
+        F5: KeyTable.XK_F5,
+        F6: KeyTable.XK_F6,
+        F7: KeyTable.XK_F7,
+        F8: KeyTable.XK_F8,
+        F9: KeyTable.XK_F9,
+        F10: KeyTable.XK_F10,
+        F11: KeyTable.XK_F11,
+        F12: KeyTable.XK_F12,
+      };
+
+      window.addEventListener('keydown', (e) => {
+        if (!isStreamOrJpgActive() || shellMode || viewOnly || rfb) return;
+        const t = e.target;
+        if (
+          t instanceof Element &&
+          (t.closest('input') ||
+            t.closest('textarea') ||
+            t.closest('select') ||
+            t.closest('.novnc-flyout') ||
+            t.closest('#vnc-auth-panel') ||
+            t.closest('#web-virtual-keyboard'))
+        ) {
+          return;
+        }
+        const mods = [];
+        if (e.ctrlKey) mods.push(KeyTable.XK_Control_L);
+        if (e.altKey) mods.push(KeyTable.XK_Alt_L);
+        if (e.metaKey) mods.push(KeyTable.XK_Super_L);
+
+        let keysym = STREAM_SPECIAL_KEYS[e.key] || null;
+        if (!keysym && e.key.length === 1) {
+          const spec = charToVncKeySpec(e.key);
+          keysym = spec ? spec.keysym : null;
+        }
+        if (!keysym) return;
+        e.preventDefault();
+        void sendVncControlInput({ type: 'key_combo', keysyms: [...mods, keysym] });
       });
 
       async function deleteVmAndRefresh(targetId) {
