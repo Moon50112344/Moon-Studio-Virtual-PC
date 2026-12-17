@@ -8,6 +8,7 @@ import {
   detectBrokenDpkgPackagesFromHost,
   resolveAptSourceOverrideArgs,
 } from './aptHelper';
+import { canExecuteLinux32BitElf, isGvisorKernel } from './wineRuntime';
 
 const CORE_RDP_PACKAGES = [
   'xrdp',
@@ -54,8 +55,6 @@ const DESKTOP_SUITE_PACKAGES = [
   'engrampa',
   'galculator',
   'ristretto',
-  'wine',
-  'wine64',
   'icoutils',
   'p7zip-full',
   'cabextract',
@@ -63,8 +62,65 @@ const DESKTOP_SUITE_PACKAGES = [
   'lxpolkit',
   'xdg-user-dirs',
   'alsa-utils',
-  'desktop-base',
   'ffmpeg',
+];
+
+const WINE_RUNTIME_PACKAGES = [
+  'wine',
+  'wine64',
+  'wine64-preloader',
+  'fonts-wine',
+  'fonts-liberation',
+  'fonts-dejavu-core',
+  'libgl1',
+  'libgl1-mesa-dri',
+  'libgnutls30',
+  'libldap-2.5-0',
+  'libosmesa6',
+  'libxcomposite1',
+  'libxcursor1',
+  'libxfixes3',
+  'libxi6',
+  'libxinerama1',
+  'libxrandr2',
+  'libxrender1',
+  'libxxf86vm1',
+  'libsdl2-2.0-0',
+  'libdbus-1-3',
+  'libkrb5-3',
+  'libgssapi-krb5-2',
+  'libcups2',
+  'libodbc2',
+  'gstreamer1.0-plugins-base',
+  'gstreamer1.0-plugins-good',
+];
+
+const WINE_I386_PACKAGES = [
+  'wine32:i386',
+  'wine32-preloader:i386',
+  'libgl1:i386',
+  'libgl1-mesa-dri:i386',
+  'libgnutls30:i386',
+  'libldap-2.5-0:i386',
+  'libosmesa6:i386',
+  'libxcomposite1:i386',
+  'libxcursor1:i386',
+  'libxfixes3:i386',
+  'libxi6:i386',
+  'libxinerama1:i386',
+  'libxrandr2:i386',
+  'libxrender1:i386',
+  'libxxf86vm1:i386',
+  'libasound2-plugins:i386',
+  'libpulse0:i386',
+  'libsdl2-2.0-0:i386',
+  'libdbus-1-3:i386',
+  'libkrb5-3:i386',
+  'libgssapi-krb5-2:i386',
+  'libcups2:i386',
+  'libodbc2:i386',
+  'gstreamer1.0-plugins-base:i386',
+  'gstreamer1.0-plugins-good:i386',
 ];
 
 export class RdpServiceManager {
@@ -72,6 +128,7 @@ export class RdpServiceManager {
   private currentUsername = 'Administrator';
   private currentPassword = '';
   private setupMutex: Promise<void> = Promise.resolve();
+  private wineInstallPromise: Promise<boolean> | null = null;
 
   private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.setupMutex.then(fn, fn);
@@ -138,7 +195,7 @@ export class RdpServiceManager {
 
     serverLogger.info('RDPService', `Configuring Remote Desktop Services for user ${username}...`);
 
-    // 0. Ensure core xrdp, D-Bus, TigerVNC, Thunar, Terminal, and XFCE4 session packages are installed
+    // 0. Ensure core xrdp, D-Bus, TigerVNC, full desktop application suite (Chromium, Audio, XFCE apps), and Wine runtime install together in ONE fast pass
     const missingCoreBinaries =
       !fs.existsSync('/usr/sbin/xrdp') ||
       !fs.existsSync('/usr/sbin/xrdp-sesman') ||
@@ -148,37 +205,6 @@ export class RdpServiceManager {
       !fs.existsSync('/usr/bin/thunar') ||
       !fs.existsSync('/usr/bin/xfce4-terminal');
 
-    const aptSourceArgs = resolveAptSourceOverrideArgs();
-
-    if (missingCoreBinaries) {
-      serverLogger.info('RDPService', 'Core Remote Desktop (xrdp, VNC, XFCE4, Thunar) packages missing. Installing with dpkg recovery...');
-      let installed = false;
-      for (let attempt = 1; attempt <= 2 && !installed; attempt++) {
-        try {
-          const brokenPackages = detectBrokenDpkgPackagesFromHost();
-          if (brokenPackages.length > 0) {
-            serverLogger.warn(
-              'RDPService',
-              `Detected interrupted/broken dpkg packages (${brokenPackages.join(', ')}); auto-repairing before xrdp install...`
-            );
-          }
-          const installCmd = buildResilientAptInstallCommand(CORE_RDP_PACKAGES, {
-            brokenPackages,
-            aptSourceArgs,
-          });
-          await this.runShellAsync(installCmd, 300000);
-          installed = true;
-          serverLogger.info('RDPService', 'Core xrdp, D-Bus, VNC, Thunar and XFCE4 packages installed successfully.');
-        } catch (installErr) {
-          serverLogger.warn('RDPService', `Auto-install attempt ${attempt} notice: ${installErr}`);
-          if (attempt === 2 && strict && !fs.existsSync('/usr/sbin/xrdp')) {
-            throw new Error(`XRDP package installation failed: ${installErr}`);
-          }
-        }
-      }
-    }
-
-    // 0.5 Ensure full desktop application suite (Chromium, Wine, PulseAudio, Task Manager, App Finder, Editor, Calculator, etc.)
     const missingDesktopSuite =
       !fs.existsSync('/usr/bin/chromium') ||
       !fs.existsSync('/usr/bin/xfce4-appfinder') ||
@@ -188,21 +214,60 @@ export class RdpServiceManager {
       !fs.existsSync('/usr/bin/engrampa') ||
       !fs.existsSync('/usr/bin/galculator') ||
       !fs.existsSync('/usr/bin/ristretto') ||
-      !fs.existsSync('/usr/bin/pulseaudio') ||
-      !fs.existsSync('/usr/bin/wine');
+      !fs.existsSync('/usr/bin/pulseaudio');
 
-    if (missingDesktopSuite) {
-      serverLogger.info('RDPService', 'Installing desktop application suite (Chromium, Wine, Audio, XFCE4 apps)...');
+    const aptSourceArgs = resolveAptSourceOverrideArgs();
+    let installedAnyDesktopApps = false;
+
+    if (missingCoreBinaries || missingDesktopSuite) {
+      const stage1Packages = Array.from(
+        new Set([
+          ...(missingCoreBinaries ? CORE_RDP_PACKAGES : []),
+          ...(missingDesktopSuite ? DESKTOP_SUITE_PACKAGES : []),
+        ])
+      );
+
+      serverLogger.info(
+        'RDPService',
+        `Installing Desktop, XRDP, Audio, Chromium, and XFCE Apps (${stage1Packages.length} packages)...`
+      );
+
+      let installed = false;
+      for (let attempt = 1; attempt <= 2 && !installed; attempt++) {
+        try {
+          const brokenPackages = detectBrokenDpkgPackagesFromHost();
+          if (brokenPackages.length > 0) {
+            serverLogger.warn(
+              'RDPService',
+              `Detected interrupted/broken dpkg packages (${brokenPackages.join(', ')}); auto-repairing before install...`
+            );
+          }
+          const installCmd = buildResilientAptInstallCommand(stage1Packages, {
+            brokenPackages,
+            aptSourceArgs,
+          });
+          await this.runShellAsync(installCmd, 420000);
+          installed = true;
+          installedAnyDesktopApps = true;
+          serverLogger.info('RDPService', 'Desktop suite, XRDP, Audio, Chromium, and XFCE apps installed successfully.');
+        } catch (installErr) {
+          serverLogger.warn('RDPService', `Auto-install attempt ${attempt} notice: ${installErr}`);
+          if (attempt === 2 && strict && !fs.existsSync('/usr/sbin/xrdp')) {
+            throw new Error(`XRDP package installation failed: ${installErr}`);
+          }
+        }
+      }
+    }
+
+    // Trigger Stage 2 Wine runtime install asynchronously so Desktop + VNC + Audio boot immediately
+    void this.ensureWineRuntimeInstalled();
+
+    if (installedAnyDesktopApps) {
       try {
-        const brokenPackages = detectBrokenDpkgPackagesFromHost();
-        const suiteCmd = buildResilientAptInstallCommand(DESKTOP_SUITE_PACKAGES, {
-          brokenPackages,
-          aptSourceArgs,
-        });
-        await this.runShellAsync(suiteCmd, 360000);
-        serverLogger.info('RDPService', 'Desktop application suite installed successfully.');
-      } catch (suiteErr) {
-        serverLogger.warn('RDPService', `Desktop suite install notice (continuing with core RDP): ${suiteErr}`);
+        const { vncDesktopService } = await import('./vncService');
+        vncDesktopService.refreshActiveDesktopConfigs();
+      } catch (refreshErr) {
+        serverLogger.warn('RDPService', `Desktop config refresh notice: ${refreshErr}`);
       }
     }
 
@@ -460,6 +525,110 @@ export class RdpServiceManager {
       }
     }
     return lastResult;
+  }
+
+  public ensureWineRuntimeInstalled(): Promise<boolean> {
+    if (this.wineInstallPromise) {
+      return this.wineInstallPromise;
+    }
+
+    const isX64Host = process.arch === 'x64';
+    const supports32BitElf = isX64Host && !isGvisorKernel() && canExecuteLinux32BitElf();
+    const hasWineFonts = (() => {
+      try {
+        return fs.existsSync('/usr/share/wine/fonts') && fs.readdirSync('/usr/share/wine/fonts').length > 0;
+      } catch {
+        return false;
+      }
+    })();
+    const missingWineRuntime =
+      (!fs.existsSync('/usr/bin/wine') && !fs.existsSync('/usr/lib/wine/wine64')) ||
+      !hasWineFonts ||
+      !fs.existsSync('/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so') ||
+      (supports32BitElf &&
+        (!fs.existsSync('/usr/lib/i386-linux-gnu/wine') ||
+          !fs.existsSync('/usr/lib/i386-linux-gnu/libgnutls.so.30') ||
+          !fs.existsSync('/usr/lib/i386-linux-gnu/dri/swrast_dri.so')));
+
+    if (!missingWineRuntime) {
+      return Promise.resolve(true);
+    }
+
+    const aptSourceArgs = resolveAptSourceOverrideArgs();
+    const winePackages = Array.from(
+      new Set([
+        ...WINE_RUNTIME_PACKAGES,
+        ...(supports32BitElf ? WINE_I386_PACKAGES : []),
+      ])
+    );
+
+    const task = (async () => {
+      serverLogger.info(
+        'RDPService',
+        `Installing Wine runtime (${winePackages.length} packages) in Stage 2 background...`
+      );
+      if (supports32BitElf) {
+        try {
+          const foreignArch = execSync('dpkg --print-foreign-architectures 2>/dev/null || true', {
+            encoding: 'utf8',
+            timeout: 5000,
+          });
+          if (!foreignArch.split(/\s+/).includes('i386')) {
+            execSync('dpkg --add-architecture i386', { stdio: 'ignore', timeout: 10000 });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const brokenPackages = detectBrokenDpkgPackagesFromHost();
+          const installCmd = buildResilientAptInstallCommand(winePackages, {
+            brokenPackages,
+            aptSourceArgs,
+          });
+          await this.runShellAsync(installCmd, 420000);
+          serverLogger.info('RDPService', 'Stage 2 Wine runtime installed successfully.');
+          try {
+            const { vncDesktopService } = await import('./vncService');
+            vncDesktopService.refreshActiveDesktopConfigs();
+          } catch (refreshErr) {
+            serverLogger.warn('RDPService', `Stage 2 desktop refresh notice: ${refreshErr}`);
+          }
+          return true;
+        } catch (err) {
+          serverLogger.warn('RDPService', `Stage 2 Wine install attempt ${attempt} notice: ${err}`);
+        }
+      }
+      return fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/lib/wine/wine64');
+    })();
+
+    this.wineInstallPromise = task.finally(() => {
+      if (this.wineInstallPromise === task) {
+        this.wineInstallPromise = null;
+      }
+    });
+    return this.wineInstallPromise;
+  }
+
+  public async waitForWineRuntime(timeoutMs = 120000): Promise<boolean> {
+    if (!this.wineInstallPromise) {
+      return fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/lib/wine/wine64');
+    }
+    try {
+      return await Promise.race([
+        this.wineInstallPromise,
+        new Promise<boolean>((resolve) =>
+          setTimeout(
+            () => resolve(fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/lib/wine/wine64')),
+            timeoutMs
+          )
+        ),
+      ]);
+    } catch {
+      return fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/lib/wine/wine64');
+    }
   }
 
   public async verifyAuthentication(): Promise<{ success: boolean; message: string }> {

@@ -1,0 +1,82 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildWineEnvVars,
+  buildWineLauncherScript,
+  isGvisorKernel,
+  resolveWineExecutionConfig,
+  resolveWinePrefixForVm,
+} from './wineRuntime';
+
+test('isGvisorKernel detects gVisor kernel strings cleanly', () => {
+  assert.equal(isGvisorKernel('4.19.0-gvisor', ''), true);
+  assert.equal(isGvisorKernel('6.1.0-18-amd64', 'Linux version 6.1.0-18-amd64'), false);
+  assert.equal(isGvisorKernel('5.15.0', 'Linux version 4.19.0-gvisor'), true);
+});
+
+test('resolveWineExecutionConfig avoids 32-bit /usr/lib/wine/wine when 32-bit ELF is unsupported', () => {
+  const existing = new Set([
+    '/usr/bin/wine',
+    '/usr/lib/wine/wine',
+    '/usr/lib/wine/wine64',
+    '/usr/lib/wine/wineserver64',
+    '/usr/bin/wineserver',
+  ]);
+  const gvisorCfg = resolveWineExecutionConfig({
+    existsFn: (p) => existing.has(p),
+    supports32BitHostElf: false,
+    gvisor: true,
+  });
+  assert.equal(gvisorCfg.available, true);
+  assert.equal(gvisorCfg.mode, 'wine64-only');
+  assert.equal(gvisorCfg.binary, '/usr/lib/wine/wine64');
+  assert.equal(gvisorCfg.wineLoader, '/usr/lib/wine/wine64');
+  assert.equal(gvisorCfg.wineServer, '/usr/lib/wine/wineserver64');
+
+  const env = buildWineEnvVars({ PATH: '/usr/bin' }, gvisorCfg);
+  assert.equal(env.WINELOADER, '/usr/lib/wine/wine64');
+  assert.equal(env.WINESERVER, '/usr/lib/wine/wineserver64');
+});
+
+test('resolveWineExecutionConfig uses /usr/bin/wine when 32-bit Linux ELF works', () => {
+  const existing = new Set([
+    '/usr/bin/wine',
+    '/usr/lib/wine/wine',
+    '/usr/lib/wine/wine64',
+    '/usr/bin/wineserver',
+  ]);
+  const standardCfg = resolveWineExecutionConfig({
+    existsFn: (p) => existing.has(p),
+    supports32BitHostElf: true,
+    gvisor: false,
+  });
+  assert.equal(standardCfg.available, true);
+  assert.equal(standardCfg.mode, 'wine32-64');
+  assert.equal(standardCfg.binary, '/usr/bin/wine');
+  assert.equal(standardCfg.supports32BitHostElf, true);
+});
+
+test('resolveWinePrefixForVm places VM prefixes under /var/tmp/moon-wine outside /app/applet', () => {
+  assert.equal(resolveWinePrefixForVm('vm-moon-win-01'), '/var/tmp/moon-wine/vm-moon-win-01');
+  assert.equal(
+    resolveWinePrefixForVm(undefined, '/app/applet/data/homes/vm-debian-12-abc'),
+    '/var/tmp/moon-wine/vm-debian-12-abc'
+  );
+  assert.equal(resolveWinePrefixForVm(undefined, '/home/Administrator'), '/home/Administrator/.wine');
+});
+
+test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3/V4/V5 check, AeDebug suppression, PulseAudio discovery, and wineserver -w safety', () => {
+  const script = buildWineLauncherScript();
+  assert.match(script, /MOON_WINE_LAUNCHER_V3/);
+  assert.match(script, /MOON_WINE_LAUNCHER_V4/);
+  assert.match(script, /MOON_WINE_LAUNCHER_V5/);
+  assert.match(script, /ShowCrashDialog/);
+  assert.match(script, /AeDebug/);
+  assert.match(script, /PULSE_SERVER/);
+  assert.match(script, /\/var\/tmp\/moon-wine/);
+  assert.match(script, /\/usr\/lib\/wine\/wine --version/);
+  assert.match(script, /WINELOADER="\/usr\/lib\/wine\/wine64"/);
+  assert.match(script, /wineserver64/);
+  assert.match(script, /wineboot -u/);
+  assert.match(script, /"\$WSRV" -w/);
+});

@@ -20,7 +20,7 @@ export function parseBrokenDpkgPackages(auditOutput: string, statusAbbrevOutput 
     let inReinstallSection = false;
     for (const rawLine of lines) {
       const line = rawLine.replace(/\r/g, '');
-      if (/serious problems during installation|must be reinstalled/i.test(line)) {
+      if (/serious problems during installation|must be reinstalled|need to be reinstalled/i.test(line)) {
         inReinstallSection = true;
         continue;
       }
@@ -128,11 +128,11 @@ export function buildDpkgRepairShellSteps(
 
   if (safeBroken.length > 0) {
     steps.push(
-      `${aptPrefix} update </dev/null && ${aptPrefix} install -y --reinstall --fix-broken --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" --no-install-recommends ${safeBroken.join(' ')} </dev/null`
+      `${aptPrefix} -o DPkg::Lock::Timeout=120 update </dev/null && ${aptPrefix} install -y --reinstall --fix-broken --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-overwrite" --no-install-recommends ${safeBroken.join(' ')} </dev/null`
     );
   } else {
     steps.push(
-      `${aptPrefix} install -y -f -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" --no-install-recommends </dev/null || true`
+      `${aptPrefix} install -y -f -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-overwrite" --no-install-recommends </dev/null || true`
     );
   }
 
@@ -160,8 +160,8 @@ export function buildResilientAptInstallCommand(
 
   return [
     repairSteps,
-    `${aptPrefix} update </dev/null`,
-    `${aptPrefix} install -y --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" --no-install-recommends ${safePackages.join(' ')} </dev/null`,
+    `${aptPrefix} -o DPkg::Lock::Timeout=120 update </dev/null`,
+    `${aptPrefix} install -y --fix-missing -o DPkg::Lock::Timeout=120 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-overwrite" --no-install-recommends ${safePackages.join(' ')} </dev/null`,
     'apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*',
   ].join(' && ');
 }

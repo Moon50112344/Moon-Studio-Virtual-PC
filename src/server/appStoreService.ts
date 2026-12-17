@@ -4,6 +4,7 @@ import { exec, execSync, spawn } from 'node:child_process';
 import { serverLogger } from './logger';
 import { fileTransferService } from './fileTransfer';
 import { vmAudioService } from './audioService';
+import { resolveWineExecutionConfig, resolveWinePrefixForVm } from './wineRuntime';
 
 export interface AppCatalogItem {
   id: string;
@@ -484,8 +485,8 @@ exec chromium \\
         // Step 2: Create Roblox Desktop Shortcut
         const shortcut = this.createDesktopShortcut({
           fileName: 'Roblox.desktop',
-          name: 'Roblox Player',
-          comment: 'Official Real Roblox Player (Chơi Roblox thật không cần giả lập)',
+          name: 'Roblox (Web / Cloud)',
+          comment: 'Mở Roblox trên Chromium (bản .exe bị Hyperion chặn trên Wine Linux)',
           execCommand: '/usr/local/bin/roblox',
           icon: iconPath,
           categories: 'Game;Network;',
@@ -588,7 +589,7 @@ exec chromium \\
 
       case 'steam': {
         const { baseDir } = this.getPathsForVm(vmId);
-        const winePrefix = path.join(baseDir, '.wine');
+        const winePrefix = resolveWinePrefixForVm(vmId, baseDir);
         fileTransferService.ensureWineWin10Prefix(winePrefix, baseDir);
         const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
         if (!fs.existsSync(steamExe)) {
@@ -603,9 +604,10 @@ exec chromium \\
           }
         }
 
+        const wineCfg = resolveWineExecutionConfig();
         const wineCmd = fs.existsSync('/usr/local/bin/wine-launcher')
           ? `/usr/local/bin/wine-launcher "${steamExe}"`
-          : `wine "${steamExe}"`;
+          : `${wineCfg.binary || 'wine64'} "${steamExe}"`;
         const shortcut = this.createDesktopShortcut({
           fileName: 'Steam.desktop',
           name: 'Steam',
@@ -718,7 +720,8 @@ exec chromium \\
         this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
         return {
           success: true,
-          message: 'Đang khởi chạy Roblox Player chính hãng trên màn hình Desktop của bạn!',
+          message:
+            'Đang mở Roblox Web / Cloud Gaming trên Chromium (bản Roblox .exe gốc bị chống gian lận Hyperion chặn trên Wine Linux).',
         };
       }
 
@@ -747,8 +750,15 @@ exec chromium \\
       }
 
       case 'steam': {
+        const { baseDir } = this.getPathsForVm(vmId);
+        const winePrefix = resolveWinePrefixForVm(vmId, baseDir);
+        fileTransferService.ensureWineWin10Prefix(winePrefix, baseDir, display);
         const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
-        this.launchCommandOnDisplay(`wine '${steamExe}'`, display, vmId);
+        const wineCfg = resolveWineExecutionConfig();
+        const cmd = fs.existsSync('/usr/local/bin/wine-launcher')
+          ? `WINEPREFIX='${winePrefix}' /usr/local/bin/wine-launcher '${steamExe}'`
+          : `WINEPREFIX='${winePrefix}' WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder.exe=' ${wineCfg.binary || 'wine64'} '${steamExe}'`;
+        this.launchCommandOnDisplay(cmd, display, vmId);
         return {
           success: true,
           message: 'Đang mở Steam trên Desktop!',

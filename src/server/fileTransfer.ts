@@ -4,6 +4,8 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { serverLogger } from './logger';
 import { vmAudioService } from './audioService';
+import { buildWineEnvVars, resolveWineExecutionConfig, resolveWinePrefixForVm } from './wineRuntime';
+import { rdpServiceManager } from './rdpService';
 
 export interface UploadedFileInfo {
   fileName: string;
@@ -83,7 +85,7 @@ export class FileTransferService {
           path.join(baseHome, 'Downloads'),
           path.join(baseHome, 'Documents'),
           path.join(baseHome, '.icons'),
-          path.join(baseHome, '.wine'),
+          resolveWinePrefixForVm(vmId, baseHome),
         ]
       : this.hostHomeDirs;
 
@@ -420,9 +422,12 @@ export class FileTransferService {
    */
   public ensureWineWin10Prefix(
     winePrefix: string,
-    baseHome?: string
+    baseHome?: string,
+    displayHint?: string
   ): { configured: boolean; alreadyConfigured: boolean; win10Version: string } {
-    const markerPath = path.join(winePrefix, '.moon-win10-v1');
+    const markerV1 = path.join(winePrefix, '.moon-win10-v1');
+    const markerV2 = path.join(winePrefix, '.moon-win10-v2');
+    const markerV3 = path.join(winePrefix, '.moon-win10-v3');
     const userRegPath = path.join(winePrefix, 'user.reg');
 
     try {
@@ -431,17 +436,14 @@ export class FileTransferService {
       return { configured: false, alreadyConfigured: false, win10Version: 'win10' };
     }
 
-    if (fs.existsSync(markerPath)) {
+    const wineCfg = resolveWineExecutionConfig();
+    const wineBin = wineCfg.binary;
+
+    if (fs.existsSync(markerV3) || (!wineBin && fs.existsSync(markerV1))) {
       if (!fs.existsSync(userRegPath) || fs.readFileSync(userRegPath, 'utf8').includes('"Version"="win10"')) {
         return { configured: true, alreadyConfigured: true, win10Version: 'win10' };
       }
     }
-
-    const wineBin = fs.existsSync('/usr/bin/wine')
-      ? '/usr/bin/wine'
-      : fs.existsSync('/usr/bin/wine64')
-      ? '/usr/bin/wine64'
-      : null;
 
     if (wineBin) {
       const regContent = [
@@ -449,6 +451,26 @@ export class FileTransferService {
         '',
         '[HKEY_CURRENT_USER\\Software\\Wine]',
         '"Version"="win10"',
+        '',
+        '[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]',
+        '"renderer"="gl"',
+        '"csmt"=dword:00000001',
+        '',
+        '[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]',
+        '"Audio"="pulse,alsa"',
+        '',
+        '[HKEY_CURRENT_USER\\Software\\Wine\\X11 Driver]',
+        '"Decorated"="Y"',
+        '"Managed"="Y"',
+        '"GrabFullscreen"="N"',
+        '"UseXVidMode"="N"',
+        '',
+        '[HKEY_CURRENT_USER\\Software\\Wine\\WineDbg]',
+        '"ShowCrashDialog"=dword:00000000',
+        '',
+        '[HKEY_CURRENT_USER\\Control Panel\\Desktop]',
+        '"FontSmoothing"="2"',
+        '"FontSmoothingType"=dword:00000002',
         '',
         '[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]',
         '"ProductName"="Windows 10 Pro"',
@@ -459,28 +481,42 @@ export class FileTransferService {
         '"CurrentMajorVersionNumber"=dword:0000000a',
         '"CurrentMinorVersionNumber"=dword:00000000',
         '',
+        '[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug]',
+        '"Auto"="0"',
+        '"Debugger"=""',
+        '',
         '[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Windows]',
         '"CSDVersion"=dword:00000000',
         '',
       ].join('\r\n');
 
       const tmpReg = path.join(os.tmpdir(), `moon-win10-${process.pid}-${Date.now()}.reg`);
-      const regEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        HOME: baseHome || path.dirname(winePrefix),
-        WINEPREFIX: winePrefix,
-        WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
-        WINEDEBUG: '-all',
-      };
-      delete regEnv.DISPLAY;
+      const regEnv: NodeJS.ProcessEnv = buildWineEnvVars(
+        {
+          ...process.env,
+          HOME: baseHome || path.dirname(winePrefix),
+          WINEPREFIX: winePrefix,
+          WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
+          WINEDEBUG: '-all',
+        },
+        wineCfg
+      );
+      if (displayHint) {
+        regEnv.DISPLAY = displayHint;
+      } else {
+        delete regEnv.DISPLAY;
+      }
 
       try {
         fs.writeFileSync(tmpReg, regContent, 'utf8');
-        if (!fs.existsSync(path.join(winePrefix, 'system.reg')) && fs.existsSync('/usr/bin/wineboot')) {
-          try {
-            execFileSync('/usr/bin/wineboot', ['--init'], { env: regEnv, timeout: 15000, stdio: 'ignore' });
-          } catch {
-            // proceed to reg import even if wineboot times out
+        const bootArg = fs.existsSync(path.join(winePrefix, 'system.reg')) ? '-u' : '--init';
+        try {
+          execFileSync(wineBin, ['wineboot', bootArg], { env: regEnv, timeout: 15000, stdio: 'ignore' });
+        } catch {
+          if (fs.existsSync('/usr/bin/wineboot')) {
+            try {
+              execFileSync('/usr/bin/wineboot', [bootArg], { env: regEnv, timeout: 15000, stdio: 'ignore' });
+            } catch {}
           }
         }
         execFileSync(wineBin, ['reg', 'import', tmpReg], {
@@ -488,6 +524,13 @@ export class FileTransferService {
           timeout: 12000,
           stdio: 'ignore',
         });
+        // Never leave a headless wineserver lingering without X11 driver before GUI .exe launch
+        const serverBin = wineCfg.wineServer || (fs.existsSync('/usr/bin/wineserver') ? '/usr/bin/wineserver' : null);
+        if (!regEnv.DISPLAY && serverBin) {
+          try {
+            execFileSync(serverBin, ['-w'], { env: regEnv, timeout: 5000, stdio: 'ignore' });
+          } catch {}
+        }
       } catch (err) {
         serverLogger.warn('FileTransfer', `Wine reg import win10 notice: ${err}`);
       } finally {
@@ -523,7 +566,11 @@ export class FileTransferService {
         }
       }
 
-      fs.writeFileSync(markerPath, 'win10\n', 'utf8');
+      fs.writeFileSync(markerV1, 'win10\n', 'utf8');
+      if (wineBin) {
+        fs.writeFileSync(markerV2, 'win10-32-64-v2\n', 'utf8');
+        fs.writeFileSync(markerV3, 'win10-no-winedbg-v3\n', 'utf8');
+      }
       return { configured: true, alreadyConfigured: false, win10Version: 'win10' };
     } catch {
       return { configured: false, alreadyConfigured: false, win10Version: 'win10' };
@@ -569,8 +616,10 @@ export class FileTransferService {
 
     // 1. Windows Executable (.exe / .msi) -> Upgrade Wine prefix to Windows 10, create Desktop shortcut, run with Wine
     if (ext === '.exe' || ext === '.msi') {
-      const winePrefix = path.join(baseHome, '.wine');
-      this.ensureWineWin10Prefix(winePrefix, baseHome);
+      await rdpServiceManager.waitForWineRuntime();
+      const winePrefix = resolveWinePrefixForVm(vmId, baseHome);
+      const targetDisplay = display || ':1';
+      this.ensureWineWin10Prefix(winePrefix, baseHome, fs.existsSync(`/tmp/.X11-unix/X${targetDisplay.replace(':', '')}`) ? targetDisplay : undefined);
 
       const desktopDir = path.join(baseHome, 'Desktop');
       fs.mkdirSync(desktopDir, { recursive: true });
@@ -579,7 +628,8 @@ export class FileTransferService {
       const isMsi = ext === '.msi';
       const isRobloxExe = fileName.toLowerCase().includes('roblox');
       const hasWineLauncher = fs.existsSync('/usr/local/bin/wine-launcher');
-      const wineBin = fs.existsSync('/usr/bin/wine') ? 'wine' : 'wine64';
+      const wineCfg = resolveWineExecutionConfig();
+      const wineBin = wineCfg.binary || 'wine64';
       const execLine = hasWineLauncher
         ? `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" /usr/local/bin/wine-launcher "${filePath}"`
         : isMsi
@@ -615,7 +665,7 @@ export class FileTransferService {
         serverLogger.warn('FileTransfer', `Could not create desktop shortcut: ${err}`);
       }
 
-      if (!fs.existsSync('/usr/bin/wine') && !fs.existsSync('/usr/bin/wine64')) {
+      if (!wineCfg.available && !hasWineLauncher) {
         return {
           success: false,
           output: `Wine chưa được cài đặt trong container (đã cấu hình prefix Win 10 & tạo shortcut trên Desktop).${robloxNotice}`,
@@ -626,21 +676,25 @@ export class FileTransferService {
         };
       }
 
-      const wineArgs = isMsi ? ['msiexec', '/i', filePath] : [filePath];
+      const spawnCmd = hasWineLauncher ? '/usr/local/bin/wine-launcher' : wineBin;
+      const wineArgs = hasWineLauncher ? [filePath] : isMsi ? ['msiexec', '/i', filePath] : [filePath];
       const audioEnv = vmId ? vmAudioService.getAudioEnv(vmId, baseHome) : { HOME: baseHome };
-      const launchEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...audioEnv,
-        DISPLAY: display,
-        HOME: baseHome,
-        WINEPREFIX: winePrefix,
-        WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
-        WINEDEBUG: '-all',
-      };
+      const launchEnv: NodeJS.ProcessEnv = buildWineEnvVars(
+        {
+          ...process.env,
+          ...audioEnv,
+          DISPLAY: targetDisplay,
+          HOME: baseHome,
+          WINEPREFIX: winePrefix,
+          WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
+          WINEDEBUG: '-all',
+        },
+        wineCfg
+      );
 
       return new Promise((resolve) => {
         let settled = false;
-        const child = spawn(wineBin, wineArgs, {
+        const child = spawn(spawnCmd, wineArgs, {
           env: launchEnv,
           detached: true,
           stdio: ['ignore', 'pipe', 'pipe'],

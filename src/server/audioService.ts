@@ -85,19 +85,37 @@ ctl.!default {
 .nofail
 load-module module-null-sink sink_name=moon_sink sink_properties=device.description="Moon_Studio_Virtual_Audio" rate=44100 channels=2 format=s16le
 set-default-sink moon_sink
+set-sink-mute moon_sink 0
+set-sink-volume moon_sink 65536
 load-module module-native-protocol-unix auth-anonymous=1 socket="${socketPath}"
 load-module module-always-sink
 `;
   }
 
+  public ensureXdgPulseSymlink(vmId: string, pulseRuntimeDir: string): void {
+    const safeId = this.sanitizeVmId(vmId);
+    const xdgDir = `/tmp/moon-xdg-${safeId}`;
+    const linkPath = path.join(xdgDir, 'pulse');
+    try {
+      fs.mkdirSync(xdgDir, { recursive: true, mode: 0o700 });
+      try {
+        const st = fs.lstatSync(linkPath);
+        if (st.isSymbolicLink() && fs.readlinkSync(linkPath) === pulseRuntimeDir) {
+          return;
+        }
+        fs.rmSync(linkPath, { recursive: true, force: true });
+      } catch {
+        // link does not exist yet
+      }
+      fs.symlinkSync(pulseRuntimeDir, linkPath);
+    } catch {
+      // non-fatal
+    }
+  }
+
   public getAudioEnv(vmId: string, homeDir?: string): Record<string, string> {
     const resolvedHome = homeDir || path.resolve(process.cwd(), 'data/homes', this.sanitizeVmId(vmId));
     const session = this.ensureVmAudioSetup(vmId, resolvedHome);
-    if (!this.isPulseAudioAvailable()) {
-      return {
-        HOME: session.homeDir,
-      };
-    }
     return {
       HOME: session.homeDir,
       PULSE_RUNTIME_PATH: session.pulseRuntimeDir,
@@ -111,8 +129,9 @@ load-module module-always-sink
     if (existing) {
       if (existing.homeDir !== homeDir) {
         existing.homeDir = homeDir;
-        this.writeAsoundrc(homeDir, existing.fifoPath);
       }
+      this.writeAsoundrc(existing.homeDir, existing.fifoPath);
+      this.ensureXdgPulseSymlink(vmId, existing.pulseRuntimeDir);
       if (this.isPulseAudioAvailable()) {
         this.startPulseDaemonIfNeeded(existing);
       }
@@ -135,6 +154,7 @@ load-module module-always-sink
 
     this.ensureFifo(fifoPath);
     this.writeAsoundrc(homeDir, fifoPath);
+    this.ensureXdgPulseSymlink(vmId, pulseRuntimeDir);
 
     try {
       fs.writeFileSync(pulseConfigPath, this.getPulseConfigContent(pulseSocketPath), 'utf8');
@@ -202,17 +222,22 @@ load-module module-always-sink
       fs.writeFileSync(session.pulseConfigPath, this.getPulseConfigContent(session.pulseSocketPath), 'utf8');
       if (fs.existsSync(session.pulseSocketPath)) {
         // Test if existing socket is stale before launching a fresh isolated daemon
+        const pulseEnv = {
+          ...process.env,
+          HOME: session.homeDir,
+          PULSE_RUNTIME_PATH: session.pulseRuntimeDir,
+          PULSE_SERVER: `unix:${session.pulseSocketPath}`,
+        };
         const probe = spawnSync('pactl', ['info'], {
-          env: {
-            ...process.env,
-            HOME: session.homeDir,
-            PULSE_RUNTIME_PATH: session.pulseRuntimeDir,
-            PULSE_SERVER: `unix:${session.pulseSocketPath}`,
-          },
+          env: pulseEnv,
           timeout: 800,
           stdio: 'ignore',
         });
         if (probe.status === 0) {
+          try {
+            spawnSync('pactl', ['set-sink-mute', 'moon_sink', '0'], { env: pulseEnv, timeout: 600, stdio: 'ignore' });
+            spawnSync('pactl', ['set-sink-volume', 'moon_sink', '100%'], { env: pulseEnv, timeout: 600, stdio: 'ignore' });
+          } catch {}
           return;
         }
         try {
@@ -473,6 +498,7 @@ load-module module-always-sink
             '--rate=44100',
             '--channels=2',
             '--format=s16le',
+            '--latency-msec=30',
             '--stream-name=Moon Audio Verification',
             '-d',
             'moon_sink',

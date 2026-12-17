@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileTransferService } from './fileTransfer';
+import { resolveWinePrefixForVm } from './wineRuntime';
 
 test('FileTransferService resolves target directory safely', () => {
   const desktop = fileTransferService.resolveTargetDir('/home/Administrator/Desktop');
@@ -95,16 +96,19 @@ test('FileTransferService isolates uploads per vmId and creates software icon & 
     assert.ok(listedExe);
     assert.equal(listedExe.isExecutable, true);
     assert.ok(listedExe.appIconUrl?.includes('/api/v1/files/icon?'));
+    assert.equal(fs.existsSync(path.join(vmHome, '.wine')), false);
   } finally {
+    const extWine = resolveWinePrefixForVm(vmId, vmHome);
     try {
       execFileSync('wineserver', ['-k'], {
-        env: { ...process.env, WINEPREFIX: path.join(vmHome, '.wine') },
+        env: { ...process.env, WINEPREFIX: extWine },
         stdio: 'ignore',
         timeout: 2000,
       });
     } catch {
       // ignore if wineserver already exited
     }
+    fs.rmSync(extWine, { recursive: true, force: true });
     fs.rmSync(vmHome, { recursive: true, force: true });
   }
 });

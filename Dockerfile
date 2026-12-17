@@ -150,19 +150,56 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     xdg-utils \
     desktop-file-utils \
+    fonts-wine \
     fonts-liberation \
+    fonts-dejavu-core \
     fonts-noto-color-emoji \
+    libgl1 \
+    libgl1-mesa-dri \
+    libgnutls30 \
+    libosmesa6 \
+    libvulkan1 \
+    mesa-vulkan-drivers \
     ffmpeg \
     dbus-x11 \
   && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
        dpkg --add-architecture i386 \
        && apt-get update \
-       && apt-get install -y --no-install-recommends wine32:i386; \
+       && apt-get install -y --no-install-recommends \
+            wine32:i386 \
+            wine32-preloader:i386 \
+            wine64-preloader \
+            libgl1:i386 \
+            libgl1-mesa-dri:i386 \
+            libgnutls30:i386 \
+            libldap-2.5-0:i386 \
+            libosmesa6:i386 \
+            libvulkan1:i386 \
+            mesa-vulkan-drivers:i386 \
+            libxcomposite1:i386 \
+            libxcursor1:i386 \
+            libxfixes3:i386 \
+            libxi6:i386 \
+            libxinerama1:i386 \
+            libxrandr2:i386 \
+            libxrender1:i386 \
+            libxxf86vm1:i386 \
+            libasound2-plugins:i386 \
+            libpulse0:i386 \
+            libsdl2-2.0-0:i386 \
+            libdbus-1-3:i386 \
+            libkrb5-3:i386 \
+            libgssapi-krb5-2:i386 \
+            libcups2:i386 \
+            libodbc2:i386 \
+            gstreamer1.0-plugins-base:i386 \
+            gstreamer1.0-plugins-good:i386; \
      fi \
   && rm -rf /var/lib/apt/lists/*
 
 COPY <<'EOF' /usr/local/bin/wine-launcher
 #!/usr/bin/env bash
+# MOON_WINE_LAUNCHER_V5: 32/64-bit Wine Windows 10 runner (non-destructive prefix upgrade + no AeDebug popup)
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
 shift
@@ -170,13 +207,33 @@ export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEPREFIX="${WINEPREFIX:-${HOME}/.wine}"
 mkdir -p "$WINEPREFIX"
-if [ ! -f "$WINEPREFIX/.moon-win10-v1" ]; then
+if [ ! -f "$WINEPREFIX/.moon-win10-v3" ]; then
   TMP_REG=$(mktemp /tmp/moon-win10-XXXXXX.reg)
   cat <<'REG' > "$TMP_REG"
 Windows Registry Editor Version 5.00
 
 [HKEY_CURRENT_USER\Software\Wine]
 "Version"="win10"
+
+[HKEY_CURRENT_USER\Software\Wine\Direct3D]
+"renderer"="gl"
+"csmt"=dword:00000001
+
+[HKEY_CURRENT_USER\Software\Wine\Drivers]
+"Audio"="pulse,alsa"
+
+[HKEY_CURRENT_USER\Software\Wine\X11 Driver]
+"Decorated"="Y"
+"Managed"="Y"
+"GrabFullscreen"="N"
+"UseXVidMode"="N"
+
+[HKEY_CURRENT_USER\Software\Wine\WineDbg]
+"ShowCrashDialog"=dword:00000000
+
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000002
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
 "ProductName"="Windows 10 Pro"
@@ -186,10 +243,20 @@ Windows Registry Editor Version 5.00
 "CSDVersion"=""
 "CurrentMajorVersionNumber"=dword:0000000a
 "CurrentMinorVersionNumber"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\AeDebug]
+"Auto"="0"
+"Debugger"=""
 REG
-  DISPLAY="" wine reg import "$TMP_REG" >/dev/null 2>&1 || true
+  if command -v wineboot >/dev/null 2>&1; then
+    wineboot -u >/dev/null 2>&1 || true
+  fi
+  wine reg import "$TMP_REG" >/dev/null 2>&1 || true
   rm -f "$TMP_REG"
-  touch "$WINEPREFIX/.moon-win10-v1"
+  if [ -z "$DISPLAY" ] && command -v wineserver >/dev/null 2>&1; then
+    wineserver -w >/dev/null 2>&1 || true
+  fi
+  touch "$WINEPREFIX/.moon-win10-v1" "$WINEPREFIX/.moon-win10-v2" "$WINEPREFIX/.moon-win10-v3"
 fi
 case "$TARGET" in
   *.msi|*.MSI)

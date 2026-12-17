@@ -1599,6 +1599,8 @@
       let audioNextTime = 0;
       let audioDecision = 'prompt';
       let audioPacketCount = 0;
+      let audioPendingBytes = new Uint8Array(0);
+      let audioWsReconnectTimer = null;
       let vncCursorObserver = null;
       const vkbdMods = { shift: false, caps: false, ctrl: false, alt: false, win: false };
 
@@ -2191,31 +2193,80 @@
         }
       }
 
-      function stopAudioStream() {
+      function stopAudioStream(preserveCtx = false) {
+        if (audioWsReconnectTimer) {
+          clearTimeout(audioWsReconnectTimer);
+          audioWsReconnectTimer = null;
+        }
         if (audioWs) {
           try {
+            audioWs.onclose = null;
             audioWs.close();
           } catch {}
           audioWs = null;
         }
-        if (audioCtx) {
+        if (!preserveCtx && audioCtx) {
           try {
             audioCtx.close();
           } catch {}
           audioCtx = null;
         }
+        audioPendingBytes = new Uint8Array(0);
         audioNextTime = 0;
         audioPacketCount = 0;
       }
 
+      function ensureAudioContextReady() {
+        const AudioCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtor) {
+          audioStatusLabel.textContent = 'Audio: Browser WebAudio unsupported';
+          return null;
+        }
+        if (!audioCtx || audioCtx.state === 'closed') {
+          const desiredRate = activeInfo?.audioSampleRate || 44100;
+          try {
+            audioCtx = new AudioCtor({ sampleRate: desiredRate });
+          } catch {
+            audioCtx = new AudioCtor();
+          }
+          audioNextTime = 0;
+        }
+        if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+          audioCtx.resume().catch(() => {});
+        }
+        try {
+          // Silent 1-sample pulse inside click gesture to unlock Android/iOS Chrome WebAudio cleanly
+          const unlockBuf = audioCtx.createBuffer(1, 1, audioCtx.sampleRate || 44100);
+          const unlockSrc = audioCtx.createBufferSource();
+          unlockSrc.buffer = unlockBuf;
+          unlockSrc.connect(audioCtx.destination);
+          unlockSrc.start(0);
+        } catch {}
+        return audioCtx;
+      }
+
       function schedulePcmChunk(arrayBuffer) {
         if (!audioCtx || audioCtx.state === 'closed') return;
-        const byteLen = arrayBuffer.byteLength - (arrayBuffer.byteLength % 4);
-        if (byteLen <= 0) return;
+        if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+          audioCtx.resume().catch(() => {});
+        }
+        const incoming = new Uint8Array(arrayBuffer);
+        if (incoming.byteLength === 0) return;
+
+        let combined = incoming;
+        if (audioPendingBytes.byteLength > 0) {
+          combined = new Uint8Array(audioPendingBytes.byteLength + incoming.byteLength);
+          combined.set(audioPendingBytes, 0);
+          combined.set(incoming, audioPendingBytes.byteLength);
+        }
+
+        const usableLen = combined.byteLength - (combined.byteLength % 4);
+        audioPendingBytes = usableLen < combined.byteLength ? combined.slice(usableLen) : new Uint8Array(0);
+        if (usableLen <= 0) return;
+
+        const frameCount = usableLen / 4;
         const sampleRate = activeInfo?.audioSampleRate || 44100;
-        const view = new Int16Array(arrayBuffer, 0, byteLen / 2);
-        const frameCount = view.length / 2;
-        if (frameCount <= 0) return;
+        const view = new DataView(combined.buffer, combined.byteOffset, usableLen);
 
         audioPacketCount++;
         if (audioPacketCount === 1 || audioPacketCount % 25 === 0) {
@@ -2226,13 +2277,16 @@
         const left = audioBuf.getChannelData(0);
         const right = audioBuf.getChannelData(1);
         for (let i = 0; i < frameCount; i++) {
-          left[i] = view[i * 2] / 32768;
-          right[i] = view[i * 2 + 1] / 32768;
+          const off = i * 4;
+          left[i] = view.getInt16(off, true) / 32768;
+          right[i] = view.getInt16(off + 2, true) / 32768;
         }
 
         const now = audioCtx.currentTime;
-        if (audioNextTime < now || audioNextTime - now > 0.16) {
-          audioNextTime = now + 0.02;
+        if (audioNextTime < now + 0.004) {
+          audioNextTime = now + 0.025;
+        } else if (audioNextTime - now > 0.95) {
+          audioNextTime = now + 0.12;
         }
         const src = audioCtx.createBufferSource();
         src.buffer = audioBuf;
@@ -2244,23 +2298,21 @@
       async function enableVmAudio(playConfirmationChime = true) {
         audioDecision = 'allowed';
         syncAudioUi();
-        stopAudioStream();
+        const ctxInstance = ensureAudioContextReady();
+        stopAudioStream(Boolean(ctxInstance));
         try {
-          const AudioCtor = window.AudioContext || window.webkitAudioContext;
-          if (!AudioCtor) {
-            audioStatusLabel.textContent = 'Audio: Browser WebAudio unsupported';
-            return;
-          }
-          audioCtx = new AudioCtor({ sampleRate: activeInfo?.audioSampleRate || 44100 });
-          if (audioCtx.state === 'suspended') {
-            await audioCtx.resume();
+          if (!ctxInstance) return;
+          if (ctxInstance.state === 'suspended' || ctxInstance.state === 'interrupted') {
+            await ctxInstance.resume();
           }
           if (activeInfo?.audioWsPath) {
             const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsUrl = `${proto}//${window.location.host}${activeInfo.audioWsPath}`;
-            audioWs = new WebSocket(wsUrl);
-            audioWs.binaryType = 'arraybuffer';
-            audioWs.onopen = () => {
+            const ws = new WebSocket(wsUrl);
+            audioWs = ws;
+            ws.binaryType = 'arraybuffer';
+            ws.onopen = () => {
+              if (audioWs !== ws) return;
               audioStatusLabel.textContent = 'Audio: Đang phát trực tiếp (PulseAudio 44.1kHz)';
               if (playConfirmationChime && currentVmId) {
                 fetch(buildApiUrl(`/api/v1/vms/${encodeURIComponent(currentVmId)}/audio-test`), {
@@ -2268,13 +2320,27 @@
                 }).catch(() => {});
               }
             };
-            audioWs.onmessage = (ev) => {
+            ws.onmessage = (ev) => {
+              if (audioWs !== ws) return;
               if (ev.data instanceof ArrayBuffer) {
                 schedulePcmChunk(ev.data);
               }
             };
-            audioWs.onerror = () => {
+            ws.onerror = () => {
+              if (audioWs !== ws) return;
               audioStatusLabel.textContent = 'Audio: Stream paused';
+            };
+            ws.onclose = () => {
+              if (audioWs !== ws) return;
+              audioWs = null;
+              if (audioDecision === 'allowed' && activeInfo?.audioWsPath && !shellMode && connectDlg.style.display === 'none') {
+                audioStatusLabel.textContent = 'Audio: Đang kết nối lại...';
+                audioWsReconnectTimer = setTimeout(() => {
+                  if (audioDecision === 'allowed' && activeInfo?.audioWsPath) {
+                    void enableVmAudio(false);
+                  }
+                }, 1200);
+              }
             };
           }
         } catch {
@@ -3702,6 +3768,7 @@
       btnBackToVnc.addEventListener('click', hideShellPanel);
 
       btnAudioAllow.addEventListener('click', () => {
+        ensureAudioContextReady();
         void enableVmAudio(true);
       });
       btnAudioDeny.addEventListener('click', () => {
@@ -3715,11 +3782,13 @@
           stopAudioStream();
           syncAudioUi();
         } else {
+          ensureAudioContextReady();
           void enableVmAudio(true);
         }
       });
       btnAudioTest.addEventListener('click', async () => {
         if (!currentVmId) return;
+        ensureAudioContextReady();
         if (audioDecision !== 'allowed') {
           await enableVmAudio(false);
           await new Promise((r) => setTimeout(r, 150));

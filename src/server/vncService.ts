@@ -5,6 +5,12 @@ import { spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { serverLogger } from './logger';
 import { vmAudioService } from './audioService';
 import { rfbControlManager } from './rfbControl';
+import {
+  buildWineEnvVars,
+  buildWineLauncherScript,
+  resolveWineExecutionConfig,
+  resolveWinePrefixForVm,
+} from './wineRuntime';
 
 export interface VncDesktopStatus {
   available: boolean;
@@ -156,12 +162,21 @@ export class VncDesktopService {
     const sysChromiumNeedsPatch =
       fs.existsSync(sysChromiumDesktop) &&
       /^Exec=\/usr\/bin\/chromium(?:\s|$)/m.test(fs.readFileSync(sysChromiumDesktop, 'utf8'));
+    const chromiumWrapperPath = '/usr/local/bin/chromium-desktop';
     const needsChromium =
       fs.existsSync('/usr/bin/chromium') &&
-      (!fs.existsSync('/usr/local/bin/chromium-desktop') || sysChromiumNeedsPatch);
+      (!fs.existsSync(chromiumWrapperPath) ||
+        !fs.readFileSync(chromiumWrapperPath, 'utf8').includes('MOON_CHROMIUM_V2') ||
+        sysChromiumNeedsPatch);
+    const wineLauncherPath = '/usr/local/bin/wine-launcher';
+    const hasAnyWine =
+      fs.existsSync('/usr/bin/wine') ||
+      fs.existsSync('/usr/bin/wine64') ||
+      fs.existsSync('/usr/lib/wine/wine64');
     const needsWine =
-      (fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/bin/wine64')) &&
-      !fs.existsSync('/usr/local/bin/wine-launcher');
+      hasAnyWine &&
+      (!fs.existsSync(wineLauncherPath) ||
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V5'));
     const moonTermPath = '/usr/local/bin/moon-terminal';
     const moonTermNeedsUpdate =
       !fs.existsSync(moonTermPath) ||
@@ -221,8 +236,23 @@ X-XFCE-CommandsWithParameter=/usr/local/bin/moon-terminal -x %s;
         fs.writeFileSync(
           wrapperPath,
           `#!/bin/sh
+# MOON_CHROMIUM_V2: Auto-discover per-VM PulseAudio socket so browser tabs always output audio
+if [ -z "$PULSE_SERVER" ]; then
+  if [ -n "$XDG_RUNTIME_DIR" ] && [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
+    export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+    export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
+  else
+    for _sock in /tmp/moon-pulse-*/native; do
+      if [ -S "$_sock" ]; then
+        export PULSE_SERVER="unix:$_sock"
+        export PULSE_RUNTIME_PATH="$(dirname "$_sock")"
+        break
+      fi
+    done
+  fi
+fi
 EXTRA_AUDIO=""
-if [ -z "$PULSE_SERVER" ] && ! pgrep -x pulseaudio >/dev/null 2>&1; then
+if [ -z "$PULSE_SERVER" ]; then
   EXTRA_AUDIO="--alsa-output-device=default"
 fi
 exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --test-type $EXTRA_AUDIO "$@"
@@ -318,54 +348,9 @@ esac
           );
         }
       }
-      // Ensure .exe / .msi files launch with Wine (Windows 10 mode, never Engrampa archive manager)
-      const wineLauncherPath = '/usr/local/bin/wine-launcher';
-      if (fs.existsSync('/usr/bin/wine') || fs.existsSync('/usr/bin/wine64')) {
-        const wineBinPath = fs.existsSync('/usr/bin/wine') ? '/usr/bin/wine' : '/usr/bin/wine64';
-        fs.writeFileSync(
-          wineLauncherPath,
-          `#!/bin/sh
-TARGET="$1"
-[ -z "$TARGET" ] && exit 1
-shift
-export WINEDLLOVERRIDES="\${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
-export WINEDEBUG="\${WINEDEBUG:--all}"
-if [ -z "$WINEPREFIX" ]; then
-  export WINEPREFIX="\${HOME}/.wine"
-fi
-mkdir -p "$WINEPREFIX"
-if [ ! -f "$WINEPREFIX/.moon-win10-v1" ]; then
-  TMP_REG=$(mktemp /tmp/moon-win10-XXXXXX.reg 2>/dev/null || echo "/tmp/moon-win10-$$.reg")
-  cat <<'REG' > "$TMP_REG"
-Windows Registry Editor Version 5.00
-
-[HKEY_CURRENT_USER\\Software\\Wine]
-"Version"="win10"
-
-[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]
-"ProductName"="Windows 10 Pro"
-"CurrentVersion"="10.0"
-"CurrentBuild"="19045"
-"CurrentBuildNumber"="19045"
-"CSDVersion"=""
-"CurrentMajorVersionNumber"=dword:0000000a
-"CurrentMinorVersionNumber"=dword:00000000
-REG
-  DISPLAY="" ${wineBinPath} reg import "$TMP_REG" >/dev/null 2>&1 || true
-  rm -f "$TMP_REG"
-  touch "$WINEPREFIX/.moon-win10-v1" 2>/dev/null || true
-fi
-case "$TARGET" in
-  *.msi|*.MSI)
-    exec ${wineBinPath} msiexec /i "$TARGET" "$@"
-    ;;
-  *)
-    exec ${wineBinPath} "$TARGET" "$@"
-    ;;
-esac
-`,
-          { mode: 0o755 }
-        );
+      // Ensure .exe / .msi files launch cleanly with safe 32/64-bit Wine loader (Windows 10 mode, X11 + GL Direct3D, never Engrampa)
+      if (hasAnyWine) {
+        fs.writeFileSync(wineLauncherPath, buildWineLauncherScript(), { mode: 0o755 });
 
         const wineDesktopPath = '/usr/share/applications/wine-exe-runner.desktop';
         fs.writeFileSync(
@@ -428,6 +413,45 @@ Categories=System;Utility;
       }
     } catch {
       // non-fatal
+    }
+  }
+
+  private doesLiveDesktopLackPulseEnv(homeDir: string): boolean {
+    if (!vmAudioService.isPulseAudioAvailable()) return false;
+    try {
+      const entries = fs.readdirSync('/proc');
+      for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid || pid <= 1) continue;
+        try {
+          const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+          if (comm !== 'xfce4-panel' && comm !== 'xfdesktop') continue;
+          const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+          if (envRaw.includes(`HOME=${homeDir}`) && !envRaw.includes('PULSE_SERVER=')) {
+            return true;
+          }
+        } catch {}
+      }
+    } catch {}
+    return false;
+  }
+
+  public refreshActiveDesktopConfigs(): void {
+    this.wrapperConfigured = false;
+    this.ensureChromiumWrapper();
+    for (const slot of this.slots.values()) {
+      vmAudioService.ensureVmAudioSetup(slot.vmId, slot.homeDir);
+      const res = this.configureXfceDesktopEnvironment(slot.homeDir);
+      slot.desktopConfigured = true;
+      const missingPulseEnv = this.doesLiveDesktopLackPulseEnv(slot.homeDir);
+      if ((res.changedDesktop || res.changedPanel || missingPulseEnv) && this.isXfceSessionLiveForHome(slot.homeDir)) {
+        this.refreshLiveXfceDesktop(slot, {
+          reloadDesktop: res.changedDesktop || missingPulseEnv,
+          restartPanel: res.changedPanel || missingPulseEnv,
+          forcePulseRespawn: missingPulseEnv,
+        });
+      }
     }
   }
 
@@ -794,9 +818,13 @@ ${panel1PluginIds}
         );
       }
 
-      for (const sub of ['Desktop', 'Downloads', 'Documents', '.icons', '.wine']) {
+      for (const sub of ['Desktop', 'Downloads', 'Documents', '.icons']) {
         fs.mkdirSync(path.join(homeDir, sub), { recursive: true });
       }
+      const externalWinePrefix = resolveWinePrefixForVm(undefined, homeDir);
+      try {
+        fs.mkdirSync(externalWinePrefix, { recursive: true });
+      } catch {}
 
       const desktopDir = path.join(homeDir, 'Desktop');
       fs.mkdirSync(desktopDir, { recursive: true });
@@ -1389,11 +1417,13 @@ ${allWorkspacesXml}
 
   private refreshLiveXfceDesktop(
     slot: VncDesktopSlot,
-    options: { reloadDesktop: boolean; restartPanel: boolean }
+    options: { reloadDesktop: boolean; restartPanel: boolean; forcePulseRespawn?: boolean }
   ): void {
     try {
       let dbusAddr = '';
       let xdgRuntime = '';
+      const safeId = vmAudioService.sanitizeVmId(slot.vmId);
+      const audioEnv = vmAudioService.getAudioEnv(slot.vmId, slot.homeDir);
       const entries = fs.readdirSync('/proc');
       for (const name of entries) {
         if (!/^\d+$/.test(name)) continue;
@@ -1415,16 +1445,42 @@ ${allWorkspacesXml}
         } catch {}
       }
 
+      const fallbackXdg = `/tmp/moon-xdg-${safeId}`;
+      const effectiveXdg = xdgRuntime || fallbackXdg;
+      try {
+        fs.mkdirSync(effectiveXdg, { recursive: true, mode: 0o700 });
+      } catch {}
+      vmAudioService.ensureXdgPulseSymlink(slot.vmId, audioEnv.PULSE_RUNTIME_PATH);
+
       const refreshEnv: NodeJS.ProcessEnv = {
         ...process.env,
+        ...audioEnv,
         DISPLAY: slot.display,
         HOME: slot.homeDir,
         USER: process.env.USER || 'root',
+        XDG_RUNTIME_DIR: effectiveXdg,
         XDG_SESSION_TYPE: 'x11',
         XDG_CURRENT_DESKTOP: 'XFCE',
       };
       if (dbusAddr) refreshEnv.DBUS_SESSION_BUS_ADDRESS = dbusAddr;
-      if (xdgRuntime) refreshEnv.XDG_RUNTIME_DIR = xdgRuntime;
+
+      if (options.forcePulseRespawn) {
+        try {
+          for (const name of fs.readdirSync('/proc')) {
+            if (!/^\d+$/.test(name)) continue;
+            const pid = Number(name);
+            if (pid === process.pid || pid <= 1) continue;
+            try {
+              const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+              if (comm !== 'xfce4-panel' && comm !== 'xfdesktop') continue;
+              const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+              if (envRaw.includes(`HOME=${slot.homeDir}`) && !envRaw.includes('PULSE_SERVER=')) {
+                process.kill(pid, 'SIGKILL');
+              }
+            } catch {}
+          }
+        } catch {}
+      }
 
       if (options.restartPanel && fs.existsSync('/usr/bin/xfce4-panel')) {
         let panelAliveForHome = false;
@@ -1456,7 +1512,26 @@ ${allWorkspacesXml}
       }
 
       if (options.reloadDesktop && fs.existsSync('/usr/bin/xfdesktop')) {
-        const d = spawn('/bin/sh', ['-c', 'sleep 0.25 && /usr/bin/xfdesktop --reload'], {
+        let desktopAliveForHome = false;
+        try {
+          for (const name of fs.readdirSync('/proc')) {
+            if (!/^\d+$/.test(name)) continue;
+            const pid = Number(name);
+            try {
+              const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+              if (comm !== 'xfdesktop') continue;
+              const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+              if (envRaw.includes(`HOME=${slot.homeDir}`)) {
+                desktopAliveForHome = true;
+                break;
+              }
+            } catch {}
+          }
+        } catch {}
+        const dCmd = desktopAliveForHome
+          ? 'sleep 0.25 && /usr/bin/xfdesktop --reload'
+          : `sleep 0.25 && /usr/bin/xfdesktop --display ${slot.display}`;
+        const d = spawn('/bin/sh', ['-c', dCmd], {
           env: refreshEnv,
           detached: true,
           stdio: 'ignore',
@@ -1506,19 +1581,28 @@ ${allWorkspacesXml}
         fs.mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
         fs.chmodSync(xdgRuntimeDir, 0o700);
       } catch {}
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...audioEnv,
-        DISPLAY: slot.display,
-        HOME: slot.homeDir,
-        USER: process.env.USER || 'root',
-        XDG_RUNTIME_DIR: xdgRuntimeDir,
-        XDG_SESSION_TYPE: 'x11',
-        XDG_CURRENT_DESKTOP: 'XFCE',
-        DESKTOP_SESSION: 'xfce',
-        WINEPREFIX: path.join(slot.homeDir, '.wine'),
-        WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
-      };
+      const wineCfg = resolveWineExecutionConfig();
+      const winePrefix = resolveWinePrefixForVm(slot.vmId, slot.homeDir);
+      try {
+        fs.mkdirSync(winePrefix, { recursive: true });
+      } catch {}
+      vmAudioService.ensureXdgPulseSymlink(slot.vmId, audioEnv.PULSE_RUNTIME_PATH);
+      const env: NodeJS.ProcessEnv = buildWineEnvVars(
+        {
+          ...process.env,
+          ...audioEnv,
+          DISPLAY: slot.display,
+          HOME: slot.homeDir,
+          USER: process.env.USER || 'root',
+          XDG_RUNTIME_DIR: xdgRuntimeDir,
+          XDG_SESSION_TYPE: 'x11',
+          XDG_CURRENT_DESKTOP: 'XFCE',
+          DESKTOP_SESSION: 'xfce',
+          WINEPREFIX: winePrefix,
+          WINEDLLOVERRIDES: 'mscoree,mshtml,winemenubuilder.exe=',
+        },
+        wineCfg
+      );
       delete env.DBUS_SESSION_BUS_ADDRESS;
 
       const launcher = fs.existsSync('/usr/bin/dbus-launch')
@@ -1799,11 +1883,17 @@ ${allWorkspacesXml}
 
     const safeId = vmAudioService.sanitizeVmId(vmId);
     const homeDir = slot?.homeDir || this.getHomeDirForVm(vmId);
+    const winePrefix = resolveWinePrefixForVm(vmId, homeDir);
 
     // Gracefully stop any Wine daemon tied to this VM prefix so rundll32/wineserver never leaks CPU
     try {
-      spawnSync('wineserver', ['-k'], {
-        env: { ...process.env, HOME: homeDir, WINEPREFIX: path.join(homeDir, '.wine') },
+      const wineCfg = resolveWineExecutionConfig();
+      const wineserverBin = wineCfg.wineServer || 'wineserver';
+      spawnSync(wineserverBin, ['-k'], {
+        env: buildWineEnvVars(
+          { ...process.env, HOME: homeDir, WINEPREFIX: winePrefix },
+          wineCfg
+        ),
         timeout: 800,
         stdio: 'ignore',
       });
@@ -1839,7 +1929,11 @@ ${allWorkspacesXml}
         if (pid === process.pid || pid <= 1) continue;
         try {
           const envRaw = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
-          if (envRaw.includes(`HOME=${homeDir}`) || envRaw.includes(`moon-xdg-${safeId}`)) {
+          if (
+            envRaw.includes(`HOME=${homeDir}`) ||
+            envRaw.includes(`moon-xdg-${safeId}`) ||
+            envRaw.includes(`WINEPREFIX=${winePrefix}`)
+          ) {
             process.kill(pid, 'SIGKILL');
           }
         } catch {}
@@ -1849,6 +1943,9 @@ ${allWorkspacesXml}
     try {
       if (fs.existsSync(homeDir)) {
         fs.rmSync(homeDir, { recursive: true, force: true });
+      }
+      if (winePrefix.startsWith('/var/tmp/moon-wine/') && fs.existsSync(winePrefix)) {
+        fs.rmSync(winePrefix, { recursive: true, force: true });
       }
       const xdgDir = `/tmp/moon-xdg-${safeId}`;
       if (fs.existsSync(xdgDir)) {

@@ -347,6 +347,9 @@ export class VmManager {
           delete vm.failureReason;
           vm.statusMessage = 'Máy chủ Debian 12 Cloud VPS đang hoạt động bình thường trên hạ tầng Cloud VPS.';
           this.saveState();
+          vncDesktopService.ensureDebianVncDesktop(vm.id)
+            .then(() => vncDesktopService.refreshActiveDesktopConfigs())
+            .catch(() => {});
         } else {
           vm.status = 'Failed';
           vm.isExternalVerified = false;
