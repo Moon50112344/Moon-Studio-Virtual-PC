@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import { serverLogger } from './logger';
+import { maskIpAddress } from '../utils/ipMask';
 import {
   GatewayProbeResult,
   ProxyGatewayProtocol,
@@ -14,9 +15,9 @@ import {
   vmProxyBridgeManager,
 } from './vmProxyBridge';
 
-export type IpSelectionMode = 'random' | 'select_available' | 'use_my_ip' | 'import_my_ip';
+export type IpSelectionMode = 'random' | 'select_available' | 'use_my_ip' | 'import_my_ip' | 'private_only';
 export type IpRecordStatus = 'AVAILABLE' | 'RESERVED' | 'ASSIGNED' | 'EXPIRED' | 'DISABLED';
-export type IpType = 'host_egress' | 'datacenter' | 'residential' | 'isp' | 'floating_ip' | 'user_imported';
+export type IpType = 'host_egress' | 'datacenter' | 'residential' | 'isp' | 'floating_ip' | 'user_imported' | 'private_subnet_only';
 export type RoutingCapability = 'host_nat_only' | 'dedicated_proxy_tunnel' | 'dedicated_interface';
 
 export interface EncryptedVaultPayload {
@@ -122,6 +123,8 @@ export interface NormalizedNetworkIpRequest {
   leaseDurationMinutes: number | null;
   useMyIpGatewayPort: number | null;
   useMyIpProtocol: ProxyGatewayProtocol;
+  defaultProtocol: ProxyGatewayProtocol;
+  defaultPort: number | null;
   appliedDefaults: string[];
 }
 
@@ -132,18 +135,19 @@ export interface VmNetworkAssignment {
   assignedIp: string;
   assignedPublicIp: string | null;
   assignedPort: number | null;
-  protocol: ProxyGatewayProtocol | 'shared-nat';
+  protocol: ProxyGatewayProtocol | 'shared-nat' | 'private-isolated';
   countryCode: string;
   countryName: string;
   region: string;
   provider: string;
   ipType: IpType | 'shared_nat_egress';
   routingCapability: RoutingCapability;
-  status: 'RESERVED' | 'ASSIGNED' | 'EXPIRED';
+  status: 'RESERVED' | 'ASSIGNED' | 'EXPIRED' | 'UNASSIGNED';
   privateIp: string;
   privateSubnetCidr: string;
   privateGatewayIp: string;
   hostEgressIp: string | null;
+  hostEgressMasked?: string | null;
   clientPublicIp: string;
   outboundVerifiedIp: string | null;
   outboundVerifiedCountry: string | null;
@@ -172,11 +176,26 @@ export interface ImportIpPayload {
   userId?: string | null;
 }
 
+export interface EditVmIpPayload {
+  vmId: string;
+  ipAddress?: string | null;
+  port?: number | null;
+  protocol?: ProxyGatewayProtocol | string | null;
+  countryCode?: string | null;
+  region?: string | null;
+  provider?: string | null;
+  username?: string | null;
+  password?: string | null;
+  token?: string | null;
+  notes?: string | null;
+  keepExistingCredentials?: boolean;
+}
+
 export interface ProbeFnOverride {
   (upstream: UpstreamGatewayConfig): Promise<GatewayProbeResult>;
 }
 
-const VALID_MODES = new Set<IpSelectionMode>(['random', 'select_available', 'use_my_ip', 'import_my_ip']);
+const VALID_MODES = new Set<IpSelectionMode>(['random', 'select_available', 'use_my_ip', 'import_my_ip', 'private_only']);
 const VALID_PROTOCOLS = new Set<ProxyGatewayProtocol>(['direct-host', 'http', 'https', 'socks5', 'direct-routed']);
 
 export function defaultPortForProtocol(protocol: ProxyGatewayProtocol): number | null {
@@ -231,13 +250,13 @@ export function normalizeAndApplyNetworkDefaults(
     appliedDefaults.push('strictCountry=false');
   }
 
-  const requireDedicatedIp = typeof input.requireDedicatedIp === 'boolean' ? input.requireDedicatedIp : false;
+  // Dedicated modes NEVER silently fall back to Host Public IP.
+  // Only explicit `mode: 'private_only'` permits operating without a dedicated public IP.
+  const requireDedicatedIp = mode !== 'private_only';
   if (typeof input.requireDedicatedIp !== 'boolean') {
-    appliedDefaults.push('requireDedicatedIp=false');
+    appliedDefaults.push(`requireDedicatedIp=${requireDedicatedIp}`);
   }
 
-  // For select_available, default conflict behavior rejects cleanly so concurrent pickers aren't silently swapped
-  // unless caller opts into autoFallbackOnConflict=true; for random/other modes default fallback is true.
   let autoFallbackOnConflict: boolean;
   if (typeof input.autoFallbackOnConflict === 'boolean') {
     autoFallbackOnConflict = input.autoFallbackOnConflict;
@@ -271,6 +290,10 @@ export function normalizeAndApplyNetworkDefaults(
     appliedDefaults.push('useMyIpProtocol=http');
   }
 
+  const defaultProtocol: ProxyGatewayProtocol = 'http';
+  const defaultPort = defaultPortForProtocol(defaultProtocol);
+  appliedDefaults.push(`protocol=${defaultProtocol}`, `port=${defaultPort}`);
+
   return {
     mode,
     ipRecordId,
@@ -282,6 +305,8 @@ export function normalizeAndApplyNetworkDefaults(
     leaseDurationMinutes,
     useMyIpGatewayPort,
     useMyIpProtocol,
+    defaultProtocol,
+    defaultPort,
     appliedDefaults,
   };
 }
@@ -429,8 +454,14 @@ export class IpPoolService {
       if (!fs.existsSync(this.registryPath)) return;
       const raw = JSON.parse(fs.readFileSync(this.registryPath, 'utf8'));
       const list = Array.isArray(raw) ? raw : Array.isArray(raw?.records) ? raw.records : [];
+      let strippedLegacyHostIp = false;
       for (const item of list) {
         if (item && typeof item.id === 'string' && typeof item.ipAddress === 'string') {
+          if (item.id === 'ip-host-egress-primary' || item.ipType === 'host_egress') {
+            strippedLegacyHostIp = true;
+            serverLogger.registerSensitiveHostIp(item.ipAddress);
+            continue;
+          }
           this.records.set(item.id, item as IpPoolRecord);
         }
       }
@@ -440,6 +471,9 @@ export class IpPoolService {
             this.vmSlotMap.set(vmId, slot);
           }
         }
+      }
+      if (strippedLegacyHostIp) {
+        this.saveRegistry();
       }
     } catch (err) {
       serverLogger.warn('IPPool', `Failed to load IP registry cleanly: ${err}`);
@@ -546,15 +580,17 @@ export class IpPoolService {
 
   public async syncHostEgressAndEnvProviders(): Promise<{
     hostEgressIp: string | null;
+    hostEgressMasked: string | null;
     syncedCount: number;
     providersChecked: string[];
   }> {
     const providersChecked: string[] = ['host-egress'];
     let syncedCount = 0;
 
-    // 1. Real Host Egress Probe
+    // 1. Real Host Egress Probe — strictly internal for masking & collision checks; NEVER inserted into VM IP pool!
     const hostProbe = await this.runProbe({ ipAddress: '127.0.0.1', protocol: 'direct-host' });
     if (hostProbe.reachable && hostProbe.outboundIp) {
+      serverLogger.registerSensitiveHostIp(hostProbe.outboundIp);
       this.hostEgressInfo = {
         ip: hostProbe.outboundIp,
         countryCode: hostProbe.countryCode || 'UNKNOWN',
@@ -563,58 +599,19 @@ export class IpPoolService {
         org: hostProbe.org || 'Host Network Egress',
         probedAt: new Date().toISOString(),
       };
-
-      await this.withAllocationLock(async () => {
-        const hostRecId = 'ip-host-egress-primary';
-        const existing = this.records.get(hostRecId);
-        const now = new Date().toISOString();
-        if (!existing) {
-          this.records.set(hostRecId, {
-            id: hostRecId,
-            ipAddress: hostProbe.outboundIp!,
-            port: null,
-            protocol: 'direct-host',
-            countryCode: this.hostEgressInfo.countryCode || 'UNKNOWN',
-            countryName: this.hostEgressInfo.countryName || 'Unknown',
-            region: this.hostEgressInfo.region || 'Cloud Container',
-            provider: this.hostEgressInfo.org || 'host-egress',
-            ipType: 'host_egress',
-            routingCapability: 'host_nat_only',
-            exclusive: true,
-            status: 'AVAILABLE',
-            userId: null,
-            vmId: null,
-            vmPrivateIp: null,
-            createdAt: now,
-            reservedAt: null,
-            assignedAt: null,
-            expiresAt: null,
-            lastVerifiedAt: now,
-            verifiedOutboundIp: hostProbe.outboundIp,
-            verifiedCountry: this.hostEgressInfo.countryCode,
-            verificationError: null,
-            latencyMs: hostProbe.latencyMs,
-            hasAuth: false,
-            encryptedAuth: null,
-            notes: 'Verified container host outbound egress IPv4 (single host interface).',
-          });
-          syncedCount++;
-          this.saveRegistry();
-        } else {
-          existing.ipAddress = hostProbe.outboundIp!;
-          existing.countryCode = this.hostEgressInfo.countryCode || existing.countryCode;
-          existing.countryName = this.hostEgressInfo.countryName || existing.countryName;
-          existing.region = this.hostEgressInfo.region || existing.region;
-          existing.provider = this.hostEgressInfo.org || existing.provider;
-          existing.verifiedOutboundIp = hostProbe.outboundIp;
-          existing.verifiedCountry = this.hostEgressInfo.countryCode;
-          existing.lastVerifiedAt = now;
-          existing.latencyMs = hostProbe.latencyMs;
-          existing.verificationError = null;
-          this.saveRegistry();
-        }
-      });
     }
+
+    // Ensure no legacy host_egress record ever lingers in pool
+    await this.withAllocationLock(async () => {
+      let removed = false;
+      for (const [id, rec] of this.records.entries()) {
+        if (id === 'ip-host-egress-primary' || rec.ipType === 'host_egress' || (this.hostEgressInfo.ip && rec.ipAddress === this.hostEgressInfo.ip)) {
+          this.records.delete(id);
+          removed = true;
+        }
+      }
+      if (removed) this.saveRegistry();
+    });
 
     // 2. Optional Static Operator Pool (DEDICATED_IP_POOL_JSON)
     const staticPoolJson = process.env.DEDICATED_IP_POOL_JSON?.trim();
@@ -739,8 +736,10 @@ export class IpPoolService {
       }
     }
 
+    const maskedHost = this.hostEgressInfo.ip ? maskIpAddress(this.hostEgressInfo.ip) : null;
     return {
-      hostEgressIp: this.hostEgressInfo.ip,
+      hostEgressIp: maskedHost,
+      hostEgressMasked: maskedHost,
       syncedCount,
       providersChecked,
     };
@@ -761,6 +760,9 @@ export class IpPoolService {
   }): Promise<boolean> {
     const cleanIp = cfg.ipAddress.trim();
     if (!isValidIpAddress(cleanIp)) return false;
+    if (this.hostEgressInfo.ip && cleanIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()) {
+      return false;
+    }
 
     return this.withAllocationLock(async () => {
       const existing = Array.from(this.records.values()).find(
@@ -821,6 +823,14 @@ export class IpPoolService {
     const cleanIp = typeof payload.ipAddress === 'string' ? payload.ipAddress.trim() : '';
     if (!cleanIp || !isValidIpAddress(cleanIp)) {
       throw new IpPoolError('INVALID_IP_FORMAT', 400, 'Địa chỉ IP không đúng định dạng IPv4/IPv6 hợp lệ.');
+    }
+
+    if (this.hostEgressInfo.ip && cleanIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()) {
+      throw new IpPoolError(
+        'HOST_IP_FORBIDDEN',
+        409,
+        `Không thể sử dụng Public IP của Host (${maskIpAddress(cleanIp)}) làm IP riêng của VM.`
+      );
     }
 
     const ssrfCheck = isBlockedInternalOrReservedIp(cleanIp, {
@@ -903,6 +913,16 @@ export class IpPoolService {
         422,
         `Không thể kết nối và xác thực IP ${cleanIp}${port ? `:${port}` : ''} qua ${protocol.toUpperCase()}: ${probe.error || 'Gateway unreachable'}. Hệ thống từ chối lưu IP không hoạt động.`,
         { probe }
+      );
+    }
+    if (
+      this.hostEgressInfo.ip &&
+      probe.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+    ) {
+      throw new IpPoolError(
+        'HOST_IP_ISOLATION_FAILED',
+        422,
+        `Gateway ${cleanIp}${port ? `:${port}` : ''} có IP đầu ra trùng với Host Egress (${maskIpAddress(this.hostEgressInfo.ip)}). Hệ thống từ chối để bảo đảm cách ly IP riêng cho VM.`
       );
     }
 
@@ -997,12 +1017,81 @@ export class IpPoolService {
     };
   }
 
+  private getMaskedHostIp(): string | null {
+    return this.hostEgressInfo.ip ? maskIpAddress(this.hostEgressInfo.ip) : null;
+  }
+
+  private sanitizeClientIpForDisplay(clientPublicIp: string): string {
+    const clean = (clientPublicIp || '').trim() || '127.0.0.1';
+    if (this.hostEgressInfo.ip && clean.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()) {
+      return maskIpAddress(clean);
+    }
+    return clean;
+  }
+
+  private maskIfMatchesHost(ip: string | null | undefined): string | null {
+    if (!ip) return null;
+    if (this.hostEgressInfo.ip && ip.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()) {
+      return maskIpAddress(ip);
+    }
+    return ip;
+  }
+
+  public buildPrivateIsolatedAssignment(
+    vmId: string,
+    clientPublicIp: string,
+    subnet?: { privateIp: string; privateGatewayIp: string; privateSubnetCidr: string },
+    expiresIso: string | null = null,
+    appliedDefaults: string[] = ['mode=private_only'],
+    routingNotice?: string
+  ): VmNetworkAssignment {
+    const sub = subnet || this.allocatePrivateSubnetForVm(vmId);
+    const maskedHost = this.getMaskedHostIp();
+    const safeClientIp = this.sanitizeClientIpForDisplay(clientPublicIp);
+    const nowIso = new Date().toISOString();
+
+    return {
+      ipRecordId: null,
+      selectionMode: 'private_only',
+      dedicatedIpAssigned: false,
+      assignedIp: sub.privateIp,
+      assignedPublicIp: null,
+      assignedPort: null,
+      protocol: 'private-isolated',
+      countryCode: 'PRIVATE',
+      countryName: 'Isolated Private Subnet',
+      region: sub.privateSubnetCidr,
+      provider: 'moon-private-subnet',
+      ipType: 'private_subnet_only',
+      routingCapability: 'host_nat_only',
+      status: 'UNASSIGNED',
+      privateIp: sub.privateIp,
+      privateSubnetCidr: sub.privateSubnetCidr,
+      privateGatewayIp: sub.privateGatewayIp,
+      hostEgressIp: maskedHost,
+      hostEgressMasked: maskedHost,
+      clientPublicIp: safeClientIp,
+      outboundVerifiedIp: null,
+      outboundVerifiedCountry: null,
+      outboundMatchesAssigned: false,
+      bridgePort: null,
+      assignedAt: nowIso,
+      expiresAt: expiresIso,
+      lastVerifiedAt: null,
+      routingNotice:
+        routingNotice ||
+        `VM hoạt động trên Private Subnet cô lập (${sub.privateIp}, ${sub.privateSubnetCidr}) và chưa gán Public IP riêng. Hệ thống tuyệt đối không dùng Public IP của Host (${maskedHost || 'masked'}) làm IP của VM.`,
+      appliedDefaults,
+    };
+  }
+
   public async checkUseMyIpCapability(
     clientPublicIp: string,
     options?: { gatewayPort?: number | null; protocol?: ProxyGatewayProtocol | string | null }
   ): Promise<{
     clientPublicIp: string;
     hostEgressIp: string | null;
+    hostEgressMasked: string | null;
     clientMatchesHostEgress: boolean;
     canRouteOutboundViaClientIp: boolean;
     verifiedOutboundIp: string | null;
@@ -1013,8 +1102,10 @@ export class IpPoolService {
     if (!this.hostEgressInfo.ip) {
       await this.syncHostEgressAndEnvProviders();
     }
-    const hostEgressIp = this.hostEgressInfo.ip;
-    const clientMatchesHost = Boolean(hostEgressIp && clientPublicIp === hostEgressIp);
+    const rawHostIp = this.hostEgressInfo.ip;
+    const maskedHostIp = this.getMaskedHostIp();
+    const clientMatchesHost = Boolean(rawHostIp && clientPublicIp.toLowerCase() === rawHostIp.toLowerCase());
+    const safeClientIp = this.sanitizeClientIpForDisplay(clientPublicIp);
 
     // If user specified an active proxy port on their IP, verify if the host can actually tunnel outbound through it
     const port = options?.gatewayPort;
@@ -1022,7 +1113,7 @@ export class IpPoolService {
       ? options.protocol
       : 'http') as ProxyGatewayProtocol;
 
-    if (port && Number.isInteger(port) && port > 0 && port <= 65535 && proto !== 'direct-host') {
+    if (!clientMatchesHost && port && Number.isInteger(port) && port > 0 && port <= 65535 && proto !== 'direct-host') {
       const blocked = isBlockedInternalOrReservedIp(clientPublicIp, {
         allowLoopbackOrPrivateForTest: this.allowPrivateGatewaysForTest,
       });
@@ -1032,10 +1123,14 @@ export class IpPoolService {
           port,
           protocol: proto,
         });
-        if (probe.reachable && probe.outboundIp) {
+        const outboundMatchesHost = Boolean(
+          rawHostIp && probe.outboundIp && probe.outboundIp.toLowerCase() === rawHostIp.toLowerCase()
+        );
+        if (probe.reachable && probe.outboundIp && !outboundMatchesHost) {
           return {
-            clientPublicIp,
-            hostEgressIp,
+            clientPublicIp: safeClientIp,
+            hostEgressIp: maskedHostIp,
+            hostEgressMasked: maskedHostIp,
             clientMatchesHostEgress: clientMatchesHost,
             canRouteOutboundViaClientIp: probe.outboundIp === clientPublicIp,
             verifiedOutboundIp: probe.outboundIp,
@@ -1043,46 +1138,51 @@ export class IpPoolService {
             routingCapability: 'dedicated_proxy_tunnel',
             explanation:
               probe.outboundIp === clientPublicIp
-                ? `Đã xác thực proxy gateway ${proto.toUpperCase()} trên IP của bạn (${clientPublicIp}:${port}). Lưu lượng outbound của VM sẽ đi qua IP này.`
-                : `Kết nối được gateway ${clientPublicIp}:${port}, nhưng outbound IP đo được là ${probe.outboundIp} (khác IP client ${clientPublicIp}).`,
+                ? `Đã xác thực proxy gateway ${proto.toUpperCase()} trên IP của bạn (${safeClientIp}:${port}). Lưu lượng outbound của VM sẽ đi qua IP này.`
+                : `Kết nối được gateway ${safeClientIp}:${port}, nhưng outbound IP đo được là ${probe.outboundIp} (khác IP client ${safeClientIp}).`,
           };
         }
         return {
-          clientPublicIp,
-          hostEgressIp,
+          clientPublicIp: safeClientIp,
+          hostEgressIp: maskedHostIp,
+          hostEgressMasked: maskedHostIp,
           clientMatchesHostEgress: clientMatchesHost,
           canRouteOutboundViaClientIp: false,
-          verifiedOutboundIp: hostEgressIp,
+          verifiedOutboundIp: null,
           latencyMs: probe.latencyMs,
           routingCapability: 'host_nat_only',
-          explanation: `Không thể kết nối proxy ${proto.toUpperCase()} tại ${clientPublicIp}:${port} (${probe.error || 'timeout'}). Không thể dùng IP client làm outbound gateway.`,
+          explanation: outboundMatchesHost
+            ? `Cổng ${safeClientIp}:${port} định tuyến trùng về Host Egress (${maskedHostIp || 'masked'}) nên bị từ chối để bảo đảm cách ly IP.`
+            : `Không thể kết nối proxy ${proto.toUpperCase()} tại ${safeClientIp}:${port} (${probe.error || 'timeout'}). Không thể dùng IP client làm outbound gateway.`,
         };
       }
     }
 
     return {
-      clientPublicIp,
-      hostEgressIp,
+      clientPublicIp: safeClientIp,
+      hostEgressIp: maskedHostIp,
+      hostEgressMasked: maskedHostIp,
       clientMatchesHostEgress: clientMatchesHost,
       canRouteOutboundViaClientIp: false,
-      verifiedOutboundIp: hostEgressIp,
+      verifiedOutboundIp: null,
       latencyMs: null,
       routingCapability: 'host_nat_only',
       explanation: clientMatchesHost
-        ? `IP trình duyệt của bạn (${clientPublicIp}) trùng với Host Egress hiện tại.`
-        : `Phát hiện IP của bạn là ${clientPublicIp}, trong khi Cloud container thoát mạng qua Host Egress (${hostEgressIp || 'chưa xác định'}). Do giới hạn hạ tầng gVisor/Cloud NAT, VM không thể giả mạo Source IP của bạn trừ khi bạn cung cấp cổng Proxy/Tunnel hợp lệ hoặc dùng tab "Import My IP".`,
+        ? `IP kết nối hiện trùng với vùng Host Egress (${maskedHostIp || 'masked'}). Hệ thống cấm cấp IP của Host làm IP riêng cho VM.`
+        : `Phát hiện IP của bạn là ${safeClientIp}, trong khi hạ tầng container có Host Egress (${maskedHostIp || 'masked'}). VM không thể mạo danh IP nguồn của bạn trừ khi bạn mở cổng Proxy/Tunnel hợp lệ hoặc dùng tab "Import My IP".`,
     };
   }
 
   /**
-   * Atomically reserves and verifies an IP for a new VM using one of the 4 selection modes,
-   * applying full strict defaults whenever inputs are omitted.
+   * Atomically reserves and verifies a dedicated IP for a VM,
+   * NEVER returning or silently falling back to Host Public IP.
    */
   public async allocateIpForVm(params: {
     vmId: string;
     userId: string;
     clientPublicIp: string;
     request?: NetworkIpRequestInput | null;
+    excludeRecordIds?: string[];
   }): Promise<VmNetworkAssignment> {
     await this.reapExpiredLeases();
     if (!this.hostEgressInfo.ip) {
@@ -1091,12 +1191,23 @@ export class IpPoolService {
 
     const norm = normalizeAndApplyNetworkDefaults(params.request);
     const subnet = this.allocatePrivateSubnetForVm(params.vmId);
-    const nowIso = new Date().toISOString();
     const expiresIso = norm.leaseDurationMinutes
       ? new Date(Date.now() + norm.leaseDurationMinutes * 60_000).toISOString()
       : null;
 
-    // Mode 4: Import My IP inline during VM creation
+    // Explicit Private Subnet mode (no Dedicated Public IP, no Host Public IP assigned)
+    if (norm.mode === 'private_only') {
+      vmProxyBridgeManager.stopBridgeForVm(params.vmId);
+      return this.buildPrivateIsolatedAssignment(
+        params.vmId,
+        params.clientPublicIp,
+        subnet,
+        expiresIso,
+        norm.appliedDefaults
+      );
+    }
+
+    // Mode 4: Import My IP inline during VM creation or IP change
     if (norm.mode === 'import_my_ip') {
       const imp = params.request?.importConfig;
       if (!imp?.ipAddress) {
@@ -1141,7 +1252,7 @@ export class IpPoolService {
       });
     }
 
-    // Mode 3: Use My IP
+    // Mode 3: Use My IP (ONLY succeeds when user IP has a verified reachable gateway that does not route via Host Egress)
     if (norm.mode === 'use_my_ip') {
       const cap = await this.checkUseMyIpCapability(params.clientPublicIp, {
         gatewayPort: norm.useMyIpGatewayPort,
@@ -1149,7 +1260,6 @@ export class IpPoolService {
       });
 
       if (cap.canRouteOutboundViaClientIp && norm.useMyIpGatewayPort) {
-        // User actually opened a verified tunnel/proxy on their own IP!
         const impRes = await this.registerAndVerifyImportedIp({
           ipAddress: params.clientPublicIp,
           port: norm.useMyIpGatewayPort,
@@ -1171,46 +1281,12 @@ export class IpPoolService {
         });
       }
 
-      // Honest fallback when raw client IP cannot act as outbound gateway
-      if (norm.requireDedicatedIp) {
-        this.releasePrivateSubnetForVm(params.vmId);
-        throw new IpPoolError(
-          'USE_MY_IP_NOT_ROUTABLE',
-          422,
-          cap.explanation
-        );
-      }
-
-      return {
-        ipRecordId: null,
-        selectionMode: 'use_my_ip',
-        dedicatedIpAssigned: false,
-        assignedIp: subnet.privateIp,
-        assignedPublicIp: null,
-        assignedPort: null,
-        protocol: 'shared-nat',
-        countryCode: this.hostEgressInfo.countryCode || 'UNKNOWN',
-        countryName: this.hostEgressInfo.countryName || 'Unknown',
-        region: this.hostEgressInfo.region || 'Host NAT Egress',
-        provider: this.hostEgressInfo.org || 'host-egress',
-        ipType: 'shared_nat_egress',
-        routingCapability: 'host_nat_only',
-        status: 'ASSIGNED',
-        privateIp: subnet.privateIp,
-        privateSubnetCidr: subnet.privateSubnetCidr,
-        privateGatewayIp: subnet.privateGatewayIp,
-        hostEgressIp: this.hostEgressInfo.ip,
-        clientPublicIp: params.clientPublicIp,
-        outboundVerifiedIp: this.hostEgressInfo.ip,
-        outboundVerifiedCountry: this.hostEgressInfo.countryCode,
-        outboundMatchesAssigned: false,
-        bridgePort: null,
-        assignedAt: nowIso,
-        expiresAt: expiresIso,
-        lastVerifiedAt: this.hostEgressInfo.probedAt,
-        routingNotice: cap.explanation,
-        appliedDefaults: norm.appliedDefaults,
-      };
+      this.releasePrivateSubnetForVm(params.vmId);
+      throw new IpPoolError(
+        'USE_MY_IP_NOT_ROUTABLE',
+        422,
+        cap.explanation
+      );
     }
 
     // Mode 2: Select Available IP
@@ -1237,8 +1313,8 @@ export class IpPoolService {
           err instanceof IpPoolError &&
           (err.code === 'IP_NOT_AVAILABLE' || err.code === 'IP_UNREACHABLE')
         ) {
-          serverLogger.warn('IPPool', `Selected IP ${norm.ipRecordId} conflicted/failed; auto-falling back to Random IP pool.`);
-          // fall through to random selection below
+          serverLogger.warn('IPPool', `Selected IP ${norm.ipRecordId} conflicted/failed; retrying another dedicated IP from pool.`);
+          // Fall through strictly to Random Dedicated IP pool (NEVER falls back to Host IP)
         } else {
           this.releasePrivateSubnetForVm(params.vmId);
           throw err;
@@ -1246,12 +1322,16 @@ export class IpPoolService {
       }
     }
 
-    // Mode 1: Random IP (Default)
-    const triedIds = new Set<string>();
+    // Mode 1: Random IP (Default) — STRICTLY dedicated pool only, ZERO fallback to Host Public IP
+    const triedIds = new Set<string>(params.excludeRecordIds || []);
     while (true) {
       const candidate = await this.withAllocationLock(async () => {
         const allAvail = Array.from(this.records.values()).filter(
-          (r) => r.status === 'AVAILABLE' && !triedIds.has(r.id)
+          (r) =>
+            r.status === 'AVAILABLE' &&
+            r.ipType !== 'host_egress' &&
+            (!this.hostEgressInfo.ip || r.ipAddress.toLowerCase() !== this.hostEgressInfo.ip.toLowerCase()) &&
+            !triedIds.has(r.id)
         );
         let pool = allAvail;
         if (norm.countryCode !== 'ANY') {
@@ -1275,12 +1355,7 @@ export class IpPoolService {
 
         if (pool.length === 0) return null;
 
-        // Prefer dedicated proxy/floating IPs ahead of single host-egress NAT when available.
-        // If caller explicitly requires a dedicated IP, never satisfy with shared host_egress.
-        const dedicated = pool.filter((r) => r.ipType !== 'host_egress');
-        const candidates = norm.requireDedicatedIp ? dedicated : dedicated.length > 0 ? dedicated : pool;
-        if (candidates.length === 0) return null;
-        const picked = candidates[crypto.randomInt(0, candidates.length)];
+        const picked = pool[crypto.randomInt(0, pool.length)];
         picked.status = 'RESERVED';
         picked.vmId = params.vmId;
         picked.userId = params.userId;
@@ -1303,8 +1378,14 @@ export class IpPoolService {
         ...auth,
       });
 
-      if (probe.reachable && probe.outboundIp) {
-        const assignment = await this.finalizeVerifiedReservation(
+      const hitsHostEgress = Boolean(
+        this.hostEgressInfo.ip &&
+        probe.outboundIp &&
+        probe.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+      );
+
+      if (probe.reachable && probe.outboundIp && !hitsHostEgress) {
+        return this.finalizeVerifiedReservation(
           candidate.id,
           params.vmId,
           params.userId,
@@ -1315,10 +1396,8 @@ export class IpPoolService {
           probe,
           norm.appliedDefaults
         );
-        return assignment;
       }
 
-      // Candidate failed live check -> disable candidate & auto-retry another IP!
       await this.withAllocationLock(async () => {
         const rec = this.records.get(candidate.id);
         if (rec && rec.vmId === params.vmId) {
@@ -1327,59 +1406,27 @@ export class IpPoolService {
           rec.userId = null;
           rec.vmPrivateIp = null;
           rec.reservedAt = null;
-          rec.verificationError = probe.error || 'Failed live connectivity check';
+          rec.verificationError = hitsHostEgress
+            ? 'Gateway outbound IP matched host egress (isolated/rejected)'
+            : probe.error || 'Failed live connectivity check';
           rec.lastVerifiedAt = new Date().toISOString();
           this.saveRegistry();
         }
       });
       serverLogger.warn(
         'IPPool',
-        `Candidate IP ${candidate.ipAddress} [${candidate.id}] failed verification (${probe.error}); retrying another available IP...`,
+        `Candidate IP ${candidate.ipAddress} [${candidate.id}] failed verification (${hitsHostEgress ? 'matched host egress' : probe.error}); retrying another available IP...`,
         params.vmId
       );
     }
 
-    // No dedicated public IP available in pool
-    if (norm.requireDedicatedIp) {
-      this.releasePrivateSubnetForVm(params.vmId);
-      throw new IpPoolError(
-        'NO_AVAILABLE_DEDICATED_IP',
-        409,
-        'Tất cả Public IP riêng trong pool đã được cấp cho các VM khác hoặc không khả dụng. Hãy cấu hình WEBSHARE_API_KEY / HETZNER_API_TOKEN / DEDICATED_IP_POOL_JSON hoặc dùng tab "Import My IP".'
-      );
-    }
-
-    // Honest NAT fallback using unique private IP + container host egress (never duplicates another VM's dedicated IP!)
-    return {
-      ipRecordId: null,
-      selectionMode: norm.mode,
-      dedicatedIpAssigned: false,
-      assignedIp: subnet.privateIp,
-      assignedPublicIp: null,
-      assignedPort: null,
-      protocol: 'shared-nat',
-      countryCode: this.hostEgressInfo.countryCode || 'UNKNOWN',
-      countryName: this.hostEgressInfo.countryName || 'Unknown',
-      region: this.hostEgressInfo.region || 'Host NAT Egress',
-      provider: this.hostEgressInfo.org || 'host-egress',
-      ipType: 'shared_nat_egress',
-      routingCapability: 'host_nat_only',
-      status: 'ASSIGNED',
-      privateIp: subnet.privateIp,
-      privateSubnetCidr: subnet.privateSubnetCidr,
-      privateGatewayIp: subnet.privateGatewayIp,
-      hostEgressIp: this.hostEgressInfo.ip,
-      clientPublicIp: params.clientPublicIp,
-      outboundVerifiedIp: this.hostEgressInfo.ip,
-      outboundVerifiedCountry: this.hostEgressInfo.countryCode,
-      outboundMatchesAssigned: false,
-      bridgePort: null,
-      assignedAt: nowIso,
-      expiresAt: expiresIso,
-      lastVerifiedAt: this.hostEgressInfo.probedAt,
-      routingNotice: `Pool Public IP riêng hiện đã hết (100% đang được gán cho VM khác). VM được cấp Private IP cô lập ${subnet.privateIp} và đi ra Internet qua Host NAT Egress (${this.hostEgressInfo.ip || 'host'}). Hãy cấu hình provider hoặc dùng Import My IP để có Public IP độc lập.`,
-      appliedDefaults: [...norm.appliedDefaults, 'fallback=shared_private_nat'],
-    };
+    // Strict Non-Fallback Policy: Never substitute Host Public IP!
+    this.releasePrivateSubnetForVm(params.vmId);
+    throw new IpPoolError(
+      'NO_AVAILABLE_DEDICATED_IP',
+      409,
+      'Hiện không còn Public IP riêng khả dụng trong pool để cấp cho VM (hệ thống từ chối gán IP của Host để bảo đảm cách ly). Hãy mở "IP Configuration" để Import IP/Proxy hoặc chuyển sang chế độ Private Subnet (10.200.x.2).'
+    );
   }
 
   private async lockAndClaimSpecificRecord(params: {
@@ -1396,6 +1443,16 @@ export class IpPoolService {
       const rec = this.records.get(params.recordId);
       if (!rec) {
         throw new IpPoolError('IP_NOT_FOUND', 404, `Không tìm thấy IP '${params.recordId}' trong hệ thống.`);
+      }
+      if (
+        rec.ipType === 'host_egress' ||
+        (this.hostEgressInfo.ip && rec.ipAddress.toLowerCase() === this.hostEgressInfo.ip.toLowerCase())
+      ) {
+        throw new IpPoolError(
+          'HOST_IP_FORBIDDEN',
+          409,
+          `IP ${maskIpAddress(rec.ipAddress)} là IP của Host nên bị cấm gán cho VM.`
+        );
       }
       if (rec.status !== 'AVAILABLE') {
         throw new IpPoolError(
@@ -1422,7 +1479,13 @@ export class IpPoolService {
       ...auth,
     });
 
-    if (!probe.reachable || !probe.outboundIp) {
+    const hitsHostEgress = Boolean(
+      this.hostEgressInfo.ip &&
+      probe.outboundIp &&
+      probe.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+    );
+
+    if (!probe.reachable || !probe.outboundIp || hitsHostEgress) {
       await this.withAllocationLock(async () => {
         const rec = this.records.get(reserved.id);
         if (rec && rec.vmId === params.vmId) {
@@ -1431,15 +1494,19 @@ export class IpPoolService {
           rec.userId = null;
           rec.vmPrivateIp = null;
           rec.reservedAt = null;
-          rec.verificationError = probe.error || 'Selected IP failed connectivity check';
+          rec.verificationError = hitsHostEgress
+            ? 'Gateway outbound IP matched host egress'
+            : probe.error || 'Selected IP failed connectivity check';
           rec.lastVerifiedAt = new Date().toISOString();
           this.saveRegistry();
         }
       });
       throw new IpPoolError(
-        'IP_UNREACHABLE',
+        hitsHostEgress ? 'HOST_IP_ISOLATION_FAILED' : 'IP_UNREACHABLE',
         422,
-        `IP ${reserved.ipAddress} không phản hồi khi kiểm tra kết nối: ${probe.error || 'unreachable'}.`
+        hitsHostEgress
+          ? `IP ${reserved.ipAddress} thoát mạng trùng Host Egress nên đã bị từ chối.`
+          : `IP ${reserved.ipAddress} không phản hồi khi kiểm tra kết nối: ${probe.error || 'unreachable'}.`
       );
     }
 
@@ -1459,7 +1526,7 @@ export class IpPoolService {
   private async finalizeVerifiedReservation(
     recordId: string,
     vmId: string,
-    userId: string,
+    _userId: string,
     clientPublicIp: string,
     selectionMode: IpSelectionMode,
     subnet: { privateIp: string; privateGatewayIp: string; privateSubnetCidr: string },
@@ -1478,7 +1545,7 @@ export class IpPoolService {
       if (expiresIso && !target.expiresAt) {
         target.expiresAt = expiresIso;
       }
-      if (probe.countryCode && (target.countryCode === 'UNKNOWN' || target.ipType === 'host_egress')) {
+      if (probe.countryCode && target.countryCode === 'UNKNOWN') {
         target.countryCode = probe.countryCode;
         target.countryName = probe.countryName || resolveCountryNameFromCode(probe.countryCode);
       }
@@ -1505,14 +1572,17 @@ export class IpPoolService {
         ...auth,
       });
       bridgePort = bridge?.listenPort ?? null;
+    } else {
+      vmProxyBridgeManager.stopBridgeForVm(vmId);
     }
 
     const outboundMatches = Boolean(probe.outboundIp && probe.outboundIp === rec.ipAddress);
+    const maskedHost = this.getMaskedHostIp();
+    const safeClientIp = this.sanitizeClientIpForDisplay(clientPublicIp);
+    const safeOutbound = this.maskIfMatchesHost(probe.outboundIp);
     const notice =
-      rec.ipType === 'host_egress'
-        ? `VM đang sử dụng IP Egress thật của máy chủ (${rec.ipAddress} · ${rec.countryCode}${rec.region ? `, ${rec.region}` : ''}). Traffic ra Internet đi qua card mạng host.`
-        : rec.routingCapability === 'dedicated_proxy_tunnel'
-        ? `Đã gán Dedicated IP ${rec.ipAddress}${rec.port ? `:${rec.port}` : ''} (${rec.protocol.toUpperCase()} · ${rec.countryCode}) và kích hoạt local bridge 127.0.0.1:${bridgePort}. Outbound IP đo được: ${probe.outboundIp}.`
+      rec.routingCapability === 'dedicated_proxy_tunnel'
+        ? `Đã gán Dedicated IP ${rec.ipAddress}${rec.port ? `:${rec.port}` : ''} (${rec.protocol.toUpperCase()} · ${rec.countryCode}) qua local bridge 127.0.0.1:${bridgePort}. Outbound IP thật: ${safeOutbound || rec.ipAddress}.`
         : `Đã gán Dedicated IP ${rec.ipAddress} (${rec.countryCode} · ${rec.provider}).`;
 
     return {
@@ -1533,9 +1603,10 @@ export class IpPoolService {
       privateIp: subnet.privateIp,
       privateSubnetCidr: subnet.privateSubnetCidr,
       privateGatewayIp: subnet.privateGatewayIp,
-      hostEgressIp: this.hostEgressInfo.ip,
-      clientPublicIp,
-      outboundVerifiedIp: probe.outboundIp,
+      hostEgressIp: maskedHost,
+      hostEgressMasked: maskedHost,
+      clientPublicIp: safeClientIp,
+      outboundVerifiedIp: safeOutbound,
       outboundVerifiedCountry: probe.countryCode,
       outboundMatchesAssigned: outboundMatches,
       bridgePort,
@@ -1545,6 +1616,341 @@ export class IpPoolService {
       routingNotice: notice,
       appliedDefaults,
     };
+  }
+
+  /**
+   * Non-destructive Change IP: reserves + verifies the NEW IP FIRST while keeping VM disk,
+   * home directory, and old IP intact; automatically rolls back if the new IP cannot be allocated/verified.
+   */
+  public async changeVmIp(params: {
+    vmId: string;
+    userId: string;
+    clientPublicIp: string;
+    request?: NetworkIpRequestInput | null;
+    currentAssignment?: VmNetworkAssignment | null;
+  }): Promise<{
+    assignment: VmNetworkAssignment;
+    previousRecordId: string | null;
+    previousPublicIp: string | null;
+  }> {
+    const oldRecordId = params.currentAssignment?.ipRecordId || null;
+    const oldPublicIp = params.currentAssignment?.assignedPublicIp || null;
+    const norm = normalizeAndApplyNetworkDefaults(params.request);
+    const subnet = this.allocatePrivateSubnetForVm(params.vmId);
+
+    // Switching explicitly to Private Subnet Only releases any old dedicated IP back to pool without touching VM data
+    if (norm.mode === 'private_only') {
+      if (oldRecordId) {
+        await this.releaseSpecificRecordForVm(oldRecordId, params.vmId);
+      }
+      vmProxyBridgeManager.stopBridgeForVm(params.vmId);
+      return {
+        assignment: this.buildPrivateIsolatedAssignment(
+          params.vmId,
+          params.clientPublicIp,
+          subnet,
+          null,
+          norm.appliedDefaults
+        ),
+        previousRecordId: oldRecordId,
+        previousPublicIp: oldPublicIp,
+      };
+    }
+
+    // Allocate & verify replacement IP BEFORE touching oldRecordId (so failure leaves existing IP intact!)
+    const excludeIds = oldRecordId && norm.mode === 'random' ? [oldRecordId] : [];
+    const nextAssignment = await this.allocateIpForVm({
+      vmId: params.vmId,
+      userId: params.userId,
+      clientPublicIp: params.clientPublicIp,
+      request: params.request,
+      excludeRecordIds: excludeIds,
+    });
+
+    if (oldRecordId && oldRecordId !== nextAssignment.ipRecordId) {
+      await this.releaseSpecificRecordForVm(oldRecordId, params.vmId);
+    }
+
+    serverLogger.info(
+      'IPPool',
+      `Non-destructive Change IP for VM ${params.vmId}: ${oldPublicIp || subnet.privateIp} -> ${nextAssignment.assignedPublicIp || nextAssignment.privateIp}`,
+      params.vmId
+    );
+
+    return {
+      assignment: nextAssignment,
+      previousRecordId: oldRecordId,
+      previousPublicIp: oldPublicIp,
+    };
+  }
+
+  /**
+   * Non-destructive Edit IP: updates gateway/port/protocol/metadata/credentials for a VM's active IP,
+   * probing connectivity BEFORE committing. On probe failure, preserves old working config (auto-rollback).
+   */
+  public async editVmIp(
+    payload: EditVmIpPayload,
+    currentAssignment?: VmNetworkAssignment | null
+  ): Promise<{
+    record: PublicIpPoolRecord;
+    assignment: VmNetworkAssignment;
+    probe: GatewayProbeResult;
+  }> {
+    const rec =
+      (currentAssignment?.ipRecordId ? this.records.get(currentAssignment.ipRecordId) : undefined) ||
+      Array.from(this.records.values()).find((r) => r.vmId === payload.vmId);
+
+    if (!rec) {
+      throw new IpPoolError(
+        'VM_HAS_NO_DEDICATED_IP',
+        404,
+        'VM hiện chưa gắn Dedicated Public IP nào để chỉnh sửa. Hãy dùng "Đổi / Gán IP mới" hoặc "Import My IP".'
+      );
+    }
+
+    const nextIp =
+      typeof payload.ipAddress === 'string' && payload.ipAddress.trim()
+        ? payload.ipAddress.trim()
+        : rec.ipAddress;
+    if (!isValidIpAddress(nextIp)) {
+      throw new IpPoolError('INVALID_IP_FORMAT', 400, 'Địa chỉ IP mới không đúng định dạng IPv4/IPv6.');
+    }
+    if (this.hostEgressInfo.ip && nextIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()) {
+      throw new IpPoolError(
+        'HOST_IP_FORBIDDEN',
+        409,
+        `Không thể gán Host Public IP (${maskIpAddress(nextIp)}) làm IP riêng của VM.`
+      );
+    }
+    const ssrf = isBlockedInternalOrReservedIp(nextIp, {
+      allowLoopbackOrPrivateForTest: this.allowPrivateGatewaysForTest,
+    });
+    if (ssrf.blocked) {
+      throw new IpPoolError('BLOCKED_IP_RANGE', 400, ssrf.reason || 'Địa chỉ IP bị từ chối bởi chính sách bảo mật.');
+    }
+
+    let nextProto = rec.protocol;
+    if (typeof payload.protocol === 'string' && payload.protocol.trim()) {
+      const candidate = payload.protocol.trim().toLowerCase() as ProxyGatewayProtocol;
+      if (!VALID_PROTOCOLS.has(candidate) || candidate === 'direct-host') {
+        throw new IpPoolError('INVALID_PROTOCOL', 400, `Giao thức '${payload.protocol}' không hợp lệ.`);
+      }
+      nextProto = candidate;
+    }
+
+    let nextPort = rec.port;
+    if (payload.port !== undefined) {
+      if (payload.port === null || String(payload.port).trim() === '') {
+        nextPort = defaultPortForProtocol(nextProto);
+      } else {
+        const parsed = Number(payload.port);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+          throw new IpPoolError('INVALID_PORT', 400, 'Cổng proxy/gateway phải trong khoảng 1–65535.');
+        }
+        nextPort = parsed;
+      }
+    }
+
+    // Duplicate check against other active records
+    const dup = Array.from(this.records.values()).find(
+      (other) =>
+        other.id !== rec.id &&
+        other.ipAddress.toLowerCase() === nextIp.toLowerCase() &&
+        (other.port ?? null) === (nextPort ?? null) &&
+        other.status !== 'EXPIRED'
+    );
+    if (dup) {
+      throw new IpPoolError(
+        'DUPLICATE_IP',
+        409,
+        `IP ${nextIp}${nextPort ? `:${nextPort}` : ''} đã tồn tại trong pool [${dup.id}].`
+      );
+    }
+
+    const existingAuth = this.decryptAuthSecret(rec.encryptedAuth);
+    const hasNewCreds = Boolean(payload.username?.trim() || payload.password || payload.token?.trim());
+    const nextAuth = hasNewCreds
+      ? {
+          username: payload.username?.trim() || existingAuth.username,
+          password: payload.password || existingAuth.password,
+          token: payload.token?.trim() || existingAuth.token,
+        }
+      : payload.keepExistingCredentials === false
+      ? {}
+      : existingAuth;
+
+    // Probe edited target BEFORE mutating stored record or stopping live bridge (automatic rollback if probe fails)
+    const probe = await this.runProbe({
+      ipAddress: nextIp,
+      port: nextPort,
+      protocol: nextProto,
+      ...nextAuth,
+    });
+
+    const hitsHostEgress = Boolean(
+      this.hostEgressInfo.ip &&
+      probe.outboundIp &&
+      probe.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+    );
+
+    if (!probe.reachable || !probe.outboundIp || hitsHostEgress) {
+      throw new IpPoolError(
+        hitsHostEgress ? 'HOST_IP_ISOLATION_FAILED' : 'IP_EDIT_PROBE_FAILED_ROLLED_BACK',
+        422,
+        hitsHostEgress
+          ? `Cấu hình IP sau khi sửa thoát mạng trùng Host Egress (${this.getMaskedHostIp()}). Đã tự động rollback về IP cũ ${rec.ipAddress}.`
+          : `Kiểm tra IP mới ${nextIp}${nextPort ? `:${nextPort}` : ''} thất bại (${probe.error || 'unreachable'}). Đã tự động giữ nguyên IP hoạt động trước đó (${rec.ipAddress}).`
+      );
+    }
+
+    const nextCountry =
+      (typeof payload.countryCode === 'string' && payload.countryCode.trim()
+        ? payload.countryCode.trim().toUpperCase()
+        : null) ||
+      probe.countryCode ||
+      rec.countryCode;
+    const nextRegion =
+      (typeof payload.region === 'string' && payload.region.trim() ? payload.region.trim() : null) ||
+      probe.region ||
+      rec.region;
+    const nextProvider =
+      typeof payload.provider === 'string' && payload.provider.trim() ? payload.provider.trim() : rec.provider;
+    const nextEncrypted = this.encryptAuthSecret(nextAuth);
+
+    const updatedRec = await this.withAllocationLock(async () => {
+      const target = this.records.get(rec.id);
+      if (!target) {
+        throw new IpPoolError('IP_NOT_FOUND', 404, 'Bản ghi IP đã bị xóa.');
+      }
+      target.ipAddress = nextIp;
+      target.port = nextPort;
+      target.protocol = nextProto;
+      target.countryCode = nextCountry;
+      target.countryName = resolveCountryNameFromCode(nextCountry);
+      target.region = nextRegion;
+      target.provider = nextProvider;
+      target.routingCapability = nextProto === 'direct-routed' ? 'dedicated_interface' : 'dedicated_proxy_tunnel';
+      target.hasAuth = Boolean(nextEncrypted);
+      target.encryptedAuth = nextEncrypted;
+      target.lastVerifiedAt = new Date().toISOString();
+      target.verifiedOutboundIp = probe.outboundIp;
+      target.verifiedCountry = probe.countryCode;
+      target.verificationError = null;
+      target.latencyMs = probe.latencyMs;
+      if (typeof payload.notes === 'string') {
+        target.notes = payload.notes.trim() || undefined;
+      }
+      this.saveRegistry();
+      return target;
+    });
+
+    const subnet = this.allocatePrivateSubnetForVm(payload.vmId);
+    const assignment = await this.finalizeVerifiedReservation(
+      updatedRec.id,
+      payload.vmId,
+      updatedRec.userId || '127.0.0.1',
+      currentAssignment?.clientPublicIp || updatedRec.userId || '127.0.0.1',
+      currentAssignment?.selectionMode || 'select_available',
+      subnet,
+      updatedRec.expiresAt,
+      probe,
+      ['edited=true']
+    );
+
+    serverLogger.info(
+      'IPPool',
+      `Edited IP for VM ${payload.vmId}: ${updatedRec.ipAddress}${updatedRec.port ? `:${updatedRec.port}` : ''} (${updatedRec.countryCode})`,
+      payload.vmId
+    );
+
+    return {
+      record: this.toPublicRecord(updatedRec),
+      assignment,
+      probe,
+    };
+  }
+
+  /**
+   * Non-destructive Delete / Release IP from a VM:
+   * requires confirm=true when a dedicated IP is assigned, releases the IP back to AVAILABLE,
+   * keeps VM private subnet + disk + home files untouched.
+   */
+  public async detachVmIp(params: {
+    vmId: string;
+    clientPublicIp: string;
+    confirm?: boolean;
+    currentAssignment?: VmNetworkAssignment | null;
+  }): Promise<{
+    assignment: VmNetworkAssignment;
+    releasedRecordId: string | null;
+    releasedIp: string | null;
+  }> {
+    const rec =
+      (params.currentAssignment?.ipRecordId ? this.records.get(params.currentAssignment.ipRecordId) : undefined) ||
+      Array.from(this.records.values()).find((r) => r.vmId === params.vmId);
+
+    if (rec && !params.confirm) {
+      throw new IpPoolError(
+        'CONFIRMATION_REQUIRED',
+        400,
+        `IP ${rec.ipAddress} đang gắn với VM ${params.vmId}. Gửi confirm=true để xác nhận gỡ IP (dữ liệu VM vẫn được giữ nguyên).`,
+        { ipRecordId: rec.id, ipAddress: rec.ipAddress }
+      );
+    }
+
+    const releasedIp = rec?.ipAddress || null;
+    const releasedRecordId = rec?.id || null;
+    if (rec) {
+      await this.releaseSpecificRecordForVm(rec.id, params.vmId);
+    }
+    vmProxyBridgeManager.stopBridgeForVm(params.vmId);
+    const subnet = this.allocatePrivateSubnetForVm(params.vmId);
+    const assignment = this.buildPrivateIsolatedAssignment(
+      params.vmId,
+      params.clientPublicIp,
+      subnet,
+      null,
+      ['detached=true'],
+      `Đã gỡ Dedicated IP (${releasedIp || 'none'}) khỏi VM mà không làm mất dữ liệu. VM hiện chạy trên Private Subnet cô lập ${subnet.privateIp}.`
+    );
+
+    serverLogger.info('IPPool', `Detached dedicated IP from VM ${params.vmId} cleanly (VM files preserved).`, params.vmId);
+    return { assignment, releasedRecordId, releasedIp };
+  }
+
+  public async deletePoolRecord(recordId: string): Promise<{ deleted: boolean; ipAddress?: string }> {
+    return this.withAllocationLock(async () => {
+      const rec = this.records.get(recordId);
+      if (!rec) {
+        throw new IpPoolError('IP_NOT_FOUND', 404, `Không tìm thấy IP '${recordId}' trong pool.`);
+      }
+      if (rec.status === 'ASSIGNED' || rec.status === 'RESERVED') {
+        throw new IpPoolError(
+          'IP_IN_USE',
+          409,
+          `IP ${rec.ipAddress} đang được gắn cho VM ${rec.vmId || ''}. Hãy gỡ khỏi VM trước khi xóa khỏi pool.`,
+          { vmId: rec.vmId, status: rec.status }
+        );
+      }
+      this.records.delete(recordId);
+      this.saveRegistry();
+      return { deleted: true, ipAddress: rec.ipAddress };
+    });
+  }
+
+  private async releaseSpecificRecordForVm(recordId: string, vmId: string): Promise<void> {
+    await this.withAllocationLock(async () => {
+      const rec = this.records.get(recordId);
+      if (rec && rec.vmId === vmId) {
+        rec.status = 'AVAILABLE';
+        rec.vmId = null;
+        rec.userId = null;
+        rec.vmPrivateIp = null;
+        rec.reservedAt = null;
+        rec.assignedAt = null;
+        this.saveRegistry();
+      }
+    });
   }
 
   public async ensureBridgeForAssignedVm(vmId: string, assignment?: VmNetworkAssignment | null): Promise<number | null> {
@@ -1599,6 +2005,8 @@ export class IpPoolService {
     vmId: string;
     assignedIp: string | null;
     outboundIp: string | null;
+    matchesHostEgress: boolean;
+    hostEgressMasked: string | null;
     countryCode: string | null;
     countryName: string | null;
     region: string | null;
@@ -1608,6 +2016,9 @@ export class IpPoolService {
     error?: string;
     checkedAt: string;
   }> {
+    if (!this.hostEgressInfo.ip) {
+      await this.syncHostEgressAndEnvProviders();
+    }
     const rec = Array.from(this.records.values()).find((r) => r.vmId === vmId);
     const bridge = vmProxyBridgeManager.getBridge(vmId);
     let probe: GatewayProbeResult;
@@ -1633,8 +2044,14 @@ export class IpPoolService {
       });
     }
 
+    const matchesHostEgress = Boolean(
+      this.hostEgressInfo.ip &&
+      probe.outboundIp &&
+      probe.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+    );
+
     const checkedAt = new Date().toISOString();
-    if (rec && probe.reachable && probe.outboundIp) {
+    if (rec && probe.reachable && probe.outboundIp && !matchesHostEgress) {
       await this.withAllocationLock(async () => {
         const cur = this.records.get(rec.id);
         if (cur) {
@@ -1649,20 +2066,27 @@ export class IpPoolService {
     }
 
     const matchesAssigned = Boolean(
-      probe.outboundIp && rec && probe.outboundIp.toLowerCase() === rec.ipAddress.toLowerCase()
+      !matchesHostEgress && probe.outboundIp && rec && probe.outboundIp.toLowerCase() === rec.ipAddress.toLowerCase()
     );
+    const maskedHost = this.getMaskedHostIp();
+    const safeOutbound = matchesHostEgress ? maskedHost : probe.outboundIp;
+
     return {
       verified: Boolean(probe.reachable && probe.outboundIp),
       vmId,
       assignedIp: rec?.ipAddress || null,
-      outboundIp: probe.outboundIp,
+      outboundIp: safeOutbound,
+      matchesHostEgress,
+      hostEgressMasked: maskedHost,
       countryCode: probe.countryCode,
       countryName: probe.countryName,
       region: probe.region,
       latencyMs: probe.latencyMs,
       viaBridgePort: bridge?.listenPort ?? null,
       matchesAssigned,
-      error: probe.error,
+      error: matchesHostEgress
+        ? `Lưu lượng hiện đang đi qua Host NAT (${maskedHost || 'masked'}); VM chưa gắn proxy/tunnel riêng.`
+        : probe.error,
       checkedAt,
     };
   }
@@ -1710,6 +2134,7 @@ export class IpPoolService {
     };
     hostEgress: {
       ip: string | null;
+      masked: boolean;
       countryCode: string | null;
       countryName: string | null;
       region: string | null;
@@ -1718,7 +2143,9 @@ export class IpPoolService {
     clientIp: string;
     defaults: NormalizedNetworkIpRequest;
   } {
-    const all = Array.from(this.records.values()).map((r) => this.toPublicRecord(r));
+    const all = Array.from(this.records.values())
+      .filter((r) => r.ipType !== 'host_egress' && r.id !== 'ip-host-egress-primary')
+      .map((r) => this.toPublicRecord(r));
     const availableIps = all.filter((r) => r.status === 'AVAILABLE');
 
     const countryMap = new Map<string, { code: string; name: string; availableCount: number; totalCount: number }>();
@@ -1752,6 +2179,9 @@ export class IpPoolService {
       countryMap.set(cc, entry);
     }
 
+    const maskedHost = this.getMaskedHostIp();
+    const safeClientIp = this.sanitizeClientIpForDisplay(clientIp || '127.0.0.1');
+
     return {
       availableIps,
       allRecords: all,
@@ -1759,24 +2189,28 @@ export class IpPoolService {
       providers: Array.from(providerSet),
       stats,
       hostEgress: {
-        ip: this.hostEgressInfo.ip,
+        ip: maskedHost,
+        masked: Boolean(maskedHost),
         countryCode: this.hostEgressInfo.countryCode,
         countryName: this.hostEgressInfo.countryName,
         region: this.hostEgressInfo.region,
         org: this.hostEgressInfo.org,
       },
-      clientIp: clientIp || '127.0.0.1',
+      clientIp: safeClientIp,
       defaults: normalizeAndApplyNetworkDefaults({}),
     };
   }
 
   public getRecordById(id: string): PublicIpPoolRecord | null {
     const rec = this.records.get(id);
-    return rec ? this.toPublicRecord(rec) : null;
+    if (!rec || rec.ipType === 'host_egress' || rec.id === 'ip-host-egress-primary') return null;
+    return this.toPublicRecord(rec);
   }
 
   public getRecordForVm(vmId: string): PublicIpPoolRecord | null {
-    const rec = Array.from(this.records.values()).find((r) => r.vmId === vmId);
+    const rec = Array.from(this.records.values()).find(
+      (r) => r.vmId === vmId && r.ipType !== 'host_egress' && r.id !== 'ip-host-egress-primary'
+    );
     return rec ? this.toPublicRecord(rec) : null;
   }
 }

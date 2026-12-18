@@ -21,8 +21,7 @@ import {
 } from 'lucide-react';
 import { OsSelector } from './OsSelector';
 import { SupportedOsId, OsDefinition } from '../server/imageManager';
-
-type IpSelectionMode = 'random' | 'select_available' | 'use_my_ip' | 'import_my_ip';
+import type { IpSelectionMode, PreCreateNetworkIpConfig } from './IpConfigurationModal';
 
 interface AvailableIpPoolItem {
   id: string;
@@ -91,10 +90,11 @@ interface CreateVmModalProps {
   onClose: () => void;
   osList: OsDefinition[];
   initialOs?: SupportedOsId;
+  initialNetworkConfig?: PreCreateNetworkIpConfig;
   onVmCreated: (vm: any) => void;
 }
 
-export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated }: CreateVmModalProps) {
+export function CreateVmModal({ isOpen, onClose, osList, initialOs, initialNetworkConfig, onVmCreated }: CreateVmModalProps) {
   const [selectedOs, setSelectedOs] = useState<SupportedOsId>(initialOs || 'debian-12');
   const [vmName, setVmName] = useState<string>('');
   const [cores, setCores] = useState<number>(2);
@@ -118,12 +118,18 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
 
   // Network / Dedicated IP Configuration State (Strict Defaults Applied)
   const [ipPoolSummary, setIpPoolSummary] = useState<IpPoolSummaryResponse | null>(null);
-  const [ipMode, setIpMode] = useState<IpSelectionMode>('random');
-  const [ipCountryCode, setIpCountryCode] = useState<string>('ANY');
-  const [selectedIpRecordId, setSelectedIpRecordId] = useState<string>('');
-  const [requireDedicatedIp, setRequireDedicatedIp] = useState<boolean>(false);
-  const [autoFallbackOnConflict, setAutoFallbackOnConflict] = useState<boolean>(true);
-  const [useMyIpPort, setUseMyIpPort] = useState<string>('');
+  const [ipMode, setIpMode] = useState<IpSelectionMode>(initialNetworkConfig?.mode || 'random');
+  const [ipCountryCode, setIpCountryCode] = useState<string>(initialNetworkConfig?.countryCode || 'ANY');
+  const [selectedIpRecordId, setSelectedIpRecordId] = useState<string>(initialNetworkConfig?.ipRecordId || '');
+  const [requireDedicatedIp, setRequireDedicatedIp] = useState<boolean>(
+    initialNetworkConfig ? initialNetworkConfig.mode !== 'private_only' : true
+  );
+  const [autoFallbackOnConflict, setAutoFallbackOnConflict] = useState<boolean>(
+    initialNetworkConfig?.autoFallbackOnConflict ?? true
+  );
+  const [useMyIpPort, setUseMyIpPort] = useState<string>(
+    initialNetworkConfig?.useMyIpGatewayPort ? String(initialNetworkConfig.useMyIpGatewayPort) : ''
+  );
   const [useMyIpProtocol, setUseMyIpProtocol] = useState<'http' | 'socks5' | 'https'>('http');
   const [useMyIpCheck, setUseMyIpCheck] = useState<{
     clientPublicIp: string;
@@ -234,8 +240,11 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
   useEffect(() => {
     if (!isOpen) return;
     applyOsDefaults(initialOs || 'debian-12');
-    setIpMode('random');
-    setIpCountryCode('ANY');
+    const nextMode = initialNetworkConfig?.mode || 'random';
+    setIpMode(nextMode);
+    setIpCountryCode(initialNetworkConfig?.countryCode || 'ANY');
+    setSelectedIpRecordId(initialNetworkConfig?.ipRecordId || '');
+    setRequireDedicatedIp(nextMode !== 'private_only');
     setImportResultMsg(null);
 
     fetchImages();
@@ -362,7 +371,7 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
     const networkIpConfig: Record<string, unknown> = {
       mode: ipMode,
       countryCode: ipCountryCode || 'ANY',
-      requireDedicatedIp,
+      requireDedicatedIp: ipMode === 'private_only' ? false : requireDedicatedIp,
       autoFallbackOnConflict: ipMode === 'select_available' ? autoFallbackOnConflict : true,
     };
 
@@ -776,14 +785,15 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
               </button>
             </div>
 
-            {/* 4 Selection Modes */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {/* 5 Selection Modes */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
               {(
                 [
                   { id: 'random', label: 'Random IP', sub: 'Mặc định', icon: Shuffle },
                   { id: 'select_available', label: 'Select Available', sub: 'Chọn từ Pool', icon: ListFilter },
                   { id: 'use_my_ip', label: 'Use My IP', sub: 'IP của bạn', icon: UserCheck },
                   { id: 'import_my_ip', label: 'Import My IP', sub: 'Proxy / Gateway', icon: UploadCloud },
+                  { id: 'private_only', label: 'Private Subnet', sub: '10.200.x.2', icon: Layers },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -795,6 +805,7 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
                     data-testid={`ip-mode-${tab.id}`}
                     onClick={() => {
                       setIpMode(tab.id);
+                      setRequireDedicatedIp(tab.id !== 'private_only');
                       setError(null);
                       if (tab.id === 'use_my_ip') void checkUseMyIp();
                     }}
@@ -805,10 +816,10 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
                     }`}
                   >
                     <div className="flex items-center gap-1.5 text-xs font-semibold">
-                      <Icon className={`w-3.5 h-3.5 ${active ? 'text-[#2f8bff]' : 'text-[#8a99ad]'}`} />
-                      <span>{tab.label}</span>
+                      <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-[#2f8bff]' : 'text-[#8a99ad]'}`} />
+                      <span className="truncate">{tab.label}</span>
                     </div>
-                    <div className="text-[10px] text-[#8a99ad] mt-0.5">{tab.sub}</div>
+                    <div className="text-[10px] text-[#8a99ad] mt-0.5 truncate">{tab.sub}</div>
                   </button>
                 );
               })}
@@ -836,25 +847,45 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
                     </select>
                   </div>
                   <div className="space-y-1.5 flex flex-col justify-end">
-                    <label className="inline-flex items-center gap-2 text-[11px] text-[#c7dcf7] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={requireDedicatedIp}
-                        onChange={(e) => setRequireDedicatedIp(e.target.checked)}
-                        className="rounded border-[#1e2a44] bg-[#070b14] accent-[#2f8bff]"
-                      />
-                      <span>Bắt buộc Public IP riêng (không fallback Private NAT)</span>
-                    </label>
+                    <div className="inline-flex items-center gap-2 text-[11px] text-[#42d6a0] font-semibold">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>Cách ly nghiêm ngặt: Tuyệt đối không dùng Host IP làm IP của VM</span>
+                    </div>
                     <div className="text-[10px] font-mono text-[#8a99ad]">
-                      Default: Mode=random · Country={ipCountryCode} · Host Egress={ipPoolSummary?.hostEgress?.ip || 'probing'} ({ipPoolSummary?.hostEgress?.countryCode || '--'})
+                      Default: Mode=random · Country={ipCountryCode} · Protocol=http · Port=8080 · Host Egress={ipPoolSummary?.hostEgress?.ip || 'masked'}
                     </div>
                   </div>
                 </div>
                 {ipPoolSummary && ipPoolSummary.stats.available === 0 && (
-                  <p className="text-[11px] text-amber-300/90">
-                    Lưu ý: Pool Public IP riêng hiện đã được gán hết ({ipPoolSummary.stats.assigned}/{ipPoolSummary.stats.total}). VM mới sẽ tự động dùng Private Subnet riêng (10.200.x.2) + Host NAT Egress trừ khi bạn Import Proxy/IP hoặc bật Webshare/Hetzner API.
-                  </p>
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Pool Public IP riêng hiện có <strong>0 IP khả dụng</strong>. Hệ thống sẽ chặn tạo bằng Host IP (409). Hãy <strong>Import My IP</strong> hoặc chọn <strong>Private Subnet Only</strong> (10.200.x.2).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIpMode('private_only');
+                        setRequireDedicatedIp(false);
+                      }}
+                      className="px-2.5 py-1 rounded bg-[#1e2a44] hover:bg-[#2a3b60] text-white font-semibold text-[11px] cursor-pointer"
+                    >
+                      Dùng Private Subnet Only
+                    </button>
+                  </div>
                 )}
+              </div>
+            )}
+
+            {/* Mode: Private Subnet Only */}
+            {ipMode === 'private_only' && (
+              <div className="space-y-1.5 text-xs bg-[#0d1424] p-3 rounded-lg border border-[#1e2a44]">
+                <div className="font-bold text-white flex items-center gap-1.5">
+                  <Layers className="w-4 h-4 text-[#2f8bff]" />
+                  <span>Private Subnet Only (10.200.x.2 · Không gán Public IP riêng)</span>
+                </div>
+                <p className="text-[11px] text-[#8a99ad]">
+                  Tạo máy ảo với mạng nội bộ cô lập <span className="font-mono text-[#2f8bff]">10.200.x.2</span> (<span className="font-mono text-white">dedicatedIpAssigned=false</span>, <span className="font-mono text-white">assignedPublicIp=null</span>). Không sử dụng IP Public của máy chủ Host.
+                </p>
               </div>
             )}
 
@@ -878,7 +909,7 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
 
                 {!ipPoolSummary || ipPoolSummary.availableIps.length === 0 ? (
                   <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px]">
-                    Hiện không còn IP ở trạng thái AVAILABLE trong pool. Hãy dùng tab <strong>Import My IP</strong> để thêm Proxy/Gateway mới hoặc quay về <strong>Random IP</strong> (Private NAT cô lập).
+                    Hiện không còn IP ở trạng thái AVAILABLE trong pool. Hãy dùng tab <strong>Import My IP</strong> để thêm Proxy/Gateway mới hoặc chọn <strong>Private Subnet</strong> (10.200.x.2).
                   </div>
                 ) : (
                   <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">

@@ -122,6 +122,7 @@ test('VmManager.createVm completes Debian 12 provisioning cleanly without option
           id: testVmId,
           name: 'Test Null Port Guard VM',
           osId: 'debian-12',
+          networkIpConfig: { mode: 'private_only' },
           onProvisioned: (vm) => resolve({ ok: true, status: vm.status }),
           onProvisionFailed: (vm, reason) => resolve({ ok: false, status: vm.status, reason }),
         })
@@ -209,6 +210,7 @@ test('VmManager.reloadIp falls back cleanly to real local egress endpoint when b
         name: 'Test Reload IP VM',
         osId: 'debian-12',
         ownerIp: '198.51.100.205',
+        networkIpConfig: { mode: 'private_only' },
       });
       createdVmId = target.id;
     }

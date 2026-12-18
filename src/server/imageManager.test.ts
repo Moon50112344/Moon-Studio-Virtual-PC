@@ -103,6 +103,7 @@ test('ImageManager verifyLocalIso rejects missing/stub media and VmManager expos
     name: 'Test Preflight VM',
     osId: 'debian-12',
     ownerIp: testIp,
+    networkIpConfig: { mode: 'private_only' },
   });
   try {
     const info = vmManager.getPublicConnectionInfo(testIp);

@@ -91,7 +91,7 @@ export function CloudWebTerminal() {
   };
 
   const quickCommands = [
-    { label: 'Xác thực IP Thật', cmd: 'curl -s4 https://api.ipify.org' },
+    { label: 'Kiểm tra Outbound IP', cmd: 'curl -s4 https://api.ipify.org' },
     { label: 'Kiểm tra RAM Thật', cmd: 'free -h' },
     { label: 'Kiểm tra Ổ Đĩa Thật', cmd: 'df -h /' },
     { label: 'Kiểm tra CPU & Nhân', cmd: 'nproc && lscpu | head -n 8' },
@@ -116,7 +116,7 @@ export function CloudWebTerminal() {
               </span>
             </div>
             <p className="text-xs text-[#8a99ad]">
-              Mọi câu lệnh thực thi trực tiếp trên máy chủ Cloud VPS — Cam kết KHÔNG tạo dữ liệu hoặc IP giả mạo
+              Mọi câu lệnh thực thi trực tiếp trong không gian VM — Host IP quản trị được ẩn/mask tự động để bảo mật
             </p>
           </div>
         </div>

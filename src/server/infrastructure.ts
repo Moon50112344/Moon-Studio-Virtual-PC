@@ -4,6 +4,7 @@ import { execSync } from 'node:child_process';
 import { serverLogger } from './logger';
 import { imageManager, SupportedOsId } from './imageManager';
 import { dockurEngine } from './dockurEngine';
+import { maskIpAddress } from '../utils/ipMask';
 
 export interface OsCapabilityAssessment {
   osId: SupportedOsId;
@@ -211,7 +212,8 @@ export function probeHostInfrastructure(): HostInfrastructureReport {
       timeout: 3000,
     }).trim();
     if (curlOut && !curlOut.startsWith('169.254.') && /^[0-9.]+$/.test(curlOut)) {
-      publicIpv4 = curlOut;
+      serverLogger.registerSensitiveHostIp(curlOut);
+      publicIpv4 = maskIpAddress(curlOut);
     }
   } catch {
     // fallback

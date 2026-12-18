@@ -417,7 +417,7 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
         'Content-Type': 'application/json',
         'X-Forwarded-For': testIp,
       },
-      body: JSON.stringify({ osId: 'debian-12', name: 'Quota Test VM 1' }),
+      body: JSON.stringify({ osId: 'debian-12', name: 'Quota Test VM 1', networkIpConfig: { mode: 'private_only' } }),
     });
     assert.equal(c1Res.status, 201);
     const c1 = await c1Res.json();
@@ -433,7 +433,7 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
         'Content-Type': 'application/json',
         'X-Forwarded-For': testIp,
       },
-      body: JSON.stringify({ osId: 'debian-12', name: 'Quota Test VM 2' }),
+      body: JSON.stringify({ osId: 'debian-12', name: 'Quota Test VM 2', networkIpConfig: { mode: 'private_only' } }),
     });
     assert.equal(c2Res.status, 409);
     const c2 = await c2Res.json();
@@ -489,7 +489,7 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
     const cOtherRes = await fetch(`${baseUrl}/vms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': otherIp },
-      body: JSON.stringify({ osId: 'debian-12', name: 'Isolated IP B' }),
+      body: JSON.stringify({ osId: 'debian-12', name: 'Isolated IP B', networkIpConfig: { mode: 'private_only' } }),
     });
     assert.equal(cOtherRes.status, 201);
     const cOther = await cOtherRes.json();
@@ -548,7 +548,7 @@ describe('REST API Per-IP Single-VM Enforcement & novnc-info', () => {
         'Content-Type': 'application/json',
         'X-Forwarded-For': testIp,
       },
-      body: JSON.stringify({ osId: 'debian-12', name: 'Quota Replacement VM' }),
+      body: JSON.stringify({ osId: 'debian-12', name: 'Quota Replacement VM', networkIpConfig: { mode: 'private_only' } }),
     });
     assert.equal(c3Res.status, 201);
     const c3 = await c3Res.json();

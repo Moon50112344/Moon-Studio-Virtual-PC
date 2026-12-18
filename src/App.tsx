@@ -35,10 +35,16 @@ import {
   Terminal as TerminalIcon,
   Network,
   AlertTriangle,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { WindowsAppTroubleshootModal } from './components/WindowsAppTroubleshootModal';
 import { VmDisplayViewer } from './components/VmDisplayViewer';
 import { FileUploadManager } from './components/FileUploadManager';
+import {
+  IpConfigurationModal,
+  PreCreateNetworkIpConfig,
+  IpPoolSummaryDto,
+} from './components/IpConfigurationModal';
 
 interface ConnectionInfo {
   hasMachine?: boolean;
@@ -84,6 +90,7 @@ interface ConnectionInfo {
   networkNotice?: string;
   failureReason?: string;
   statusMessage?: string;
+  hasNetworkBackup?: boolean;
   networkAssignment?: {
     ipRecordId: string | null;
     selectionMode: string;
@@ -102,6 +109,7 @@ interface ConnectionInfo {
     privateIp: string;
     privateSubnetCidr: string;
     hostEgressIp: string | null;
+    hostEgressMasked?: string | null;
     clientPublicIp: string;
     outboundVerifiedIp: string | null;
     outboundVerifiedCountry: string | null;
@@ -141,6 +149,16 @@ export default function App() {
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
+  const [isIpConfigModalOpen, setIsIpConfigModalOpen] = useState<boolean>(false);
+  const [ipConfigModeTarget, setIpConfigModeTarget] = useState<'pre_create' | 'active_vm'>('pre_create');
+  const [preCreateIpConfig, setPreCreateIpConfig] = useState<PreCreateNetworkIpConfig>({
+    mode: 'random',
+    countryCode: 'ANY',
+    requireDedicatedIp: true,
+    autoFallbackOnConflict: true,
+  });
+  const [ipPoolPreview, setIpPoolPreview] = useState<IpPoolSummaryDto | null>(null);
+  const [provisionError, setProvisionError] = useState<{ code?: string; message: string } | null>(null);
   const [isTroubleshootModalOpen, setIsTroubleshootModalOpen] = useState<boolean>(false);
   const [isReloadingIp, setIsReloadingIp] = useState<boolean>(false);
   const [reloadSuccessMsg, setReloadSuccessMsg] = useState<string | null>(null);
@@ -148,6 +166,20 @@ export default function App() {
   const [reloadErrorMsg, setReloadErrorMsg] = useState<string | null>(null);
   const [verifyingOutbound, setVerifyingOutbound] = useState<boolean>(false);
   const [outboundVerifyMsg, setOutboundVerifyMsg] = useState<string | null>(null);
+
+  const fetchIpPoolPreview = async () => {
+    try {
+      const res = await fetch('/api/v1/network/ip-pool');
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.success) {
+          setIpPoolPreview(json);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   // Fetch supported OS catalog
   const fetchOsList = async () => {
@@ -227,6 +259,7 @@ export default function App() {
           networkNotice: json.networkNotice,
           failureReason: json.failureReason,
           statusMessage: json.statusMessage,
+          hasNetworkBackup: Boolean(json.hasNetworkBackup),
           networkAssignment: json.networkAssignment || null,
         });
         if (json.osId) {
@@ -247,6 +280,7 @@ export default function App() {
     fetchOsList();
     fetchVms();
     fetchConnection();
+    fetchIpPoolPreview();
   }, []);
 
   // Real-time polling while provisioning/installing/booting/verifying
@@ -279,20 +313,34 @@ export default function App() {
     }
   }, [data]);
 
-  const handleProvisionDedicatedDebian = async () => {
+  const handleProvisionDedicatedDebian = async (overrideNetworkConfig?: PreCreateNetworkIpConfig) => {
     setActionLoading(true);
+    setProvisionError(null);
+    const chosenNetworkConfig = overrideNetworkConfig || preCreateIpConfig;
     try {
       const res = await fetch('/api/v1/vms', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           osId: 'debian-12',
-          name: `Cloud Linux (${data?.clientIp || data?.ipQuota?.clientIp || 'My IP'})`,
+          name: `Cloud Linux (${data?.clientIp || data?.ipQuota?.clientIp || 'Dedicated'})`,
+          networkIpConfig: chosenNetworkConfig,
         }),
       });
-      if (res.ok) {
-        await Promise.all([fetchConnection(), fetchVms()]);
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.success) {
+        await Promise.all([fetchConnection(), fetchVms(), fetchIpPoolPreview()]);
+      } else {
+        setProvisionError({
+          code: json?.code,
+          message: json?.error || `Không thể khởi tạo máy ảo (mã ${res.status}).`,
+        });
+        await fetchIpPoolPreview();
       }
+    } catch (err: unknown) {
+      setProvisionError({
+        message: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setActionLoading(false);
     }
@@ -639,6 +687,22 @@ export default function App() {
               {data?.vmId && (
                 <button
                   type="button"
+                  data-testid="open-header-ip-config-btn"
+                  onClick={() => {
+                    setIpConfigModeTarget('active_vm');
+                    setIsIpConfigModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#2f8bff]/15 hover:bg-[#2f8bff]/25 text-[#2f8bff] border border-[#2f8bff]/35 text-xs font-medium transition-colors cursor-pointer"
+                  title="Cấu hình, đổi, sửa hoặc gỡ IP riêng của VM (không mất dữ liệu)"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>IP Configuration</span>
+                </button>
+              )}
+
+              {data?.vmId && (
+                <button
+                  type="button"
                   disabled={actionLoading}
                   onClick={() => handleVmAction('delete')}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
@@ -699,11 +763,11 @@ export default function App() {
             <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
             <div className="text-xs text-emerald-200/90 leading-relaxed">
               <span className="font-bold text-emerald-400 block mb-0.5">
-                Xác thực máy chủ thật — Cam kết 100% KHÔNG tạo IP giả mạo
+                Cách ly IP thật &amp; Bảo vệ IP Host — Cam kết 100% KHÔNG dùng IP Host làm IP riêng VM
               </span>
               {data?.networkNotice || (
                 <>
-                  Địa chỉ IPv4 hiển thị là địa chỉ Egress thực tế của máy chủ Cloud VPS{data?.ipAddress ? ` (${data.ipAddress})` : ''}. Bạn có thể điều khiển qua <strong>QEMU Framebuffer</strong> hoặc <strong>Cloud Web Shell</strong> bên dưới.
+                  Máy ảo sử dụng IP riêng từ Pool đã xác thực hoặc Private Subnet cô lập (10.200.x.2). Bạn có thể điều khiển qua <strong>noVNC</strong> hoặc <strong>Cloud Web Shell</strong> bên dưới.
                 </>
               )}
             </div>
@@ -733,22 +797,28 @@ export default function App() {
             </div>
           )}
 
-          {/* Unallocated IP State (1 IP / 1 Dedicated VM) */}
+          {/* Unallocated IP State (1 IP / 1 Dedicated VM) with Embedded IP Configuration */}
           {data && data.hasMachine === false && (
             <div className="p-5 rounded-xl bg-[#070b14] border border-[#2f8bff]/40 space-y-4">
-              <div className="space-y-1">
-                <h4 className="text-sm font-bold text-white">
-                  IP của bạn ({data.clientIp || data.ipQuota?.clientIp || 'Unknown'}) chưa có máy ảo riêng (0/1)
-                </h4>
-                <p className="text-xs text-[#8a99ad]">
-                  Mỗi địa chỉ IP được cấp <strong>1 máy ảo hoàn toàn riêng biệt</strong> (không dùng chung màn hình, tệp hay âm thanh với IP khác). Hãy khởi tạo máy riêng cho IP của bạn ngay:
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1">
+                  <h4 className="text-sm font-bold text-white">
+                    IP của bạn ({data.clientIp || data.ipQuota?.clientIp || 'Unknown'}) chưa có máy ảo riêng (0/1)
+                  </h4>
+                  <p className="text-xs text-[#8a99ad]">
+                    Mỗi địa chỉ IP được cấp <strong>1 máy ảo hoàn toàn riêng biệt</strong> (không dùng chung màn hình, tệp hay âm thanh với IP khác, tuyệt đối không dùng chung Host IP). Hãy khởi tạo máy riêng hoặc tùy chỉnh IP trước khi tạo:
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-[#0d1424] border border-[#1e2a44] text-[11px] font-mono text-[#42d6a0]">
+                  Pool: {ipPoolPreview ? `${ipPoolPreview.stats.available}/${ipPoolPreview.stats.total} khả dụng` : '...'}
+                </span>
               </div>
-              <div className="flex flex-wrap gap-2.5">
+
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   disabled={actionLoading}
-                  onClick={handleProvisionDedicatedDebian}
+                  onClick={() => void handleProvisionDedicatedDebian()}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <Server className="w-4 h-4" />
@@ -763,7 +833,73 @@ export default function App() {
                   <Plus className="w-4 h-4" />
                   Chọn Windows 10 / Windows 7
                 </button>
+                <button
+                  type="button"
+                  disabled={actionLoading}
+                  data-testid="open-ip-config-btn"
+                  onClick={() => {
+                    setIpConfigModeTarget('pre_create');
+                    setIsIpConfigModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-4 h-4" />
+                  <span>IP Configuration</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#42d6a0]/15 text-[10px] font-mono">
+                    {preCreateIpConfig.mode}
+                  </span>
+                </button>
               </div>
+
+              {/* Compact inline configured IP status bar */}
+              <div className="p-2.5 rounded-lg bg-[#0d1424] border border-[#1e2a44] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#8a99ad]">
+                <span>
+                  Cấu hình IP: <strong className="text-white">{preCreateIpConfig.mode}</strong>
+                  {' · '}Country: <strong className="text-white">{preCreateIpConfig.countryCode || 'ANY'}</strong>
+                  {' · '}Host Egress (Masked): <strong className="text-[#42d6a0]">{ipPoolPreview?.hostEgress?.ip || '--'}</strong>
+                </span>
+                <span className="text-[10px] text-[#8a99ad]">
+                  Default: HTTP :8080 · Zero Host IP Fallback
+                </span>
+              </div>
+
+              {provisionError && (
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-2.5">
+                  <div className="flex items-start gap-2 text-amber-200">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>{provisionError.message}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIpConfigModeTarget('pre_create');
+                        setIsIpConfigModalOpen(true);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      Mở IP Configuration (Import / Sync IP)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={actionLoading}
+                      onClick={() => {
+                        const privateCfg: PreCreateNetworkIpConfig = {
+                          mode: 'private_only',
+                          countryCode: 'ANY',
+                          requireDedicatedIp: false,
+                          autoFallbackOnConflict: true,
+                        };
+                        setPreCreateIpConfig(privateCfg);
+                        void handleProvisionDedicatedDebian(privateCfg);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Tạo với Private Subnet nội bộ (10.200.x.2)
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -883,7 +1019,7 @@ export default function App() {
                       <span>Phương án dự phòng (noVNC &amp; Backup IP)</span>
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1e2a44] text-[#42d6a0]">
                         {data.ipProvider === 'host-egress'
-                          ? 'Host Egress Backup'
+                          ? 'Relay / Private Isolated'
                           : data.isBackupProvider
                           ? `Backup: ${data.ipProvider}`
                           : data.ipProvider || 'bore.pub:7835'}
@@ -986,7 +1122,7 @@ export default function App() {
               {data.networkAssignment && (
                 <div className="p-3.5 rounded-xl bg-[#070b14] border border-[#1e2a44] space-y-3" data-testid="vm-dedicated-ip-panel">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <Globe className="w-4 h-4 text-[#42d6a0]" />
                       <span className="text-xs font-bold uppercase tracking-wider text-white">
                         Dedicated VM Network &amp; Outbound Verification
@@ -998,34 +1134,53 @@ export default function App() {
                             : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
                         }`}
                       >
-                        {data.networkAssignment.dedicatedIpAssigned ? data.networkAssignment.status : 'PRIVATE NAT FALLBACK'}
+                        {data.networkAssignment.dedicatedIpAssigned
+                          ? data.networkAssignment.status
+                          : 'PRIVATE SUBNET ONLY'}
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={verifyingOutbound}
-                      onClick={() => void handleVerifyVmOutboundIp()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${verifyingOutbound ? 'animate-spin' : ''}`} />
-                      <span>{verifyingOutbound ? 'Đang kiểm tra Outbound IP...' : 'Kiểm tra Outbound IP thật'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="open-vm-ip-config-btn"
+                        onClick={() => {
+                          setIpConfigModeTarget('active_vm');
+                          setIsIpConfigModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2f8bff]/15 hover:bg-[#2f8bff]/25 text-[#2f8bff] border border-[#2f8bff]/40 text-[11px] font-semibold transition-colors cursor-pointer"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>IP Configuration (Đổi / Sửa / Gỡ IP)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={verifyingOutbound}
+                        onClick={() => void handleVerifyVmOutboundIp()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${verifyingOutbound ? 'animate-spin' : ''}`} />
+                        <span>{verifyingOutbound ? 'Đang kiểm tra Outbound IP...' : 'Kiểm tra Outbound IP thật'}</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px] font-mono">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px] font-mono tabular-nums">
                     <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
                       <div className="text-[#8a99ad] text-[10px]">ASSIGNED / GATEWAY IP</div>
                       <div className="text-white font-bold mt-0.5">
                         {data.networkAssignment.assignedPublicIp
                           ? `${data.networkAssignment.assignedPublicIp}${data.networkAssignment.assignedPort ? `:${data.networkAssignment.assignedPort}` : ''}`
-                          : data.networkAssignment.privateIp}
+                          : `${data.networkAssignment.privateIp} (Private Only)`}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
                       <div className="text-[#8a99ad] text-[10px]">REAL OUTBOUND IP</div>
                       <div className="text-[#42d6a0] font-bold mt-0.5">
-                        {data.networkAssignment.outboundVerifiedIp || data.networkAssignment.hostEgressIp || 'Pending'}
+                        {data.networkAssignment.outboundVerifiedIp ||
+                          (data.networkAssignment.dedicatedIpAssigned
+                            ? 'Pending'
+                            : 'Private Subnet (No Public IP)')}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
@@ -1047,6 +1202,7 @@ export default function App() {
                       Mode: <strong className="text-white font-mono">{data.networkAssignment.selectionMode}</strong>
                       {' · '}Protocol: <strong className="text-white font-mono">{data.networkAssignment.protocol}</strong>
                       {' · '}Client IP: <strong className="text-white font-mono">{data.networkAssignment.clientPublicIp}</strong>
+                      {' · '}Host Egress (Masked): <strong className="text-white font-mono">{data.networkAssignment.hostEgressMasked || data.networkAssignment.hostEgressIp || '--'}</strong>
                       {data.networkAssignment.bridgePort ? (
                         <> · Proxy Bridge: <strong className="text-[#42d6a0] font-mono">127.0.0.1:{data.networkAssignment.bridgePort}</strong></>
                       ) : null}
@@ -1253,9 +1409,31 @@ export default function App() {
           onClose={() => setIsCreateModalOpen(false)}
           osList={osList}
           initialOs={selectedOsFilter}
+          initialNetworkConfig={preCreateIpConfig}
           onVmCreated={() => {
+            setProvisionError(null);
             fetchVms();
             fetchConnection();
+            fetchIpPoolPreview();
+          }}
+        />
+
+        {/* Unified IP Configuration & Non-Destructive VM IP Lifecycle Modal */}
+        <IpConfigurationModal
+          isOpen={isIpConfigModalOpen}
+          onClose={() => setIsIpConfigModalOpen(false)}
+          vmId={ipConfigModeTarget === 'active_vm' && data?.hasMachine !== false ? data?.vmId : null}
+          vmName={currentVm?.name || data?.osName}
+          currentAssignment={ipConfigModeTarget === 'active_vm' ? data?.networkAssignment : null}
+          hasNetworkBackup={Boolean(data?.hasNetworkBackup)}
+          preCreateConfig={preCreateIpConfig}
+          onApplyPreCreateConfig={(cfg) => {
+            setPreCreateIpConfig(cfg);
+            setProvisionError(null);
+            void fetchIpPoolPreview();
+          }}
+          onVmNetworkUpdated={async () => {
+            await Promise.all([fetchConnection(), fetchVms(), fetchIpPoolPreview()]);
           }}
         />
 

@@ -9,6 +9,7 @@ test('Creating Windows 7 VM allocates a dedicated local port distinct from defau
   const win7Vm = await manager.createVm({
     osId: 'windows-7',
     name: 'Windows 7 Test VM',
+    networkIpConfig: { mode: 'private_only' },
   });
 
   // Must not collide with default 3389

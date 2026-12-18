@@ -284,10 +284,15 @@ describe('Moon Studio Dedicated IP Management System (Tests 1-9)', () => {
     assert.equal(def.countryCode, 'ANY');
     assert.equal(def.provider, 'ANY');
     assert.equal(def.strictCountry, false);
-    assert.equal(def.requireDedicatedIp, false);
+    assert.equal(def.requireDedicatedIp, true);
+    assert.equal(def.defaultProtocol, 'http');
+    assert.equal(def.defaultPort, 8080);
     assert.equal(def.autoFallbackOnConflict, true);
     assert.ok(def.appliedDefaults.includes('mode=random'));
     assert.ok(def.appliedDefaults.includes('countryCode=ANY'));
+
+    const privDef = normalizeAndApplyNetworkDefaults({ mode: 'private_only' });
+    assert.equal(privDef.requireDedicatedIp, false);
 
     const { svc } = createIsolatedService({
       '198.51.100.10:8080': { ip: '198.51.100.10', cc: 'US', region: 'New York' },
@@ -462,7 +467,7 @@ describe('Moon Studio Dedicated IP Management System (Tests 1-9)', () => {
     // Use My IP without client-side proxy honestly reports host NAT limitation
     const cap = await svc.checkUseMyIpCapability('203.0.113.88');
     assert.equal(cap.clientPublicIp, '203.0.113.88');
-    assert.equal(cap.hostEgressIp, '34.34.244.92');
+    assert.equal(cap.hostEgressIp, '34.34.xx.xx');
     assert.equal(cap.canRouteOutboundViaClientIp, false);
 
     // Import My IP with secret password -> encrypted in registry file, NEVER plaintext, omitted from public DTO
@@ -574,6 +579,169 @@ describe('Moon Studio Dedicated IP Management System (Tests 1-9)', () => {
       echoServerA.closeAllConnections?.();
       echoServerB.close();
       echoServerB.closeAllConnections?.();
+    }
+  });
+
+  it('Test 10 & 11: Blocks Host IP reuse/silent fallback, masks Host IP everywhere, and preserves VM files across Change/Edit/Rollback/Detach', async () => {
+    const { maskIpAddress, sanitizeTextWithSensitiveIps } = await import('../utils/ipMask');
+    const { VmManager } = await import('./vmManager');
+
+    assert.equal(maskIpAddress('34.34.244.92'), '34.34.xx.xx');
+    assert.equal(
+      sanitizeTextWithSensitiveIps('Connecting via host 34.34.244.92:3389', ['34.34.244.92']),
+      'Connecting via host 34.34.xx.xx:3389'
+    );
+
+    const { svc } = createIsolatedService({
+      '198.51.100.81:8080': { ip: '198.51.100.81', cc: 'US', region: 'New York' },
+      '198.51.100.82:8080': { ip: '198.51.100.82', cc: 'SG', region: 'Singapore' },
+      '198.51.100.83:8080': { ip: '198.51.100.83', cc: 'DE', region: 'Frankfurt' },
+    });
+
+    await svc.syncHostEgressAndEnvProviders();
+
+    // Reject importing Host IP directly
+    await assert.rejects(
+      () => svc.registerAndVerifyImportedIp({ ipAddress: '34.34.244.92', port: 8080 }),
+      (err: unknown) => err instanceof IpPoolError && err.code === 'HOST_IP_FORBIDDEN'
+    );
+
+    // Empty pool with default random mode MUST fail cleanly (no silent fallback to Host IP!)
+    await assert.rejects(
+      () =>
+        svc.allocateIpForVm({
+          vmId: 'vm-no-fallback',
+          userId: 'u-strict',
+          clientPublicIp: '203.0.113.50',
+          request: { mode: 'random' },
+        }),
+      (err: unknown) => err instanceof IpPoolError && err.code === 'NO_AVAILABLE_DEDICATED_IP'
+    );
+
+    // Explicit private_only mode creates isolated private subnet without Host IP
+    const privAssign = await svc.allocateIpForVm({
+      vmId: 'vm-priv-only',
+      userId: 'u-priv',
+      clientPublicIp: '203.0.113.51',
+      request: { mode: 'private_only' },
+    });
+    assert.equal(privAssign.dedicatedIpAssigned, false);
+    assert.equal(privAssign.assignedPublicIp, null);
+    assert.equal(privAssign.status, 'UNASSIGNED');
+    assert.equal(privAssign.hostEgressIp, '34.34.xx.xx');
+    assert.equal(privAssign.hostEgressMasked, '34.34.xx.xx');
+
+    // Summary masks hostEgress IP
+    const summary = svc.getRegistrySummary('203.0.113.51');
+    assert.equal(summary.hostEgress.ip, '34.34.xx.xx');
+
+    // Non-destructive IP lifecycle test with a real VM + user file on disk
+    const rec1 = await svc.registerAndVerifyImportedIp({ ipAddress: '198.51.100.81', port: 8080, countryCode: 'US' });
+    const rec2 = await svc.registerAndVerifyImportedIp({ ipAddress: '198.51.100.82', port: 8080, countryCode: 'SG' });
+
+    const assigned1 = await svc.allocateIpForVm({
+      vmId: 'vm-lifecycle-ip',
+      userId: 'u-life',
+      clientPublicIp: '203.0.113.52',
+      request: { mode: 'select_available', ipRecordId: rec1.record.id },
+    });
+    assert.equal(assigned1.assignedPublicIp, '198.51.100.81');
+
+    // Change IP from rec1 -> rec2
+    const changed = await svc.changeVmIp({
+      vmId: 'vm-lifecycle-ip',
+      userId: 'u-life',
+      clientPublicIp: '203.0.113.52',
+      currentAssignment: assigned1,
+      request: { mode: 'select_available', ipRecordId: rec2.record.id },
+    });
+    assert.equal(changed.assignment.assignedPublicIp, '198.51.100.82');
+    assert.equal(svc.getRecordById(rec1.record.id)?.status, 'AVAILABLE');
+    assert.equal(svc.getRecordById(rec2.record.id)?.status, 'ASSIGNED');
+
+    // Edit IP with dead IP -> MUST reject and keep rec2 unchanged (auto-rollback)
+    await assert.rejects(
+      () =>
+        svc.editVmIp(
+          {
+            vmId: 'vm-lifecycle-ip',
+            ipAddress: '198.51.100.250', // unreachable in probe map
+            port: 8080,
+            protocol: 'http',
+          },
+          changed.assignment
+        ),
+      (err: unknown) => err instanceof IpPoolError && err.code === 'IP_EDIT_PROBE_FAILED_ROLLED_BACK'
+    );
+    assert.equal(svc.getRecordById(rec2.record.id)?.ipAddress, '198.51.100.82');
+
+    // Edit IP with reachable IP 198.51.100.83 -> updates record in place
+    const edited = await svc.editVmIp(
+      {
+        vmId: 'vm-lifecycle-ip',
+        ipAddress: '198.51.100.83',
+        port: 8080,
+        protocol: 'http',
+        countryCode: 'DE',
+      },
+      changed.assignment
+    );
+    assert.equal(edited.assignment.assignedPublicIp, '198.51.100.83');
+
+    // Detach IP requires confirm=true
+    await assert.rejects(
+      () =>
+        svc.detachVmIp({
+          vmId: 'vm-lifecycle-ip',
+          clientPublicIp: '203.0.113.52',
+          currentAssignment: edited.assignment,
+          confirm: false,
+        }),
+      (err: unknown) => err instanceof IpPoolError && err.code === 'CONFIRMATION_REQUIRED'
+    );
+
+    const detached = await svc.detachVmIp({
+      vmId: 'vm-lifecycle-ip',
+      clientPublicIp: '203.0.113.52',
+      currentAssignment: edited.assignment,
+      confirm: true,
+    });
+    assert.equal(detached.assignment.dedicatedIpAssigned, false);
+    assert.equal(detached.assignment.assignedPublicIp, null);
+    assert.equal(detached.assignment.status, 'UNASSIGNED');
+    assert.equal(svc.getRecordById(rec2.record.id)?.status, 'AVAILABLE');
+
+    // Verify VmManager non-destructive helpers keep VM home file intact
+    const statePath = path.resolve(process.cwd(), 'data', 'vm-state.json');
+    const hadState = fs.existsSync(statePath);
+    const origState = hadState ? fs.readFileSync(statePath, 'utf8') : null;
+    const mgr = new VmManager();
+    const vmId = `vm-file-keep-${Date.now().toString(36)}`;
+    const vmHome = path.resolve(process.cwd(), 'data', 'homes', vmId);
+    try {
+      await mgr.createVm({
+        id: vmId,
+        name: 'Keep Files VM',
+        osId: 'debian-12',
+        ownerIp: '198.51.100.222',
+        networkIpConfig: { mode: 'private_only' },
+      });
+      fs.mkdirSync(vmHome, { recursive: true });
+      fs.writeFileSync(path.join(vmHome, 'note.txt'), 'IMPORTANT_USER_DATA_KEEP', 'utf8');
+
+      // Detach requires confirm=true and preserves note.txt
+      await mgr.detachVmIpNonDestructive(vmId, '198.51.100.222', true);
+      assert.equal(fs.readFileSync(path.join(vmHome, 'note.txt'), 'utf8'), 'IMPORTANT_USER_DATA_KEEP');
+
+      // Rollback restores previous assignment and preserves note.txt
+      await mgr.rollbackVmIp(vmId, '198.51.100.222');
+      assert.equal(fs.readFileSync(path.join(vmHome, 'note.txt'), 'utf8'), 'IMPORTANT_USER_DATA_KEEP');
+    } finally {
+      await mgr.deleteVm(vmId).catch(() => {});
+      fs.rmSync(vmHome, { recursive: true, force: true });
+      if (hadState && origState !== null) {
+        fs.writeFileSync(statePath, origState, { encoding: 'utf8', mode: 0o600 });
+      }
     }
   });
 });

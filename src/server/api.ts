@@ -22,6 +22,16 @@ import {
   normalizeAndApplyNetworkDefaults,
 } from './ipPoolService';
 import { vmProxyBridgeManager } from './vmProxyBridge';
+import { maskIpAddress } from '../utils/ipMask';
+
+function sanitizeDisplayIp(ip: string): string {
+  const clean = (ip || '').trim() || '127.0.0.1';
+  const sensitive = serverLogger.getSensitiveHostIps();
+  if (sensitive.some((s) => s.toLowerCase() === clean.toLowerCase())) {
+    return maskIpAddress(clean);
+  }
+  return clean;
+}
 
 const upload = multer({
   dest: '/tmp/uploads/',
@@ -148,13 +158,15 @@ function resolveScopedVmId(
  */
 apiRouter.get('/connection', async (req: Request, res: Response) => {
   const clientIp = extractClientIp(req);
-  const ipQuota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
+  const safeClientIp = sanitizeDisplayIp(clientIp);
+  const rawQuota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
+  const ipQuota = { ...rawQuota, clientIp: safeClientIp };
   const info = vmManager.getPublicConnectionInfo(clientIp, req.get('host'));
   if (!info) {
     return res.json({
       success: true,
       hasMachine: false,
-      clientIp,
+      clientIp: safeClientIp,
       ipQuota,
       ipAddress: '',
       port: 3389,
@@ -162,14 +174,14 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
       password: '',
       status: 'Unallocated',
       novncUrl: '/novnc.html',
-      networkNotice: `IP ${clientIp} hiện chưa có máy ảo riêng (0/1). Hãy khởi tạo máy ảo riêng cho IP này.`,
+      networkNotice: `IP ${safeClientIp} hiện chưa có máy ảo riêng (0/1). Hãy khởi tạo máy ảo riêng hoặc cấu hình IP riêng trước khi tạo VM.`,
     });
   }
 
   return res.json({
     success: true,
     hasMachine: true,
-    clientIp,
+    clientIp: safeClientIp,
     ipAddress: info.ipAddress,
     realEgressIp: info.realEgressIp,
     ingressHost: info.ingressHost,
@@ -200,6 +212,7 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
     failureReason: info.failureReason,
     statusMessage: info.statusMessage,
     networkAssignment: info.networkAssignment || null,
+    hasNetworkBackup: Boolean(info.hasNetworkBackup),
     networkNotice: info.networkNotice,
   });
 });
@@ -220,8 +233,9 @@ apiRouter.get('/network/ip-pool', async (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      clientIp,
+      clientIp: summary.clientIp,
       availableIps,
+      allRecords: summary.allRecords,
       countries: summary.countries,
       providers: summary.providers,
       stats: summary.stats,
@@ -229,7 +243,7 @@ apiRouter.get('/network/ip-pool', async (req: Request, res: Response) => {
       defaults: summary.defaults,
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
     return res.status(500).json({ success: false, error: msg });
   }
 });
@@ -322,12 +336,33 @@ apiRouter.post('/network/use-my-ip/check', async (req: Request, res: Response) =
 });
 
 /**
+ * Delete a pool IP record (only when not currently assigned/reserved to an active VM)
+ */
+apiRouter.delete('/network/ip-pool/:recordId', async (req: Request, res: Response) => {
+  try {
+    const result = await ipPoolService.deletePoolRecord(req.params.recordId);
+    return res.json({ success: true, ...result });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+        ...(err.details ? { details: err.details } : {}),
+      });
+    }
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
  * Per-IP single-machine quota check (1 active VM per client IP until deleted)
  */
 apiRouter.get('/ip-quota', (req: Request, res: Response) => {
   const clientIp = extractClientIp(req);
   const quota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
-  return res.json({ success: true, ...quota });
+  return res.json({ success: true, ...quota, clientIp: sanitizeDisplayIp(quota.clientIp) });
 });
 
 /**
@@ -553,8 +588,8 @@ apiRouter.post('/terminal/exec', async (req: Request, res: Response) => {
     serverLogger.info('WebTerminal', `Executed: "${cmd.substring(0, 50)}" (${durationMs}ms, exit: ${err ? err.code || 1 : 0})`);
     return res.json({
       success: !err || err.code === 0,
-      stdout: stdout || '',
-      stderr: stderr || (err ? err.message : ''),
+      stdout: serverLogger.maskSensitiveText(stdout || ''),
+      stderr: serverLogger.maskSensitiveText(stderr || (err ? err.message : '')),
       exitCode: err ? (err.code || 1) : 0,
       durationMs,
     });
@@ -632,13 +667,14 @@ apiRouter.get('/rdp-download', (req: Request, res: Response) => {
  */
 apiRouter.get('/vms', (req: Request, res: Response) => {
   const clientIp = extractClientIp(req);
+  const safeClientIp = sanitizeDisplayIp(clientIp);
   const vms = vmManager
     .getAllVms()
     .filter((vm) => isVmOwnedByIp(vm, clientIp))
     .map((vm) =>
       vm.isPolicyManaged || vm.isApiManaged ? sanitizePublicRecord(vm as unknown as Record<string, unknown>) : vm
     );
-  return res.json({ success: true, clientIp, vms });
+  return res.json({ success: true, clientIp: safeClientIp, vms });
 });
 
 apiRouter.post('/vms', async (req: Request, res: Response) => {
@@ -748,13 +784,150 @@ apiRouter.post('/vms/:id/network/verify', async (req: Request, res: Response) =>
       ...result,
       privateIp: vm.networkAssignment?.privateIp || null,
       assignedPublicIp: vm.networkAssignment?.assignedPublicIp || null,
-      hostEgressIp: vm.networkAssignment?.hostEgressIp || null,
-      clientPublicIp: vm.networkAssignment?.clientPublicIp || extractClientIp(req),
+      hostEgressIp: result.hostEgressMasked || vm.networkAssignment?.hostEgressMasked || vm.networkAssignment?.hostEgressIp || null,
+      clientPublicIp: vm.networkAssignment?.clientPublicIp || sanitizeDisplayIp(extractClientIp(req)),
       assignment: vm.networkAssignment || null,
+      hasNetworkBackup: Boolean(vm.networkBackup),
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
     return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Non-Destructive Change IP for an existing VM (preserves disk, files, Wine prefix, and vmId)
+ */
+apiRouter.post('/vms/:id/network/change', async (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const clientIp = extractClientIp(req);
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await vmManager.changeVmIpNonDestructive(vm.id, clientIp, body);
+    return res.json({
+      success: true,
+      vm: result.vm,
+      assignment: result.assignment,
+      previousPublicIp: result.previousPublicIp,
+      rollbackAvailable: result.rollbackAvailable,
+      message: result.assignment.assignedPublicIp
+        ? `Đã đổi IP riêng sang ${result.assignment.assignedPublicIp} mà vẫn giữ nguyên toàn bộ dữ liệu VM.`
+        : `Đã chuyển VM sang Private Subnet cô lập (${result.assignment.privateIp}) và giữ nguyên toàn bộ dữ liệu VM.`,
+    });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+        ...(err.details ? { details: err.details } : {}),
+      });
+    }
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
+    return res.status(409).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Non-Destructive Edit IP details for an existing VM (with connectivity check + auto-rollback on failure)
+ */
+apiRouter.patch('/vms/:id/network', async (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await vmManager.editVmIpNonDestructive(vm.id, {
+      ipAddress: typeof body.ipAddress === 'string' ? body.ipAddress : undefined,
+      port: body.port !== undefined && body.port !== '' ? Number(body.port) : body.port === null ? null : undefined,
+      protocol: typeof body.protocol === 'string' ? body.protocol : undefined,
+      countryCode: typeof body.countryCode === 'string' ? body.countryCode : undefined,
+      region: typeof body.region === 'string' ? body.region : undefined,
+      provider: typeof body.provider === 'string' ? body.provider : undefined,
+      username: typeof body.username === 'string' ? body.username : undefined,
+      password: typeof body.password === 'string' ? body.password : undefined,
+      token: typeof body.token === 'string' ? body.token : undefined,
+      notes: typeof body.notes === 'string' ? body.notes : undefined,
+      keepExistingCredentials: typeof body.keepExistingCredentials === 'boolean' ? body.keepExistingCredentials : true,
+    });
+    return res.json({
+      success: true,
+      vm: result.vm,
+      assignment: result.assignment,
+      rollbackAvailable: result.rollbackAvailable,
+      message: `Đã cập nhật và xác thực IP ${result.assignment.assignedPublicIp || result.assignment.privateIp} (dữ liệu VM được bảo toàn 100%).`,
+    });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+        ...(err.details ? { details: err.details } : {}),
+      });
+    }
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
+    return res.status(409).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Non-Destructive Delete / Release Dedicated IP from VM (requires confirm=true, preserves VM disk & files)
+ */
+apiRouter.delete('/vms/:id/network', async (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const clientIp = extractClientIp(req);
+  const confirm = req.body?.confirm === true || req.query?.confirm === 'true';
+  try {
+    const result = await vmManager.detachVmIpNonDestructive(vm.id, clientIp, confirm);
+    return res.json({
+      success: true,
+      vm: result.vm,
+      assignment: result.assignment,
+      releasedIp: result.releasedIp,
+      rollbackAvailable: result.rollbackAvailable,
+      message: `Đã gỡ IP (${result.releasedIp || 'none'}) khỏi VM. Máy ảo và toàn bộ tệp dữ liệu vẫn được giữ nguyên.`,
+    });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+        ...(err.details ? { details: err.details } : {}),
+      });
+    }
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
+    return res.status(409).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Rollback VM IP to previous working backup without affecting VM files
+ */
+apiRouter.post('/vms/:id/network/rollback', async (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+  const clientIp = extractClientIp(req);
+  try {
+    const result = await vmManager.rollbackVmIp(vm.id, clientIp);
+    return res.json({
+      success: true,
+      vm: result.vm,
+      assignment: result.assignment,
+      message: `Đã khôi phục cấu hình IP trước đó (${result.assignment.assignedPublicIp || result.assignment.privateIp}).`,
+    });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+      });
+    }
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
+    return res.status(409).json({ success: false, error: msg });
   }
 });
 
