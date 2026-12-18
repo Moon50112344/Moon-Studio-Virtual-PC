@@ -84,6 +84,35 @@ interface ConnectionInfo {
   networkNotice?: string;
   failureReason?: string;
   statusMessage?: string;
+  networkAssignment?: {
+    ipRecordId: string | null;
+    selectionMode: string;
+    dedicatedIpAssigned: boolean;
+    assignedIp: string;
+    assignedPublicIp: string | null;
+    assignedPort: number | null;
+    protocol: string;
+    countryCode: string;
+    countryName: string;
+    region: string;
+    provider: string;
+    ipType: string;
+    routingCapability: string;
+    status: string;
+    privateIp: string;
+    privateSubnetCidr: string;
+    hostEgressIp: string | null;
+    clientPublicIp: string;
+    outboundVerifiedIp: string | null;
+    outboundVerifiedCountry: string | null;
+    outboundMatchesAssigned: boolean;
+    bridgePort: number | null;
+    assignedAt: string;
+    expiresAt: string | null;
+    lastVerifiedAt: string | null;
+    routingNotice: string;
+    appliedDefaults: string[];
+  } | null;
 }
 
 interface VmItem {
@@ -117,6 +146,8 @@ export default function App() {
   const [reloadSuccessMsg, setReloadSuccessMsg] = useState<string | null>(null);
   const [reloadNoticeMsg, setReloadNoticeMsg] = useState<string | null>(null);
   const [reloadErrorMsg, setReloadErrorMsg] = useState<string | null>(null);
+  const [verifyingOutbound, setVerifyingOutbound] = useState<boolean>(false);
+  const [outboundVerifyMsg, setOutboundVerifyMsg] = useState<string | null>(null);
 
   // Fetch supported OS catalog
   const fetchOsList = async () => {
@@ -196,6 +227,7 @@ export default function App() {
           networkNotice: json.networkNotice,
           failureReason: json.failureReason,
           statusMessage: json.statusMessage,
+          networkAssignment: json.networkAssignment || null,
         });
         if (json.osId) {
           setSelectedOsFilter(json.osId);
@@ -356,6 +388,30 @@ export default function App() {
       setReloadErrorMsg(`Lỗi đổi IP: ${msg}`);
     } finally {
       setIsReloadingIp(false);
+    }
+  };
+
+  const handleVerifyVmOutboundIp = async () => {
+    if (!data?.vmId) return;
+    setVerifyingOutbound(true);
+    setOutboundVerifyMsg(null);
+    try {
+      const res = await fetch(`/api/v1/vms/${encodeURIComponent(data.vmId)}/network/verify`, {
+        method: 'POST',
+      });
+      const json = await res.json().catch(() => ({}));
+      if (json?.outboundIp) {
+        setOutboundVerifyMsg(
+          `Outbound IP thật: ${json.outboundIp} (${json.countryCode || '--'}${json.region ? ` · ${json.region}` : ''}) · ${json.latencyMs}ms${json.viaBridgePort ? ` · Bridge :${json.viaBridgePort}` : ''}`
+        );
+        await fetchConnection();
+      } else {
+        setOutboundVerifyMsg(json?.error || 'Không thể xác thực Outbound IP lúc này.');
+      }
+    } catch (err: unknown) {
+      setOutboundVerifyMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifyingOutbound(false);
     }
   };
 
@@ -734,7 +790,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                   <input
                     id="field-endpoint"
                     type="text"
@@ -744,7 +800,7 @@ export default function App() {
                         ? 'Stopped (Nhấn Bật máy để cấp phát IP:Port)'
                         : `${data.ipAddress}:${data.port || 3389}`
                     }
-                    className="flex-1 bg-[#070b14] border border-[#2f8bff]/50 rounded-lg px-4 py-3 text-base sm:text-lg font-mono font-bold text-[#42d6a0] tracking-wider focus:outline-none focus:border-[#42d6a0]"
+                    className="w-full sm:w-auto sm:flex-1 min-w-0 bg-[#070b14] border border-[#2f8bff]/50 rounded-lg px-4 py-3 text-base sm:text-lg font-mono font-bold text-[#42d6a0] tracking-wider focus:outline-none focus:border-[#42d6a0]"
                   />
                   <button
                     type="button"
@@ -774,7 +830,7 @@ export default function App() {
                     className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-lg bg-[#070b14] hover:bg-[#1e2a44] text-[#42d6a0] hover:text-white border border-[#42d6a0]/40 font-semibold text-xs transition-colors shadow-md shadow-[#42d6a0]/10 shrink-0 cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-4 h-4 text-[#42d6a0] ${isReloadingIp ? 'animate-spin' : ''}`} />
-                    <span>{isReloadingIp ? 'Đang cấp IP mới...' : 'Tải lại IP (Reload IP)'}</span>
+                    <span>{isReloadingIp ? 'Đang đổi IP...' : 'Tải lại IP (Reload IP)'}</span>
                   </button>
                 </div>
 
@@ -925,6 +981,90 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {/* Dedicated Per-VM IP & Outbound Verification Breakdown */}
+              {data.networkAssignment && (
+                <div className="p-3.5 rounded-xl bg-[#070b14] border border-[#1e2a44] space-y-3" data-testid="vm-dedicated-ip-panel">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Globe className="w-4 h-4 text-[#42d6a0]" />
+                      <span className="text-xs font-bold uppercase tracking-wider text-white">
+                        Dedicated VM Network &amp; Outbound Verification
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                          data.networkAssignment.dedicatedIpAssigned
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                        }`}
+                      >
+                        {data.networkAssignment.dedicatedIpAssigned ? data.networkAssignment.status : 'PRIVATE NAT FALLBACK'}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={verifyingOutbound}
+                      onClick={() => void handleVerifyVmOutboundIp()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${verifyingOutbound ? 'animate-spin' : ''}`} />
+                      <span>{verifyingOutbound ? 'Đang kiểm tra Outbound IP...' : 'Kiểm tra Outbound IP thật'}</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px] font-mono">
+                    <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
+                      <div className="text-[#8a99ad] text-[10px]">ASSIGNED / GATEWAY IP</div>
+                      <div className="text-white font-bold mt-0.5">
+                        {data.networkAssignment.assignedPublicIp
+                          ? `${data.networkAssignment.assignedPublicIp}${data.networkAssignment.assignedPort ? `:${data.networkAssignment.assignedPort}` : ''}`
+                          : data.networkAssignment.privateIp}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
+                      <div className="text-[#8a99ad] text-[10px]">REAL OUTBOUND IP</div>
+                      <div className="text-[#42d6a0] font-bold mt-0.5">
+                        {data.networkAssignment.outboundVerifiedIp || data.networkAssignment.hostEgressIp || 'Pending'}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
+                      <div className="text-[#8a99ad] text-[10px]">VM PRIVATE SUBNET IP</div>
+                      <div className="text-[#2f8bff] font-bold mt-0.5">
+                        {data.networkAssignment.privateIp} ({data.networkAssignment.privateSubnetCidr})
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#0a101d] border border-[#1e2a44]">
+                      <div className="text-[#8a99ad] text-[10px]">COUNTRY / PROVIDER</div>
+                      <div className="text-white font-semibold mt-0.5 truncate" title={`${data.networkAssignment.countryCode} · ${data.networkAssignment.provider}`}>
+                        {data.networkAssignment.countryCode} · {data.networkAssignment.provider}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8a99ad]">
+                    <span>
+                      Mode: <strong className="text-white font-mono">{data.networkAssignment.selectionMode}</strong>
+                      {' · '}Protocol: <strong className="text-white font-mono">{data.networkAssignment.protocol}</strong>
+                      {' · '}Client IP: <strong className="text-white font-mono">{data.networkAssignment.clientPublicIp}</strong>
+                      {data.networkAssignment.bridgePort ? (
+                        <> · Proxy Bridge: <strong className="text-[#42d6a0] font-mono">127.0.0.1:{data.networkAssignment.bridgePort}</strong></>
+                      ) : null}
+                    </span>
+                    {data.networkAssignment.expiresAt && (
+                      <span className="font-mono text-amber-300">
+                        Hết hạn: {new Date(data.networkAssignment.expiresAt).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+
+                  {outboundVerifyMsg && (
+                    <div className="p-2.5 rounded-lg bg-[#42d6a0]/10 border border-[#42d6a0]/35 text-[#42d6a0] text-[11px] font-mono">
+                      {outboundVerifyMsg}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* 3 Detailed Connection Fields: IP ONLY, USERNAME, PASSWORD */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

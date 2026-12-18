@@ -11,6 +11,8 @@ import {
   resolveWineExecutionConfig,
   resolveWinePrefixForVm,
 } from './wineRuntime';
+import { ipPoolService } from './ipPoolService';
+import { vmProxyBridgeManager } from './vmProxyBridge';
 
 export interface VncDesktopStatus {
   available: boolean;
@@ -69,6 +71,22 @@ export class VncDesktopService {
 
   public getVncSlot(vmId: string): VncDesktopSlot | undefined {
     return this.slots.get(vmId);
+  }
+
+  public syncVmNetworkEnvFile(vmId: string, overrideHomeDir?: string): void {
+    try {
+      const homeDir = overrideHomeDir || this.getHomeDirForVm(vmId);
+      fs.mkdirSync(homeDir, { recursive: true });
+      const envFilePath = path.join(homeDir, '.moon-net.env');
+      const content = ipPoolService.getGuestProxyEnvFileContent(vmId);
+      if (content) {
+        fs.writeFileSync(envFilePath, content, { encoding: 'utf8', mode: 0o600 });
+      } else if (fs.existsSync(envFilePath)) {
+        fs.unlinkSync(envFilePath);
+      }
+    } catch {
+      // non-fatal
+    }
   }
 
   public async isPortOpen(port = DEFAULT_VNC_PORT, host = '127.0.0.1', timeoutMs = 400): Promise<boolean> {
@@ -166,7 +184,7 @@ export class VncDesktopService {
     const needsChromium =
       fs.existsSync('/usr/bin/chromium') &&
       (!fs.existsSync(chromiumWrapperPath) ||
-        !fs.readFileSync(chromiumWrapperPath, 'utf8').includes('MOON_CHROMIUM_V2') ||
+        !fs.readFileSync(chromiumWrapperPath, 'utf8').includes('MOON_CHROMIUM_V3') ||
         sysChromiumNeedsPatch);
     const wineLauncherPath = '/usr/local/bin/wine-launcher';
     const hasAnyWine =
@@ -180,7 +198,7 @@ export class VncDesktopService {
     const moonTermPath = '/usr/local/bin/moon-terminal';
     const moonTermNeedsUpdate =
       !fs.existsSync(moonTermPath) ||
-      !fs.readFileSync(moonTermPath, 'utf8').includes('exec /usr/bin/xfce4-terminal');
+      !fs.readFileSync(moonTermPath, 'utf8').includes('MOON_TERMINAL_V2');
     const needsTerm =
       moonTermNeedsUpdate ||
       !fs.existsSync('/usr/share/xfce4/helpers/moon-terminal.desktop') ||
@@ -191,7 +209,11 @@ export class VncDesktopService {
       fs.writeFileSync(
         moonTermPath,
         `#!/bin/sh
+# MOON_TERMINAL_V2: Preserve per-VM proxy routing env when dedicated IP bridge is active
 unset SESSION_MANAGER
+if [ -f "$HOME/.moon-net.env" ]; then
+  . "$HOME/.moon-net.env"
+fi
 if [ -x /usr/bin/xfce4-terminal ]; then
   exec /usr/bin/xfce4-terminal --disable-server "$@"
 fi
@@ -236,7 +258,10 @@ X-XFCE-CommandsWithParameter=/usr/local/bin/moon-terminal -x %s;
         fs.writeFileSync(
           wrapperPath,
           `#!/bin/sh
-# MOON_CHROMIUM_V2: Auto-discover per-VM PulseAudio socket so browser tabs always output audio
+# MOON_CHROMIUM_V3: Auto-discover per-VM PulseAudio socket & per-VM dedicated IP bridge proxy
+if [ -f "$HOME/.moon-net.env" ]; then
+  . "$HOME/.moon-net.env"
+fi
 if [ -z "$PULSE_SERVER" ]; then
   if [ -n "$XDG_RUNTIME_DIR" ] && [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
     export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
@@ -255,7 +280,11 @@ EXTRA_AUDIO=""
 if [ -z "$PULSE_SERVER" ]; then
   EXTRA_AUDIO="--alsa-output-device=default"
 fi
-exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --test-type $EXTRA_AUDIO "$@"
+EXTRA_PROXY=""
+if [ -n "$MOON_VM_PROXY_URL" ]; then
+  EXTRA_PROXY="--proxy-server=$MOON_VM_PROXY_URL"
+fi
+exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --no-first-run --test-type $EXTRA_AUDIO $EXTRA_PROXY "$@"
 `,
           { mode: 0o755 }
         );
@@ -1587,10 +1616,13 @@ ${allWorkspacesXml}
         fs.mkdirSync(winePrefix, { recursive: true });
       } catch {}
       vmAudioService.ensureXdgPulseSymlink(slot.vmId, audioEnv.PULSE_RUNTIME_PATH);
+      this.syncVmNetworkEnvFile(slot.vmId, slot.homeDir);
+      const vmProxyEnv = vmProxyBridgeManager.getBridgeEnv(slot.vmId);
       const env: NodeJS.ProcessEnv = buildWineEnvVars(
         {
           ...process.env,
           ...audioEnv,
+          ...vmProxyEnv,
           DISPLAY: slot.display,
           HOME: slot.homeDir,
           USER: process.env.USER || 'root',

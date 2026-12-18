@@ -31,6 +31,11 @@ import {
 import { getOwnedVmForIp } from './ipQuota';
 import { vncDesktopService } from './vncService';
 import { vmAudioService } from './audioService';
+import {
+  ipPoolService,
+  NetworkIpRequestInput,
+  VmNetworkAssignment,
+} from './ipPoolService';
 
 export type VmExtendedStatus =
   | 'Queued'
@@ -89,6 +94,7 @@ export interface VmRecord {
   hardwareProfile?: Record<string, string>;
   mediaSourceType?: 'iso' | 'installed_disk' | 'native_host';
   ownerIp?: string;
+  networkAssignment?: VmNetworkAssignment;
 }
 
 export interface VmShareSession {
@@ -318,8 +324,9 @@ export class VmManager {
   public async initialize(): Promise<void> {
     serverLogger.info('Server', 'Initializing Moon Studio Cloud VPS hypervisor and guest services...');
 
-    // Probe Host Infrastructure
+    // Probe Host Infrastructure & Dedicated IP Pool
     probeHostInfrastructure();
+    await ipPoolService.initialize();
 
     let vm = this.vms.get(this.primaryVmId);
     if (!vm) {
@@ -336,6 +343,24 @@ export class VmManager {
       });
     } else {
       serverLogger.info('VMManager', `Loaded existing VM: ${vm.id} (${vm.osId} - ${vm.status})`);
+      for (const existingVm of this.vms.values()) {
+        if (!existingVm.networkAssignment) {
+          try {
+            existingVm.networkAssignment = await ipPoolService.allocateIpForVm({
+              vmId: existingVm.id,
+              userId: existingVm.ownerIp || '127.0.0.1',
+              clientPublicIp: existingVm.ownerIp || '127.0.0.1',
+            });
+          } catch {
+            // keep safe startup if pool has no extra dedicated public IPs
+          }
+        }
+        if (existingVm.networkAssignment && existingVm.status !== 'Stopped' && existingVm.status !== 'Failed') {
+          await ipPoolService.ensureBridgeForAssignedVm(existingVm.id, existingVm.networkAssignment);
+          vncDesktopService.syncVmNetworkEnvFile(existingVm.id);
+        }
+      }
+      this.saveState();
       if (vm.osId === 'debian-12') {
         const isProtected = vm.password === '[VAULT_PROTECTED]' || vm.password === '[POLICY_MANAGED]';
         const effectivePwd = vm.isPolicyManaged ? getDefaultProvisioningPassword() : vm.password;
@@ -507,6 +532,7 @@ export class VmManager {
     diskGb?: number;
     username?: string;
     ownerIp?: string;
+    networkIpConfig?: NetworkIpRequestInput | null;
     useDefaultCredentialPolicy?: boolean;
     generateUniqueCredentials?: boolean;
     onProvisioned?: (vm: VmRecord, actualPassword: string) => void;
@@ -528,6 +554,14 @@ export class VmManager {
       ? `moon_${vmId.replace(/[^a-z0-9]/gi, '').slice(-8).toLowerCase()}`
       : osDef.defaultUsername;
     const username = options.username || defaultUsername;
+
+    const ownerUser = options.ownerIp || '127.0.0.1';
+    const networkAssignment = await ipPoolService.allocateIpForVm({
+      vmId,
+      userId: ownerUser,
+      clientPublicIp: ownerUser,
+      request: options.networkIpConfig,
+    });
 
     const actualPassword = isPolicyManaged
       ? getDefaultProvisioningPassword()
@@ -568,11 +602,18 @@ export class VmManager {
 
     serverLogger.info(
       'VMManager',
-      `Queued creation for new VM: ${name} [${options.osId}] (RAM: ${memoryMb}MB, Cores: ${cores}, Disk: ${diskGb}GB, LocalPort: ${localPort})`,
+      `Queued creation for new VM: ${name} [${options.osId}] (RAM: ${memoryMb}MB, Cores: ${cores}, Disk: ${diskGb}GB, LocalPort: ${localPort}, PrivateIP: ${networkAssignment.privateIp}, OutboundIP: ${networkAssignment.outboundVerifiedIp || networkAssignment.hostEgressIp || 'pending'})`,
       vmId
     );
 
-    const realIp = this.cachedEgressIp || '127.0.0.1';
+    const realIp =
+      networkAssignment.assignedPublicIp ||
+      networkAssignment.hostEgressIp ||
+      this.cachedEgressIp ||
+      '127.0.0.1';
+    if (networkAssignment.hostEgressIp) {
+      this.cachedEgressIp = networkAssignment.hostEgressIp;
+    }
     const now = new Date().toISOString();
     const record: VmRecord = {
       id: vmId,
@@ -596,6 +637,7 @@ export class VmManager {
         guestPort: 3389,
         natForwarding: true,
       },
+      networkAssignment,
       status: 'Queued',
       lifecycleState: 'PENDING',
       lifecycleLabel: 'PENDING',
@@ -611,6 +653,7 @@ export class VmManager {
       ownerIp: options.ownerIp,
     };
 
+    vncDesktopService.syncVmNetworkEnvFile(vmId);
     this.vms.set(vmId, record);
     this.saveState();
 
@@ -966,8 +1009,8 @@ export class VmManager {
         tunnel.publicHost
       );
       const assignedPort = hasPublicTunnel ? tunnel.publicPort! : vm.localPort;
-      let fallbackHost = vm.ipAddress;
-      if (!hasPublicTunnel) {
+      let fallbackHost = vm.networkAssignment?.assignedPublicIp || vm.ipAddress;
+      if (!hasPublicTunnel && !vm.networkAssignment?.assignedPublicIp) {
         const liveEgress = await this.resolveRealEgressIp();
         if (liveEgress) {
           fallbackHost = liveEgress;
@@ -1170,6 +1213,10 @@ export class VmManager {
       this.syncVmLifecycle(vm, 'BOOTING');
       vm.statusMessage = `Đang khởi động máy ảo ${vm.osName}...`;
       vm.updatedAt = new Date().toISOString();
+      if (vm.networkAssignment) {
+        await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+        vncDesktopService.syncVmNetworkEnvFile(vm.id);
+      }
       this.saveState();
 
       if (vm.osId === 'debian-12') {
@@ -1311,9 +1358,11 @@ export class VmManager {
       if (!vm) return false;
 
       serverLogger.info('VMManager', `Sending ACPI shutdown to VM ${vmId} (${vm.osId})...`, vmId);
+      ipPoolService.stopBridgeForVm(vmId);
+      vncDesktopService.syncVmNetworkEnvFile(vmId);
       vm.status = 'Stopped';
       this.syncVmLifecycle(vm, 'STOPPED');
-      vm.statusMessage = 'Máy ảo đã tắt có kiểm soát qua ACPI.';
+      vm.statusMessage = 'Máy ảo đã tắt có kiểm soát qua ACPI (Dedicated IP vẫn được giữ).';
       vm.updatedAt = new Date().toISOString();
       this.saveState();
       await hypervisor.gracefulShutdown(vmId);
@@ -1333,6 +1382,10 @@ export class VmManager {
 
       const isWindows = vm.osId === 'windows-10' || vm.osId === 'windows-7';
       serverLogger.info('VMManager', `Restarting VM ${vmId} (${vm.osId})...`, vmId);
+      if (vm.networkAssignment) {
+        await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+        vncDesktopService.syncVmNetworkEnvFile(vm.id);
+      }
       vm.status = 'Booting';
       vm.statusMessage = 'Đang khởi động lại máy ảo...';
       this.saveState();
@@ -1446,6 +1499,8 @@ export class VmManager {
     if (!vm) return false;
 
     serverLogger.warn('VMManager', `Force stopping VM ${vmId} (SIGKILL)...`, vmId);
+    ipPoolService.stopBridgeForVm(vmId);
+    vncDesktopService.syncVmNetworkEnvFile(vmId);
     await hypervisor.forceStop(vmId);
     vm.status = 'Stopped';
     this.syncVmLifecycle(vm, 'STOPPED');
@@ -1477,6 +1532,7 @@ export class VmManager {
       vncDesktopService.stopVncDesktopForVm(vmId);
       vmAudioService.stopVmAudio(vmId);
       tunnelManager.stop(vmId);
+      await ipPoolService.releaseVmIp(vmId);
       networkManager.releasePort(vm.localPort, vmId);
       this.runtimePasswords.delete(vmId);
       this.provisioningCallbacks.delete(vmId);
@@ -1850,6 +1906,7 @@ export class VmManager {
     failureReason?: string;
     statusMessage?: string;
     networkNotice: string;
+    networkAssignment?: VmNetworkAssignment | null;
   } | null {
     const vm = clientIp ? getOwnedVmForIp(this.getAllVms(), clientIp) : this.getPrimaryVm();
     if (!vm) return null;
@@ -1884,7 +1941,7 @@ export class VmManager {
 
     return {
       ipAddress: connectionHost,
-      realEgressIp: realIp,
+      realEgressIp: vm.networkAssignment?.outboundVerifiedIp || realIp,
       ingressHost,
       port,
       publicEndpoint: endpoint,
@@ -1910,6 +1967,7 @@ export class VmManager {
       securityWarning: vm.securityWarning,
       failureReason: vm.failureReason,
       statusMessage: vm.statusMessage,
+      networkAssignment: vm.networkAssignment || null,
       networkNotice: vm.status === 'Failed'
         ? `Máy ảo ${vm.osName} hiện không khả dụng: ${vm.failureReason || vm.statusMessage || 'Khởi tạo thất bại.'}`
         : vm.status === 'Stopped'
@@ -1918,7 +1976,8 @@ export class VmManager {
         ? `Máy ảo ${vm.osName} đang chạy trình cài đặt Windows thật trên QEMU (${lifecycleState}). Hãy dùng bảng điều khiển Framebuffer tương tác bên dưới để thao tác trực tiếp; cổng RDP (${endpoint}) sẽ mở khi cài đặt hoàn tất.`
         : isTunnelActive
         ? `Đã kích hoạt Public TCP Relay (${tunnel.providerId || 'bore.pub'}) qua ${endpoint}. Bạn có thể kết nối trực tiếp từ Windows App (mstsc) bằng địa chỉ này!`
-        : 'Lưu ý kết nối: Nhà cung cấp TCP Relay không khả dụng hoặc bị tường lửa chặn. Hệ thống đang dùng IP Egress thật làm dự phòng; hãy mở noVNC Web Console, dùng nút Đổi IP / Cổng hoặc Cloud Web Shell bên dưới.',
+        : vm.networkAssignment?.routingNotice ||
+          'Lưu ý kết nối: Nhà cung cấp TCP Relay không khả dụng hoặc bị tường lửa chặn. Hệ thống đang dùng IP Egress thật làm dự phòng; hãy mở noVNC Web Console, dùng nút Đổi IP / Cổng hoặc Cloud Web Shell bên dưới.',
     };
   }
 

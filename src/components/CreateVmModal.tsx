@@ -1,7 +1,67 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Plus, Cpu, HardDrive, Layers, AlertTriangle, ShieldCheck, RefreshCw, Download, Trash2, CheckCircle2 } from 'lucide-react';
+import {
+  X,
+  Plus,
+  Cpu,
+  HardDrive,
+  Layers,
+  AlertTriangle,
+  ShieldCheck,
+  RefreshCw,
+  Download,
+  Trash2,
+  CheckCircle2,
+  Globe,
+  Network,
+  Shuffle,
+  ListFilter,
+  UserCheck,
+  UploadCloud,
+  Lock,
+} from 'lucide-react';
 import { OsSelector } from './OsSelector';
 import { SupportedOsId, OsDefinition } from '../server/imageManager';
+
+type IpSelectionMode = 'random' | 'select_available' | 'use_my_ip' | 'import_my_ip';
+
+interface AvailableIpPoolItem {
+  id: string;
+  ipAddress: string;
+  port: number | null;
+  protocol: string;
+  countryCode: string;
+  countryName: string;
+  region: string;
+  provider: string;
+  ipType: string;
+  routingCapability: string;
+  status: string;
+  verifiedOutboundIp: string | null;
+  latencyMs: number | null;
+  hasAuth: boolean;
+}
+
+interface IpPoolSummaryResponse {
+  clientIp: string;
+  availableIps: AvailableIpPoolItem[];
+  countries: Array<{ code: string; name: string; availableCount: number; totalCount: number }>;
+  providers: string[];
+  stats: {
+    total: number;
+    available: number;
+    reserved: number;
+    assigned: number;
+    expired: number;
+    disabled: number;
+  };
+  hostEgress: {
+    ip: string | null;
+    countryCode: string | null;
+    countryName: string | null;
+    region: string | null;
+    org: string | null;
+  };
+}
 
 interface ImagePreflightItem {
   osId: SupportedOsId;
@@ -56,6 +116,35 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
   } | null>(null);
   const [deletingOwnedVm, setDeletingOwnedVm] = useState<boolean>(false);
 
+  // Network / Dedicated IP Configuration State (Strict Defaults Applied)
+  const [ipPoolSummary, setIpPoolSummary] = useState<IpPoolSummaryResponse | null>(null);
+  const [ipMode, setIpMode] = useState<IpSelectionMode>('random');
+  const [ipCountryCode, setIpCountryCode] = useState<string>('ANY');
+  const [selectedIpRecordId, setSelectedIpRecordId] = useState<string>('');
+  const [requireDedicatedIp, setRequireDedicatedIp] = useState<boolean>(false);
+  const [autoFallbackOnConflict, setAutoFallbackOnConflict] = useState<boolean>(true);
+  const [useMyIpPort, setUseMyIpPort] = useState<string>('');
+  const [useMyIpProtocol, setUseMyIpProtocol] = useState<'http' | 'socks5' | 'https'>('http');
+  const [useMyIpCheck, setUseMyIpCheck] = useState<{
+    clientPublicIp: string;
+    hostEgressIp: string | null;
+    canRouteOutboundViaClientIp: boolean;
+    explanation: string;
+  } | null>(null);
+  const [checkingUseMyIp, setCheckingUseMyIp] = useState<boolean>(false);
+
+  // Import My IP Fields
+  const [importIp, setImportIp] = useState<string>('');
+  const [importPort, setImportPort] = useState<string>('8080');
+  const [importProtocol, setImportProtocol] = useState<'http' | 'https' | 'socks5' | 'direct-routed'>('http');
+  const [importProvider, setImportProvider] = useState<string>('user-imported');
+  const [importCountry, setImportCountry] = useState<string>('');
+  const [importUsername, setImportUsername] = useState<string>('');
+  const [importPassword, setImportPassword] = useState<string>('');
+  const [importingIp, setImportingIp] = useState<boolean>(false);
+  const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
+  const [syncingPool, setSyncingPool] = useState<boolean>(false);
+
   const fetchIpQuota = useCallback(async () => {
     try {
       const res = await fetch('/api/v1/ip-quota');
@@ -68,6 +157,44 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
       // ignore
     }
   }, []);
+
+  const fetchIpPool = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/network/ip-pool');
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.success) {
+        setIpPoolSummary(json);
+        if (Array.isArray(json.availableIps) && json.availableIps.length > 0 && !selectedIpRecordId) {
+          setSelectedIpRecordId(json.availableIps[0].id);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [selectedIpRecordId]);
+
+  const checkUseMyIp = useCallback(async () => {
+    setCheckingUseMyIp(true);
+    try {
+      const portNum = useMyIpPort.trim() ? Number(useMyIpPort.trim()) : undefined;
+      const res = await fetch('/api/v1/network/use-my-ip/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(portNum ? { gatewayPort: portNum, protocol: useMyIpProtocol } : {}),
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (json?.success) {
+        setUseMyIpCheck(json);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setCheckingUseMyIp(false);
+    }
+  }, [useMyIpPort, useMyIpProtocol]);
 
   const fetchImages = useCallback(async () => {
     try {
@@ -107,9 +234,14 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
   useEffect(() => {
     if (!isOpen) return;
     applyOsDefaults(initialOs || 'debian-12');
+    setIpMode('random');
+    setIpCountryCode('ANY');
+    setImportResultMsg(null);
 
     fetchImages();
     void fetchIpQuota();
+    void fetchIpPool();
+    void checkUseMyIp();
     fetch('/api/v1/infra')
       .then((r) => (r.ok ? r.json() : null))
       .then((infraJson) => {
@@ -124,7 +256,7 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
         }
       })
       .catch(() => null);
-  }, [isOpen, initialOs, fetchImages, fetchIpQuota]);
+  }, [isOpen, initialOs, fetchImages, fetchIpQuota, fetchIpPool]);
 
   const selectedMedia = imageStatuses[selectedOs];
   const isDownloadingOrVerifying =
@@ -165,6 +297,60 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
   const isWindowsOs = selectedOs === 'windows-10' || selectedOs === 'windows-7';
   const isMediaBlocked = false;
 
+  const handleSyncIpPool = async () => {
+    setSyncingPool(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/v1/network/providers/sync', { method: 'POST' });
+      const json = await res.json().catch(() => ({}));
+      if (json?.success) {
+        await fetchIpPool();
+      } else if (json?.error) {
+        setError(json.error);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingPool(false);
+    }
+  };
+
+  const handleImportAndVerifyIp = async () => {
+    setImportingIp(true);
+    setError(null);
+    setImportResultMsg(null);
+    try {
+      const res = await fetch('/api/v1/network/ip-pool/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ipAddress: importIp.trim(),
+          port: importPort.trim() ? Number(importPort.trim()) : undefined,
+          protocol: importProtocol,
+          provider: importProvider.trim() || 'user-imported',
+          countryCode: importCountry.trim() || undefined,
+          username: importUsername.trim() || undefined,
+          password: importPassword || undefined,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Không thể xác thực IP đã nhập.');
+      }
+      setImportResultMsg(
+        `Đã xác thực & mã hóa (${json.record.ipAddress}${json.record.port ? `:${json.record.port}` : ''} · ${json.record.countryCode} · Outbound=${json.probe.outboundIp}). Đã sẵn sàng chọn!`
+      );
+      setSelectedIpRecordId(json.record.id);
+      setIpMode('select_available');
+      setImportPassword('');
+      await fetchIpPool();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingIp(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
@@ -172,6 +358,32 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
 
     const targetDef = osList.find((o) => o.id === selectedOs);
     const finalName = vmName.trim() || `Cloud VPS (${targetDef?.name || selectedOs})`;
+
+    const networkIpConfig: Record<string, unknown> = {
+      mode: ipMode,
+      countryCode: ipCountryCode || 'ANY',
+      requireDedicatedIp,
+      autoFallbackOnConflict: ipMode === 'select_available' ? autoFallbackOnConflict : true,
+    };
+
+    if (ipMode === 'select_available') {
+      networkIpConfig.ipRecordId = selectedIpRecordId;
+    } else if (ipMode === 'use_my_ip') {
+      if (useMyIpPort.trim()) {
+        networkIpConfig.useMyIpGatewayPort = Number(useMyIpPort.trim());
+        networkIpConfig.useMyIpProtocol = useMyIpProtocol;
+      }
+    } else if (ipMode === 'import_my_ip') {
+      networkIpConfig.importConfig = {
+        ipAddress: importIp.trim(),
+        port: importPort.trim() ? Number(importPort.trim()) : undefined,
+        protocol: importProtocol,
+        provider: importProvider.trim() || 'user-imported',
+        countryCode: importCountry.trim() || undefined,
+        username: importUsername.trim() || undefined,
+        password: importPassword || undefined,
+      };
+    }
 
     try {
       const res = await fetch('/api/v1/vms', {
@@ -183,6 +395,7 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
           cores,
           memoryMb,
           diskGb,
+          networkIpConfig,
         }),
       });
 
@@ -201,6 +414,7 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
             error: json.error,
           });
         }
+        await fetchIpPool();
         throw new Error(json.error || 'Không thể tạo máy ảo mới.');
       }
     } catch (err: unknown) {
@@ -257,14 +471,16 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
           <button
             type="button"
             onClick={onClose}
+            aria-label="Đóng cửa sổ tạo máy ảo"
             className="p-1.5 rounded-lg text-[#8a99ad] hover:text-white hover:bg-[#1e2a44] transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Modal Body */}
-        <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
+        {/* Modal Body + Pinned Footer */}
+        <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
+          <div className="p-6 overflow-y-auto flex-1 space-y-5">
           {ipQuota && (
             <div
               className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
@@ -537,8 +753,334 @@ export function CreateVmModal({ isOpen, onClose, osList, initialOs, onVmCreated 
             </div>
           </div>
 
+          {/* Network / Dedicated IP Configuration Section */}
+          <div className="p-4 rounded-xl bg-[#070b14] border border-[#1e2a44] space-y-3.5" data-testid="network-ip-config-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Network className="w-4 h-4 text-[#2f8bff]" />
+                <span className="text-xs font-bold uppercase tracking-wider text-white">
+                  Network / IP Configuration (IP riêng cho VM)
+                </span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#42d6a0]/15 text-[#42d6a0] border border-[#42d6a0]/30">
+                  {ipPoolSummary ? `${ipPoolSummary.stats.available}/${ipPoolSummary.stats.total} IP khả dụng` : 'Đang nạp pool'}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={syncingPool}
+                onClick={handleSyncIpPool}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#0d1424] hover:bg-[#1e2a44] text-[#8a99ad] hover:text-white border border-[#1e2a44] text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingPool ? 'animate-spin' : ''}`} />
+                <span>Đồng bộ IP Pool</span>
+              </button>
+            </div>
+
+            {/* 4 Selection Modes */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {(
+                [
+                  { id: 'random', label: 'Random IP', sub: 'Mặc định', icon: Shuffle },
+                  { id: 'select_available', label: 'Select Available', sub: 'Chọn từ Pool', icon: ListFilter },
+                  { id: 'use_my_ip', label: 'Use My IP', sub: 'IP của bạn', icon: UserCheck },
+                  { id: 'import_my_ip', label: 'Import My IP', sub: 'Proxy / Gateway', icon: UploadCloud },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = ipMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`ip-mode-${tab.id}`}
+                    onClick={() => {
+                      setIpMode(tab.id);
+                      setError(null);
+                      if (tab.id === 'use_my_ip') void checkUseMyIp();
+                    }}
+                    className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#2f8bff]/15 border-[#2f8bff] text-white'
+                        : 'bg-[#0d1424] border-[#1e2a44] text-[#8a99ad] hover:text-white hover:border-[#2a3b60]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-semibold">
+                      <Icon className={`w-3.5 h-3.5 ${active ? 'text-[#2f8bff]' : 'text-[#8a99ad]'}`} />
+                      <span>{tab.label}</span>
+                    </div>
+                    <div className="text-[10px] text-[#8a99ad] mt-0.5">{tab.sub}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Mode 1: Random IP */}
+            {ipMode === 'random' && (
+              <div className="space-y-2.5 text-xs bg-[#0d1424] p-3 rounded-lg border border-[#1e2a44]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-[#8a99ad] flex items-center gap-1">
+                      <Globe className="w-3 h-3" /> Quốc gia ưu tiên (Country)
+                    </label>
+                    <select
+                      value={ipCountryCode}
+                      onChange={(e) => setIpCountryCode(e.target.value)}
+                      className="w-full bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                    >
+                      <option value="ANY">ANY — Tự động theo IP khả dụng (Default)</option>
+                      {(ipPoolSummary?.countries || []).map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code} — {c.name} ({c.availableCount} khả dụng / {c.totalCount} tổng)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1.5 flex flex-col justify-end">
+                    <label className="inline-flex items-center gap-2 text-[11px] text-[#c7dcf7] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={requireDedicatedIp}
+                        onChange={(e) => setRequireDedicatedIp(e.target.checked)}
+                        className="rounded border-[#1e2a44] bg-[#070b14] accent-[#2f8bff]"
+                      />
+                      <span>Bắt buộc Public IP riêng (không fallback Private NAT)</span>
+                    </label>
+                    <div className="text-[10px] font-mono text-[#8a99ad]">
+                      Default: Mode=random · Country={ipCountryCode} · Host Egress={ipPoolSummary?.hostEgress?.ip || 'probing'} ({ipPoolSummary?.hostEgress?.countryCode || '--'})
+                    </div>
+                  </div>
+                </div>
+                {ipPoolSummary && ipPoolSummary.stats.available === 0 && (
+                  <p className="text-[11px] text-amber-300/90">
+                    Lưu ý: Pool Public IP riêng hiện đã được gán hết ({ipPoolSummary.stats.assigned}/{ipPoolSummary.stats.total}). VM mới sẽ tự động dùng Private Subnet riêng (10.200.x.2) + Host NAT Egress trừ khi bạn Import Proxy/IP hoặc bật Webshare/Hetzner API.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Mode 2: Select Available IP */}
+            {ipMode === 'select_available' && (
+              <div className="space-y-2.5 text-xs bg-[#0d1424] p-3 rounded-lg border border-[#1e2a44]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#c7dcf7]">
+                    Chỉ hiển thị các IP đang ở trạng thái AVAILABLE (không trùng lặp):
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[#8a99ad] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoFallbackOnConflict}
+                      onChange={(e) => setAutoFallbackOnConflict(e.target.checked)}
+                      className="rounded border-[#1e2a44] bg-[#070b14] accent-[#2f8bff]"
+                    />
+                    <span>Tự chọn IP khác nếu bị chiếm đồng thời</span>
+                  </label>
+                </div>
+
+                {!ipPoolSummary || ipPoolSummary.availableIps.length === 0 ? (
+                  <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px]">
+                    Hiện không còn IP ở trạng thái AVAILABLE trong pool. Hãy dùng tab <strong>Import My IP</strong> để thêm Proxy/Gateway mới hoặc quay về <strong>Random IP</strong> (Private NAT cô lập).
+                  </div>
+                ) : (
+                  <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
+                    {ipPoolSummary.availableIps.map((rec) => {
+                      const picked = selectedIpRecordId === rec.id;
+                      return (
+                        <button
+                          key={rec.id}
+                          type="button"
+                          onClick={() => setSelectedIpRecordId(rec.id)}
+                          className={`w-full p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                            picked
+                              ? 'bg-[#2f8bff]/15 border-[#2f8bff] text-white'
+                              : 'bg-[#070b14] border-[#1e2a44] text-[#c7dcf7] hover:border-[#2a3b60]'
+                          }`}
+                        >
+                          <div className="space-y-0.5">
+                            <div className="font-mono font-bold text-xs text-white flex items-center gap-1.5">
+                              <span>{rec.ipAddress}{rec.port ? `:${rec.port}` : ''}</span>
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                {rec.status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#8a99ad]">
+                              {rec.countryCode} ({rec.countryName}) · {rec.region} · {rec.provider}
+                            </div>
+                          </div>
+                          <div className="text-right font-mono text-[10px] text-[#8a99ad]">
+                            <div>{rec.protocol.toUpperCase()} / {rec.ipType}</div>
+                            {rec.latencyMs ? <div>{rec.latencyMs} ms</div> : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Mode 3: Use My IP */}
+            {ipMode === 'use_my_ip' && (
+              <div className="space-y-2.5 text-xs bg-[#0d1424] p-3 rounded-lg border border-[#1e2a44]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 font-mono text-[11px]">
+                  <div className="p-2.5 rounded bg-[#070b14] border border-[#1e2a44]">
+                    <div className="text-[#8a99ad]">Client Public IP (của bạn)</div>
+                    <div className="text-white font-bold mt-0.5">{useMyIpCheck?.clientPublicIp || ipPoolSummary?.clientIp || '...'}</div>
+                  </div>
+                  <div className="p-2.5 rounded bg-[#070b14] border border-[#1e2a44]">
+                    <div className="text-[#8a99ad]">Host Egress IP (Server NAT)</div>
+                    <div className="text-[#42d6a0] font-bold mt-0.5">{useMyIpCheck?.hostEgressIp || ipPoolSummary?.hostEgress?.ip || '...'}</div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    placeholder="Cổng Proxy trên IP bạn (tùy chọn)"
+                    value={useMyIpPort}
+                    onChange={(e) => setUseMyIpPort(e.target.value)}
+                    className="sm:col-span-1 bg-[#070b14] border border-[#1e2a44] rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                  />
+                  <select
+                    value={useMyIpProtocol}
+                    onChange={(e) => setUseMyIpProtocol(e.target.value as 'http' | 'socks5' | 'https')}
+                    className="col-span-1 bg-[#070b14] border border-[#1e2a44] rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                  >
+                    <option value="http">HTTP Proxy</option>
+                    <option value="socks5">SOCKS5</option>
+                    <option value="https">HTTPS Proxy</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={checkingUseMyIp}
+                    onClick={() => void checkUseMyIp()}
+                    className="col-span-1 px-3 py-1.5 rounded-lg bg-[#1e2a44] hover:bg-[#2a3b60] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {checkingUseMyIp ? 'Đang kiểm tra...' : 'Kiểm tra khả năng định tuyến'}
+                  </button>
+                </div>
+
+                {useMyIpCheck && (
+                  <div
+                    className={`p-2.5 rounded-lg border text-[11px] leading-relaxed ${
+                      useMyIpCheck.canRouteOutboundViaClientIp
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                        : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                    }`}
+                  >
+                    {useMyIpCheck.explanation}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Mode 4: Import My IP */}
+            {ipMode === 'import_my_ip' && (
+              <div className="space-y-2.5 text-xs bg-[#0d1424] p-3 rounded-lg border border-[#1e2a44]">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="text-[11px] font-semibold text-[#8a99ad]">IP Address (Gateway / Proxy)</label>
+                    <input
+                      type="text"
+                      placeholder="VD: 203.0.113.45"
+                      value={importIp}
+                      onChange={(e) => setImportIp(e.target.value)}
+                      className="w-full bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-[#2f8bff]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-[#8a99ad]">Protocol</label>
+                    <select
+                      value={importProtocol}
+                      onChange={(e) => {
+                        const proto = e.target.value as 'http' | 'https' | 'socks5' | 'direct-routed';
+                        setImportProtocol(proto);
+                        if (proto === 'socks5') setImportPort('1080');
+                        else if (proto === 'https') setImportPort('443');
+                        else if (proto === 'http') setImportPort('8080');
+                        else setImportPort('');
+                      }}
+                      className="w-full bg-[#070b14] border border-[#1e2a44] rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                    >
+                      <option value="http">HTTP (Mặc định)</option>
+                      <option value="socks5">SOCKS5</option>
+                      <option value="https">HTTPS</option>
+                      <option value="direct-routed">Direct Routed</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <input
+                    type="number"
+                    placeholder="Port (8080)"
+                    value={importPort}
+                    onChange={(e) => setImportPort(e.target.value)}
+                    disabled={importProtocol === 'direct-routed'}
+                    className="bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-[#2f8bff] disabled:opacity-50"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Provider (user-imported)"
+                    value={importProvider}
+                    onChange={(e) => setImportProvider(e.target.value)}
+                    className="bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Country (VD: US, SG — tự kiểm)"
+                    value={importCountry}
+                    onChange={(e) => setImportCountry(e.target.value)}
+                    className="bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-[#2f8bff]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Username (tùy chọn)"
+                    value={importUsername}
+                    onChange={(e) => setImportUsername(e.target.value)}
+                    className="bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                  />
+                  <input
+                    type="password"
+                    placeholder="Password / Token (mã hóa AES-256-GCM)"
+                    value={importPassword}
+                    onChange={(e) => setImportPassword(e.target.value)}
+                    className="bg-[#070b14] border border-[#1e2a44] rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-[#2f8bff]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="inline-flex items-center gap-1 text-[10px] text-[#8a99ad]">
+                    <Lock className="w-3 h-3 text-[#42d6a0]" />
+                    Hệ thống sẽ kiểm tra kết nối thật, chặn trùng IP và mã hóa AES-256-GCM trước khi lưu.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={importingIp || !importIp.trim()}
+                    onClick={() => void handleImportAndVerifyIp()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#42d6a0]/15 hover:bg-[#42d6a0]/25 text-[#42d6a0] border border-[#42d6a0]/40 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{importingIp ? 'Đang kiểm tra kết nối...' : 'Kiểm tra & Lưu vào Pool'}</span>
+                  </button>
+                </div>
+
+                {importResultMsg && (
+                  <div className="p-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]">
+                    {importResultMsg}
+                  </div>
+                )}
+              </div>
+            )}
+            </div>
+          </div>
+
           {/* Action Buttons */}
-          <div className="pt-4 border-t border-[#1e2a44] flex items-center justify-end gap-3">
+          <div className="px-6 py-4 border-t border-[#1e2a44] bg-[#0a101d] flex items-center justify-end gap-3 shrink-0">
             <button
               type="button"
               onClick={onClose}

@@ -16,6 +16,12 @@ import { vncDesktopService } from './vncService';
 import { vmAudioService } from './audioService';
 import { rfbControlManager } from './rfbControl';
 import { sanitizePublicRecord } from './credentialPolicy';
+import {
+  ipPoolService,
+  IpPoolError,
+  normalizeAndApplyNetworkDefaults,
+} from './ipPoolService';
+import { vmProxyBridgeManager } from './vmProxyBridge';
 
 const upload = multer({
   dest: '/tmp/uploads/',
@@ -193,8 +199,126 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
     securityWarning: info.securityWarning,
     failureReason: info.failureReason,
     statusMessage: info.statusMessage,
+    networkAssignment: info.networkAssignment || null,
     networkNotice: info.networkNotice,
   });
+});
+
+/**
+ * Network & Dedicated IP Pool Discovery Endpoint (Never exposes secrets)
+ */
+apiRouter.get('/network/ip-pool', async (req: Request, res: Response) => {
+  try {
+    await ipPoolService.reapExpiredLeases();
+    const clientIp = extractClientIp(req);
+    const summary = ipPoolService.getRegistrySummary(clientIp);
+    const countryFilter = typeof req.query.country === 'string' ? req.query.country.trim().toUpperCase() : '';
+    const availableIps =
+      countryFilter && countryFilter !== 'ANY'
+        ? summary.availableIps.filter((r) => r.countryCode.toUpperCase() === countryFilter)
+        : summary.availableIps;
+
+    return res.json({
+      success: true,
+      clientIp,
+      availableIps,
+      countries: summary.countries,
+      providers: summary.providers,
+      stats: summary.stats,
+      hostEgress: summary.hostEgress,
+      defaults: summary.defaults,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Sync configured Host Egress & Real IP Providers (Webshare, Hetzner, env pool)
+ */
+apiRouter.post('/network/providers/sync', async (req: Request, res: Response) => {
+  try {
+    const clientIp = extractClientIp(req);
+    const syncResult = await ipPoolService.syncHostEgressAndEnvProviders();
+    const summary = ipPoolService.getRegistrySummary(clientIp);
+    return res.json({
+      success: true,
+      ...syncResult,
+      stats: summary.stats,
+      availableIps: summary.availableIps,
+      countries: summary.countries,
+      providers: summary.providers,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Import & Verify User Dedicated IP / Proxy Gateway (Encrypts auth with AES-256-GCM; rejects duplicates & dead gateways)
+ */
+apiRouter.post('/network/ip-pool/import', async (req: Request, res: Response) => {
+  try {
+    const clientIp = extractClientIp(req);
+    const body = req.body || {};
+    const result = await ipPoolService.registerAndVerifyImportedIp({
+      ipAddress: typeof body.ipAddress === 'string' ? body.ipAddress : '',
+      port: body.port !== undefined && body.port !== '' ? Number(body.port) : undefined,
+      protocol: typeof body.protocol === 'string' ? body.protocol : undefined,
+      countryCode: typeof body.countryCode === 'string' ? body.countryCode : undefined,
+      region: typeof body.region === 'string' ? body.region : undefined,
+      provider: typeof body.provider === 'string' ? body.provider : undefined,
+      ipType: typeof body.ipType === 'string' ? body.ipType : undefined,
+      username: typeof body.username === 'string' ? body.username : undefined,
+      password: typeof body.password === 'string' ? body.password : undefined,
+      token: typeof body.token === 'string' ? body.token : undefined,
+      notes: typeof body.notes === 'string' ? body.notes : undefined,
+      leaseDurationMinutes:
+        body.leaseDurationMinutes !== undefined ? Number(body.leaseDurationMinutes) : undefined,
+      userId: clientIp,
+    });
+
+    return res.status(201).json({
+      success: true,
+      record: result.record,
+      probe: result.probe,
+      appliedDefaults: result.appliedDefaults,
+    });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Check "Use My IP" capability honestly (distinguishes client IP vs host egress vs routable client gateway)
+ */
+apiRouter.post('/network/use-my-ip/check', async (req: Request, res: Response) => {
+  try {
+    const clientIp = extractClientIp(req);
+    const body = req.body || {};
+    const gatewayPort =
+      body.gatewayPort !== undefined && body.gatewayPort !== '' ? Number(body.gatewayPort) : undefined;
+    const protocol = typeof body.protocol === 'string' ? body.protocol : undefined;
+    const result = await ipPoolService.checkUseMyIpCapability(clientIp, {
+      gatewayPort,
+      protocol,
+    });
+    return res.json({ success: true, ...result });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
 });
 
 /**
@@ -407,14 +531,24 @@ apiRouter.post('/terminal/exec', async (req: Request, res: Response) => {
   }
 
   let execCwd: string | undefined;
+  let vmNetEnv: Record<string, string> = {};
   if (owned) {
     fileTransferService.ensureDefaultDirs(owned.id);
     execCwd = fileTransferService.getBaseHomeForVm(owned.id);
+    vmNetEnv = vmProxyBridgeManager.getBridgeEnv(owned.id);
   }
 
   const { exec } = await import('node:child_process');
   const startTime = Date.now();
-  exec(cmd, { timeout: 8000, maxBuffer: 1024 * 512, ...(execCwd ? { cwd: execCwd } : {}) }, (err, stdout, stderr) => {
+  exec(
+    cmd,
+    {
+      timeout: 8000,
+      maxBuffer: 1024 * 512,
+      ...(execCwd ? { cwd: execCwd } : {}),
+      env: { ...process.env, ...vmNetEnv },
+    },
+    (err, stdout, stderr) => {
     const durationMs = Date.now() - startTime;
     serverLogger.info('WebTerminal', `Executed: "${cmd.substring(0, 50)}" (${durationMs}ms, exit: ${err ? err.code || 1 : 0})`);
     return res.json({
@@ -548,6 +682,9 @@ apiRouter.post('/vms', async (req: Request, res: Response) => {
   }
 
   const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : undefined;
+  const networkIpConfig = req.body?.networkIpConfig && typeof req.body.networkIpConfig === 'object'
+    ? req.body.networkIpConfig
+    : normalizeAndApplyNetworkDefaults({});
   const preflight = vmManager.checkProvisioningPreflight(osId, parsedMemoryMb);
   if (!preflight.ready) {
     return res.status(422).json({
@@ -567,11 +704,54 @@ apiRouter.post('/vms', async (req: Request, res: Response) => {
       memoryMb: parsedMemoryMb,
       diskGb: parsedDiskGb,
       ownerIp: quota.clientIp,
+      networkIpConfig,
     });
     if (quota.clientIp === '127.0.0.1') {
       vmManager.setPrimaryVm(vm.id);
     }
     return res.status(201).json({ success: true, vm, clientIp: quota.clientIp });
+  } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Live Outbound IP & Routing Verification for an active VM
+ */
+apiRouter.post('/vms/:id/network/verify', async (req: Request, res: Response) => {
+  const vm = requireOwnedVm(req, res, req.params.id);
+  if (!vm) return;
+
+  try {
+    if (vm.networkAssignment && vm.status !== 'Stopped' && vm.status !== 'Failed') {
+      await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+      vncDesktopService.syncVmNetworkEnvFile(vm.id);
+    }
+    const result = await ipPoolService.verifyLiveVmOutboundIp(vm.id);
+    if (vm.networkAssignment && result.verified && result.outboundIp) {
+      vm.networkAssignment.outboundVerifiedIp = result.outboundIp;
+      vm.networkAssignment.outboundVerifiedCountry = result.countryCode;
+      vm.networkAssignment.outboundMatchesAssigned = result.matchesAssigned;
+      vm.networkAssignment.lastVerifiedAt = result.checkedAt;
+    }
+    return res.json({
+      success: result.verified,
+      ...result,
+      privateIp: vm.networkAssignment?.privateIp || null,
+      assignedPublicIp: vm.networkAssignment?.assignedPublicIp || null,
+      hostEgressIp: vm.networkAssignment?.hostEgressIp || null,
+      clientPublicIp: vm.networkAssignment?.clientPublicIp || extractClientIp(req),
+      assignment: vm.networkAssignment || null,
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return res.status(500).json({ success: false, error: msg });
