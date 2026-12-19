@@ -201,9 +201,14 @@ COPY <<'EOF' /usr/local/bin/wine-launcher
 #!/bin/sh
 # MOON_WINE_LAUNCHER_V7: 32/64-bit Wine Windows 10 runner (.exe/.msi/.lnk, direct Wine only)
 # MOON_WINE_LAUNCHER_V8: Detect deprecated RobloxPlayerLauncher.exe (S3 403 Forbidden) and guide to RobloxPlayerInstaller.exe / Studio
+# MOON_WINE_LAUNCHER_V9: Disable core dumps, load per-VM proxy env, and preflight Roblox CDN reachability/TLS before launch
+ulimit -c 0 2>/dev/null || true
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
 shift
+if [ -z "$MOON_VM_PROXY_URL" ] && [ -f "${HOME}/.moon-net.env" ]; then
+  . "${HOME}/.moon-net.env"
+fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEPREFIX="${WINEPREFIX:-${HOME}/.wine}"
@@ -270,6 +275,29 @@ _show_err() {
     printf '%s\n' "$_TEXT" >&2
   fi
 }
+_check_roblox_cdn() {
+  _VARIANT="$1"
+  _URL="https://clientsettingscdn.roblox.com/v2/client-version/${_VARIANT}"
+  case " ${HTTPS_PROXY:-} ${https_proxy:-} ${HTTP_PROXY:-} ${http_proxy:-} ${ALL_PROXY:-} ${all_proxy:-} " in
+    *" https://"*)
+      _show_err "Roblox — Proxy không hỗ trợ HTTPS scheme" "Biến proxy đang dùng tiền tố https:// mà libcurl trong bộ cài Roblox không hỗ trợ. Hãy dùng proxy bridge http://127.0.0.1:<port>."
+      return 1
+      ;;
+  esac
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  _ERR="$(curl -fsS --max-time 6 -o /dev/null "$_URL" 2>&1)"
+  _CRC=$?
+  if [ "$_CRC" -ne 0 ]; then
+    _PROXY_INFO="${MOON_VM_PROXY_URL:-${HTTPS_PROXY:-${https_proxy:-direct}}}"
+    _DETAIL="$(printf '%s' "$_ERR" | head -c 220 | tr '\n' ' ')"
+    _MSG="$(printf 'Không thể kết nối tới clientsettingscdn.roblox.com (%s, mã lỗi curl: %s).\n\nĐường mạng đang dùng: %s\nChi tiết: %s\n\nNguyên nhân thường gặp:\n- Proxy miễn phí (ProxyScrape) đang chọn bị chết, chặn Roblox CDN, hoặc lỗi chứng chỉ SSL (self-signed/MITM).\n- Hoặc cầu nối proxy cục bộ đã dừng sau khi khởi động lại server.\n\nCách khắc phục:\n- Bấm "Đổi IP / Cổng" trên bảng điều khiển Moon Studio để chuyển sang proxy sạch mới (đã kiểm tra TLS).\n- Hoặc nếu không cần proxy, cấu hình proxyon=false ở backend.' "$_VARIANT" "$_CRC" "$_PROXY_INFO" "$_DETAIL")"
+    _show_err "Roblox — Lỗi mạng / Proxy" "$_MSG"
+    return 1
+  fi
+  return 0
+}
 case "$TARGET" in
   *.msi|*.MSI)
     exec wine msiexec /i "$TARGET" "$@"
@@ -281,6 +309,14 @@ case "$TARGET" in
     ;;
   *.lnk|*.LNK)
     _BASE="$(basename "$TARGET")"
+    case "$_BASE" in
+      *[Rr][Oo][Bb][Ll][Oo][Xx]*[Ss][Tt][Uu][Dd][Ii][Oo]*)
+        _check_roblox_cdn "WindowsStudio64" || exit 1
+        ;;
+      *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
+        _check_roblox_cdn "WindowsPlayer" || exit 1
+        ;;
+    esac
     _LOG="/tmp/moon-wine-lnk.log"
     wine start /unix "$TARGET" "$@" >"$_LOG" 2>&1
     _RC=$?
@@ -305,6 +341,14 @@ case "$TARGET" in
       exit 1
     fi
     exit 0
+    ;;
+  *[Rr][Oo][Bb][Ll][Oo][Xx][Ss][Tt][Uu][Dd][Ii][Oo][Ii][Nn][Ss][Tt][Aa][Ll][Ll][Ee][Rr].[Ee][Xx][Ee])
+    _check_roblox_cdn "WindowsStudio64" || exit 1
+    exec wine "$TARGET" "$@"
+    ;;
+  *[Rr][Oo][Bb][Ll][Oo][Xx][Pp][Ll][Aa][Yy][Ee][Rr][Ii][Nn][Ss][Tt][Aa][Ll][Ll][Ee][Rr].[Ee][Xx][Ee])
+    _check_roblox_cdn "WindowsPlayer" || exit 1
+    exec wine "$TARGET" "$@"
     ;;
   *)
     exec wine "$TARGET" "$@"

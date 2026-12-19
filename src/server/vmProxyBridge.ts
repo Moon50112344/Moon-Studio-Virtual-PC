@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -380,7 +382,7 @@ async function fetchJsonThroughGateway(
   return new Promise((resolve, reject) => {
     let done = false;
     const finishSocket: net.Socket = isHttps
-      ? tls.connect({ socket: tunnelSocket, servername: parsed.hostname, rejectUnauthorized: false })
+      ? tls.connect({ socket: tunnelSocket, servername: parsed.hostname, rejectUnauthorized: true })
       : tunnelSocket;
 
     const timer = setTimeout(() => {
@@ -771,6 +773,18 @@ export class VmProxyBridgeManager {
       bridge.server.closeAllConnections?.();
     } catch {
       // ignore
+    }
+    try {
+      const safeId = vmId.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const envFile = path.resolve(process.cwd(), 'data/homes', safeId, '.moon-net.env');
+      if (fs.existsSync(envFile)) {
+        const content = fs.readFileSync(envFile, 'utf8');
+        if (content.includes(`:${bridge.listenPort}"`) || content.includes(`:${bridge.listenPort}\n`)) {
+          fs.unlinkSync(envFile);
+        }
+      }
+    } catch {
+      // non-fatal cleanup
     }
   }
 

@@ -65,7 +65,7 @@ test('resolveWinePrefixForVm places VM prefixes under /var/tmp/moon-wine outside
   assert.equal(resolveWinePrefixForVm(undefined, '/home/Administrator'), '/home/Administrator/.wine');
 });
 
-test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3..V8, .lnk support, legacy 403 detection, zero Chromium redirect, AeDebug suppression, PulseAudio discovery, and wineserver -w safety', () => {
+test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3..V9, .lnk support, legacy 403 detection, CDN preflight, core dump suppression, zero browser redirect, AeDebug suppression, PulseAudio discovery, and wineserver -w safety', () => {
   const script = buildWineLauncherScript();
   assert.match(script, /MOON_WINE_LAUNCHER_V3/);
   assert.match(script, /MOON_WINE_LAUNCHER_V4/);
@@ -73,13 +73,19 @@ test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3..V8, .lnk support, 
   assert.match(script, /MOON_WINE_LAUNCHER_V6/);
   assert.match(script, /MOON_WINE_LAUNCHER_V7/);
   assert.match(script, /MOON_WINE_LAUNCHER_V8/);
+  assert.match(script, /MOON_WINE_LAUNCHER_V9/);
+  assert.match(script, /ulimit -c 0/);
+  assert.match(script, /\.moon-net\.env/);
+  assert.match(script, /_check_roblox_cdn/);
+  assert.match(script, /clientsettingscdn\.roblox\.com\/v2\/client-version\//);
   assert.match(script, /RobloxPlayerLauncher\.exe/);
   assert.match(script, /HttpQueryInfo\.\*Forbidden/);
   assert.match(script, /\*\.lnk\|\*\.LNK/);
   assert.match(script, /start \/unix "\$TARGET"/);
   assert.doesNotMatch(script, /\/usr\/local\/bin\/roblox/);
   assert.doesNotMatch(script, /chromium/i);
-  assert.doesNotMatch(script, /roblox\.com/i);
+  assert.doesNotMatch(script, /www\.roblox\.com/i);
+  assert.doesNotMatch(script, /xdg-open/i);
   assert.match(script, /ShowCrashDialog/);
   assert.match(script, /AeDebug/);
   assert.match(script, /PULSE_SERVER/);

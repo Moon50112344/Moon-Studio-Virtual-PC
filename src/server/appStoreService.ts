@@ -5,6 +5,7 @@ import { serverLogger } from './logger';
 import { fileTransferService } from './fileTransfer';
 import { vmAudioService } from './audioService';
 import { resolveWineExecutionConfig, resolveWinePrefixForVm } from './wineRuntime';
+import { vmProxyBridgeManager } from './vmProxyBridge';
 
 export interface AppCatalogItem {
   id: string;
@@ -108,10 +109,12 @@ export class AppStoreService {
       if (vmId) {
         const baseDir = fileTransferService.getBaseHomeForVm(vmId);
         const audioEnv = vmAudioService.getAudioEnv(vmId, baseDir);
+        const vmProxyEnv = vmProxyBridgeManager.getBridgeEnv(vmId);
         const child = spawn('/bin/sh', ['-c', cmd], {
           env: {
             ...process.env,
             ...audioEnv,
+            ...vmProxyEnv,
             DISPLAY: display,
             HOME: baseDir,
           },
@@ -135,6 +138,7 @@ export class AppStoreService {
     const launcherPath = '/usr/local/bin/roblox';
     const content = `#!/bin/sh
 # MOON_ROBLOX_WINE_V1: Launch real Roblox .exe directly via Wine
+ulimit -c 0 2>/dev/null || true
 BASE_HOME="\${HOME:-/home/Administrator}"
 if [ -z "$WINEPREFIX" ]; then
   case "$BASE_HOME" in
@@ -199,6 +203,7 @@ exit 1
     const launcherPath = '/usr/local/bin/roblox-studio';
     const content = `#!/bin/sh
 # MOON_ROBLOX_STUDIO_WINE_V1: Launch official Roblox Studio via Wine (OpenGL renderer=gl, no Hyperion)
+ulimit -c 0 2>/dev/null || true
 BASE_HOME="\${HOME:-/home/Administrator}"
 if [ -z "$WINEPREFIX" ]; then
   case "$BASE_HOME" in

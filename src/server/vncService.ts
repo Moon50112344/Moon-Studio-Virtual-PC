@@ -206,7 +206,7 @@ export class VncDesktopService {
     const needsWine =
       hasAnyWine &&
       (!fs.existsSync(wineLauncherPath) ||
-        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V8') ||
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V9') ||
         !fs.existsSync(lnkMimeXmlPath) ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('application/x-wine-extension-lnk') ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('<icon name="application-x-ms-shortcut"/>') ||
