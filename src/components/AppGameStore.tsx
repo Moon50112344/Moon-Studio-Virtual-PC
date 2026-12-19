@@ -47,6 +47,18 @@ function RobloxIcon({ className = "w-7 h-7" }: { className?: string }) {
   );
 }
 
+function RobloxStudioIcon({ className = "w-7 h-7" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 512 512" className={className} fill="none" xmlns="http://www.w3.org/2000/svg">
+      <rect width="512" height="512" rx="110" fill="#0d172a" />
+      <g transform="rotate(-15 256 256)">
+        <rect x="136" y="136" width="240" height="240" rx="36" fill="#00A2FF" />
+        <rect x="216" y="216" width="80" height="80" rx="12" fill="#0d172a" />
+      </g>
+    </svg>
+  );
+}
+
 function MinecraftIcon({ className = "w-7 h-7" }: { className?: string }) {
   return (
     <svg viewBox="0 0 512 512" className={className} fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -250,6 +262,8 @@ export function AppGameStore({ vmId }: { vmId?: string }) {
     switch (id) {
       case 'roblox':
         return <RobloxIcon className={className} />;
+      case 'roblox-studio':
+        return <RobloxStudioIcon className={className} />;
       case 'minecraft':
         return <MinecraftIcon className={className} />;
       case 'supertuxkart':
@@ -390,7 +404,7 @@ export function AppGameStore({ vmId }: { vmId?: string }) {
                 <div className="flex items-center gap-3 pt-1 text-[11px] text-[#8a99ad] flex-wrap font-mono">
                   <span>Dung lượng: <strong className="text-white">{robloxItem.size}</strong></span>
                   <span>•</span>
-                  <span>Nền tảng: <strong className="text-[#42d6a0]">Roblox Thật Chính Hãng (Không giả lập)</strong></span>
+                  <span>Tương thích: <strong className="text-amber-300">Player cần Win 10/11 gốc hoặc Sober (org.vinegarhq.Sober)</strong></span>
                   <span>•</span>
                   <span>Lối tắt Desktop: <strong className="text-[#2f8bff]">{robloxItem.desktopFile || '/home/Administrator/Desktop/Roblox.desktop'}</strong></span>
                 </div>

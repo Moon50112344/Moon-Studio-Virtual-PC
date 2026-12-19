@@ -80,3 +80,25 @@ test('AppStoreService isolates app installations per vmId', async () => {
   }
 });
 
+test('AppStoreService exposes Roblox Studio (Wine OpenGL) with clean launcher and zero web redirect', () => {
+  const catalog = appStoreService.getCatalog();
+  const studio = catalog.find((item) => item.id === 'roblox-studio');
+  assert.ok(studio, 'roblox-studio must exist in catalog');
+  assert.equal(studio.name, 'Roblox Studio (Wine)');
+  assert.equal(studio.type, 'wine');
+  assert.match(studio.description, /renderer=gl/i);
+  assert.match(studio.description, /vinegar/i);
+
+  const player = catalog.find((item) => item.id === 'roblox');
+  assert.ok(player, 'roblox must exist in catalog');
+  assert.match(player.description, /org\.vinegarhq\.Sober/);
+
+  const launcherPath = appStoreService.ensureRobloxStudioLauncher();
+  const launcherScript = fs.readFileSync(launcherPath, 'utf8');
+  assert.match(launcherScript, /MOON_ROBLOX_STUDIO_WINE_V1/);
+  assert.match(launcherScript, /RobloxStudioBeta\.exe/);
+  assert.match(launcherScript, /RobloxStudioInstaller\.exe/);
+  assert.doesNotMatch(launcherScript, /chromium/i);
+  assert.doesNotMatch(launcherScript, /roblox\.com/i);
+});
+

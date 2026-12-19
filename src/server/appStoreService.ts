@@ -193,6 +193,99 @@ exit 1
   }
 
   /**
+   * Ensures the Roblox Studio Wine .exe launcher is ready (uses OpenGL renderer=gl; no Hyperion)
+   */
+  public ensureRobloxStudioLauncher(): string {
+    const launcherPath = '/usr/local/bin/roblox-studio';
+    const content = `#!/bin/sh
+# MOON_ROBLOX_STUDIO_WINE_V1: Launch official Roblox Studio via Wine (OpenGL renderer=gl, no Hyperion)
+BASE_HOME="\${HOME:-/home/Administrator}"
+if [ -z "$WINEPREFIX" ]; then
+  case "$BASE_HOME" in
+    */data/homes/*)
+      _VM_SEG=$(basename "$BASE_HOME")
+      export WINEPREFIX="/var/tmp/moon-wine/\${_VM_SEG:-vm-moon-win-01}"
+      ;;
+    *)
+      export WINEPREFIX="\${BASE_HOME}/.wine"
+      ;;
+  esac
+fi
+
+if [ -x /usr/local/bin/wine-launcher ]; then
+  RUNNER="/usr/local/bin/wine-launcher"
+else
+  RUNNER="$(command -v wine64 2>/dev/null || command -v wine 2>/dev/null || true)"
+fi
+
+if [ -z "$RUNNER" ]; then
+  echo "Wine binary not found." >&2
+  exit 127
+fi
+
+# 1. Prefer already-installed RobloxStudioBeta.exe inside WINEPREFIX
+INSTALLED_EXE="$(find "$WINEPREFIX/drive_c" -maxdepth 6 -iname "RobloxStudioBeta.exe" 2>/dev/null | head -n 1)"
+if [ -n "$INSTALLED_EXE" ] && [ -f "$INSTALLED_EXE" ]; then
+  exec "$RUNNER" "$INSTALLED_EXE" "$@"
+fi
+
+# 2. Otherwise launch official downloaded installer from Downloads
+for CANDIDATE in \\
+  "$BASE_HOME/Downloads/RobloxStudioInstaller.exe" \\
+  "$BASE_HOME/Downloads/RobloxStudioLauncherBeta.exe"; do
+  if [ -f "$CANDIDATE" ] && [ -s "$CANDIDATE" ]; then
+    exec "$RUNNER" "$CANDIDATE" "$@"
+  fi
+done
+
+MSG="Không tìm thấy RobloxStudioInstaller.exe hoặc RobloxStudioBeta.exe. Hãy cài đặt Roblox Studio (Wine) từ Kho Ứng Dụng trước."
+if command -v zenity >/dev/null 2>&1; then
+  zenity --error --title="Roblox Studio (Wine)" --text="$MSG" 2>/dev/null || true
+elif command -v xmessage >/dev/null 2>&1; then
+  printf '%s\\n' "$MSG" | xmessage -center -file - >/dev/null 2>&1 || true
+else
+  printf '%s\\n' "$MSG" >&2
+fi
+exit 1
+`;
+    try {
+      fs.writeFileSync(launcherPath, content, { encoding: 'utf8', mode: 0o755 });
+    } catch {
+      // ignore
+    }
+    return launcherPath;
+  }
+
+  /**
+   * Writes the high-resolution vector icon for Roblox Studio (blue badge)
+   */
+  public ensureRobloxStudioIcon(vmId?: string): string {
+    this.ensureDirs(vmId);
+    const { iconsDir } = this.getPathsForVm(vmId);
+    const iconPath = path.join(iconsDir, 'roblox-studio.svg');
+    if (!fs.existsSync(iconPath)) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="110" fill="#0d172a"/>
+  <g transform="rotate(-15 256 256)">
+    <rect x="136" y="136" width="240" height="240" rx="36" fill="#00A2FF"/>
+    <rect x="216" y="216" width="80" height="80" rx="12" fill="#0d172a"/>
+  </g>
+</svg>`;
+      try {
+        fs.writeFileSync(iconPath, svg, 'utf8');
+        if (!vmId) {
+          execSync(`chmod 644 "${iconPath}" && chown Administrator:Administrator "${iconPath}" 2>/dev/null || true`);
+        } else {
+          fs.chmodSync(iconPath, 0o644);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return iconPath;
+  }
+
+  /**
    * Writes the official high-resolution vector icon for Roblox
    */
   public ensureRobloxIcon(vmId?: string): string {
@@ -273,6 +366,11 @@ exit 1
         const exePath = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
         return fs.existsSync(desktopShortcut) || fs.existsSync(exePath);
       }
+      case 'roblox-studio': {
+        const desktopShortcut = path.join(desktopDir, 'RobloxStudio.desktop');
+        const exePath = path.join(downloadsDir, 'RobloxStudioInstaller.exe');
+        return fs.existsSync(desktopShortcut) || fs.existsSync(exePath);
+      }
       case 'minecraft': {
         const shortcut = path.join(desktopDir, 'Minetest.desktop');
         return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/games/minetest'));
@@ -323,16 +421,34 @@ exit 1
         name: 'Roblox Player',
         category: 'game',
         categoryLabel: 'Trò chơi 3D',
-        description: 'Nền tảng trò chơi nhập vai thế giới ảo 3D số 1 thế giới với hàng triệu game phong phú: Blox Fruits, Brookhaven RP, Pet Simulator 99, BedWars, Tower of Hell,...',
-        shortDesc: 'Game thế giới ảo 3D số 1 thế giới',
+        description:
+          'Bản Windows (.exe) tích hợp Hyperion/Byfron nên chỉ chạy trên Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough; container 4.19.0-gvisor không hỗ trợ). Trên Linux thật có systemd + Flatpak + kernel >= 5.11 hãy dùng Sober (org.vinegarhq.Sober — bản Roblox Android). Trong Debian 12 này hãy dùng Roblox Studio (Wine).',
+        shortDesc: 'Cần Windows 10/11 gốc hoặc Sober (Android/Linux)',
         version: '2026.1',
         size: '8.1 MB',
         publisher: 'Roblox Corporation',
-        badge: 'CHÍNH HÃNG',
+        badge: 'WIN 10/11 • SOBER',
         badgeColor: 'red',
-        type: 'native',
+        type: 'wine',
         desktopFile: path.join(desktopDir, 'Roblox.desktop'),
         executablePath: path.join(downloadsDir, 'RobloxPlayerLauncher.exe'),
+      },
+      {
+        id: 'roblox-studio',
+        name: 'Roblox Studio (Wine)',
+        category: 'tool',
+        categoryLabel: 'Thiết kế Game 3D',
+        description:
+          'Không gắn Hyperion nên chạy được trên Wine (container không có GPU Vulkan thật nên dùng OpenGL renderer=gl qua RobloxStudioInstaller.exe). Trên Linux có systemd + GPU Vulkan nên dùng Vinegar (github.com/vinegarhq/vinegar).',
+        shortDesc: 'Không có Hyperion — chạy Wine OpenGL (renderer=gl)',
+        version: '0.751',
+        size: '13.8 MB',
+        publisher: 'Roblox Corporation',
+        badge: 'WINE OPENGL',
+        badgeColor: 'blue',
+        type: 'wine',
+        desktopFile: path.join(desktopDir, 'RobloxStudio.desktop'),
+        executablePath: path.join(downloadsDir, 'RobloxStudioInstaller.exe'),
       },
       {
         id: 'minecraft',
@@ -514,9 +630,59 @@ exit 1
           success: true,
           appId: 'roblox',
           message:
-            'Đã tạo shortcut Roblox Player (.exe) chạy trực tiếp qua Wine Windows 10 (đã bỏ mở Chromium). Lưu ý: Roblox Player gốc vẫn bị chống gian lận Hyperion/Byfron chặn vĩnh viễn trên Wine; Roblox Studio có thể chạy qua Wine/Vinegar, hoặc dùng Sober (Flatpak) trên Linux thật có systemd / Windows 10 gốc.',
+            'Đã tạo shortcut Roblox Player (.exe) chạy trực tiếp qua Wine Windows 10 (không mở web). Lưu ý: Roblox Player gốc tích hợp Hyperion nên cần Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough; container 4.19.0-gvisor không hỗ trợ). Trên Linux thật có systemd + Flatpak + kernel >= 5.11 hãy dùng Sober (org.vinegarhq.Sober).',
           desktopFile: shortcut,
           output: `Cài đặt Roblox (.exe) -> /usr/local/bin/roblox (Wine) -> Shortcut Desktop ${shortcut}`,
+        };
+      }
+
+      case 'roblox-studio': {
+        const iconPath = this.ensureRobloxStudioIcon(vmId);
+        const exePath = path.join(downloadsDir, 'RobloxStudioInstaller.exe');
+        let downloadWarning = '';
+
+        if (!fs.existsSync(exePath) || fs.statSync(exePath).size < 1000000) {
+          try {
+            serverLogger.info('AppStore', 'Downloading official RobloxStudioInstaller.exe from setup.rbxcdn.com...');
+            execSync(
+              `curl -fL -sS --max-time 60 -o "${exePath}" "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"`,
+              { timeout: 65000 }
+            );
+            fs.chmodSync(exePath, 0o755);
+            if (!vmId) {
+              execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
+            }
+          } catch (err) {
+            serverLogger.warn('AppStore', `Could not download RobloxStudioInstaller.exe: ${err}`);
+            downloadWarning = ' (Lưu ý: không tải được từ setup.rbxcdn.com, hãy kiểm tra kết nối mạng rồi thử lại.)';
+          }
+        }
+
+        this.ensureRobloxStudioLauncher();
+
+        const shortcut = this.createDesktopShortcut({
+          fileName: 'RobloxStudio.desktop',
+          name: 'Roblox Studio (Wine GL)',
+          comment: 'Chạy RobloxStudioInstaller.exe qua Wine Windows 10 (OpenGL renderer=gl, không gắn Hyperion)',
+          execCommand: '/usr/local/bin/roblox-studio',
+          icon: iconPath,
+          categories: 'Development;Game;',
+          vmId,
+        });
+
+        const hasInstaller = fs.existsSync(exePath) && fs.statSync(exePath).size > 0;
+        if (hasInstaller) {
+          this.launchCommandOnDisplay('/usr/local/bin/roblox-studio', display, vmId);
+        }
+
+        return {
+          success: hasInstaller,
+          appId: 'roblox-studio',
+          message: hasInstaller
+            ? 'Đã tải và khởi chạy Roblox Studio (Wine Windows 10, OpenGL renderer=gl — không gắn Hyperion). Trên Linux thật có systemd + GPU Vulkan nên dùng Vinegar (github.com/vinegarhq/vinegar).'
+            : `Chưa tải được RobloxStudioInstaller.exe${downloadWarning}`,
+          desktopFile: shortcut,
+          output: `Roblox Studio -> /usr/local/bin/roblox-studio (Wine GL) -> Shortcut Desktop ${shortcut}`,
         };
       }
 
@@ -735,7 +901,17 @@ exit 1
         return {
           success: true,
           message:
-            'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10 (không mở Chromium). Lưu ý: Roblox Player bị Hyperion/Byfron chặn trên Wine Linux.',
+            'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10. Lưu ý: Roblox Player cần Windows 10/11 gốc (hoặc Sober org.vinegarhq.Sober trên Linux có systemd + Flatpak + kernel >= 5.11).',
+        };
+      }
+
+      case 'roblox-studio': {
+        this.ensureRobloxStudioLauncher();
+        this.launchCommandOnDisplay('/usr/local/bin/roblox-studio', display, vmId);
+        return {
+          success: true,
+          message:
+            'Đang mở Roblox Studio qua Wine Windows 10 (OpenGL renderer=gl, không gắn Hyperion).',
         };
       }
 
@@ -823,6 +999,16 @@ exit 1
         return {
           success: true,
           message: 'Đã gỡ cài đặt và xóa biểu tượng Roblox khỏi Desktop thành công.',
+        };
+      }
+      case 'roblox-studio': {
+        const shortcut = path.join(desktopDir, 'RobloxStudio.desktop');
+        const exe = path.join(downloadsDir, 'RobloxStudioInstaller.exe');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        if (fs.existsSync(exe)) fs.unlinkSync(exe);
+        return {
+          success: true,
+          message: 'Đã gỡ cài đặt và xóa biểu tượng Roblox Studio khỏi Desktop thành công.',
         };
       }
       case 'minecraft': {
