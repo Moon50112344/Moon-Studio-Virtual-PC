@@ -92,6 +92,18 @@ test('AppStoreService exposes Roblox Studio (Wine OpenGL) with clean launcher an
   const player = catalog.find((item) => item.id === 'roblox');
   assert.ok(player, 'roblox must exist in catalog');
   assert.match(player.description, /org\.vinegarhq\.Sober/);
+  assert.match(player.executablePath || '', /RobloxPlayerInstaller\.exe$/);
+  assert.doesNotMatch(player.executablePath || '', /RobloxPlayerLauncher\.exe/);
+
+  const playerLauncherPath = appStoreService.ensureRobloxLauncher();
+  const playerLauncherScript = fs.readFileSync(playerLauncherPath, 'utf8');
+  assert.match(playerLauncherScript, /RobloxPlayerInstaller\.exe/);
+  assert.match(playerLauncherScript, /403 Forbidden/);
+
+  const serviceSource = fs.readFileSync(path.resolve(process.cwd(), 'src/server/appStoreService.ts'), 'utf8');
+  assert.doesNotMatch(serviceSource, /MZ-ROBLOX-LAUNCHER-BINARY-PLACEHOLDER/);
+  assert.doesNotMatch(serviceSource, /STEAM-LAUNCHER-PLACEHOLDER/);
+  assert.doesNotMatch(serviceSource, /setup\.rbxcdn\.com\/RobloxPlayerLauncher\.exe/);
 
   const launcherPath = appStoreService.ensureRobloxStudioLauncher();
   const launcherScript = fs.readFileSync(launcherPath, 'utf8');

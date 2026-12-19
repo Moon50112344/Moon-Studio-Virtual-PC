@@ -2511,6 +2511,7 @@ export class VmManager {
         }
       }
     }, 15000);
+    this.healthCheckInterval.unref?.();
   }
 
   public shutdown(): void {

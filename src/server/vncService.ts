@@ -198,14 +198,21 @@ export class VncDesktopService {
     const mimeCacheHasLnk =
       fs.existsSync('/usr/share/applications/mimeinfo.cache') &&
       fs.readFileSync('/usr/share/applications/mimeinfo.cache', 'utf8').includes('application/x-ms-shortcut=wine-exe-runner.desktop');
+    const lnkIconPath = '/usr/share/icons/hicolor/scalable/mimetypes/application-x-ms-shortcut.svg';
+    const hasWineAppIcon =
+      fs.existsSync('/usr/share/icons/hicolor/scalable/apps/wine.svg') ||
+      fs.existsSync('/usr/share/icons/hicolor/scalable/apps/wine-stable.svg');
+    const needsLnkIcon = hasWineAppIcon && !fs.existsSync(lnkIconPath);
     const needsWine =
       hasAnyWine &&
       (!fs.existsSync(wineLauncherPath) ||
-        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V7') ||
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V8') ||
         !fs.existsSync(lnkMimeXmlPath) ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('application/x-wine-extension-lnk') ||
+        !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('<icon name="application-x-ms-shortcut"/>') ||
         !globsHasLnk ||
-        !mimeCacheHasLnk);
+        !mimeCacheHasLnk ||
+        needsLnkIcon);
     const moonTermPath = '/usr/local/bin/moon-terminal';
     const moonTermNeedsUpdate =
       !fs.existsSync(moonTermPath) ||
@@ -426,7 +433,8 @@ Categories=System;Utility;
         <match type="little32" value="0x00021401" offset="4"/>
       </match>
     </magic>
-    <generic-icon name="wine"/>
+    <icon name="application-x-ms-shortcut"/>
+    <generic-icon name="application-x-executable"/>
   </mime-type>
 </mime-info>
 `,
@@ -435,6 +443,32 @@ Categories=System;Utility;
           try {
             spawnSync('update-mime-database', ['/usr/share/mime'], { stdio: 'ignore', timeout: 4000 });
           } catch {}
+        }
+
+        // Install .lnk mimetype icon into hicolor so Thunar/xfdesktop render a real Wine shortcut icon instead of a blank page
+        try {
+          const wineSvgSrc = fs.existsSync('/usr/share/icons/hicolor/scalable/apps/wine.svg')
+            ? '/usr/share/icons/hicolor/scalable/apps/wine.svg'
+            : '/usr/share/icons/hicolor/scalable/apps/wine-stable.svg';
+          if (fs.existsSync(wineSvgSrc)) {
+            const mimeIconsDir = '/usr/share/icons/hicolor/scalable/mimetypes';
+            fs.mkdirSync(mimeIconsDir, { recursive: true });
+            const targetLink = path.join(mimeIconsDir, 'application-x-ms-shortcut.svg');
+            try {
+              if (fs.lstatSync(targetLink)) {
+                fs.unlinkSync(targetLink);
+              }
+            } catch {
+              // ignore if missing
+            }
+            fs.symlinkSync(wineSvgSrc, targetLink);
+            spawnSync('gtk-update-icon-cache', ['-f', '-t', '/usr/share/icons/hicolor'], {
+              stdio: 'ignore',
+              timeout: 4000,
+            });
+          }
+        } catch {
+          // ignore icon cache errors on read-only environments
         }
 
         const engrampaDesktop = '/usr/share/applications/engrampa.desktop';
@@ -934,7 +968,7 @@ ${panel1PluginIds}
           file: 'engrampa.desktop',
           name: 'Archive Manager',
           exec: 'engrampa',
-          icon: 'accessories-archiver',
+          icon: 'engrampa',
           comment: 'Extract and create ZIP, TAR, and 7z archives',
           bin: '/usr/bin/engrampa',
         },
@@ -950,7 +984,7 @@ ${panel1PluginIds}
           file: 'ristretto.desktop',
           name: 'Image Viewer',
           exec: 'ristretto',
-          icon: 'multimedia-photo-viewer',
+          icon: 'org.xfce.ristretto',
           comment: 'Open and inspect images',
           bin: '/usr/bin/ristretto',
         },
@@ -980,7 +1014,12 @@ ${panel1PluginIds}
         if (!fs.existsSync(item.bin)) continue;
         const dest = path.join(desktopDir, item.file);
         const existing = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : '';
-        if (force || !existing || (item.file === 'terminal.desktop' && !existing.includes('/usr/local/bin/moon-terminal'))) {
+        if (
+          force ||
+          !existing ||
+          !existing.includes(`Icon=${item.icon}`) ||
+          (item.file === 'terminal.desktop' && !existing.includes('/usr/local/bin/moon-terminal'))
+        ) {
           changedDesktop = true;
           const notifyFlag = item.file === 'terminal.desktop' ? 'false' : 'true';
           fs.writeFileSync(

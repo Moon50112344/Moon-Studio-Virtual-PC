@@ -165,16 +165,16 @@ if [ -n "$INSTALLED_EXE" ] && [ -f "$INSTALLED_EXE" ]; then
   exec "$RUNNER" "$INSTALLED_EXE" "$@"
 fi
 
-# 2. Otherwise launch downloaded installer .exe from Downloads
-for CANDIDATE in \\
-  "$BASE_HOME/Downloads/RobloxPlayerLauncher.exe" \\
-  "$BASE_HOME/Downloads/RobloxPlayerInstaller.exe"; do
-  if [ -f "$CANDIDATE" ] && [ -s "$CANDIDATE" ]; then
-    exec "$RUNNER" "$CANDIDATE" "$@"
-  fi
-done
+# 2. Otherwise launch current official installer .exe from Downloads
+if [ -f "$BASE_HOME/Downloads/RobloxPlayerInstaller.exe" ] && [ -s "$BASE_HOME/Downloads/RobloxPlayerInstaller.exe" ]; then
+  exec "$RUNNER" "$BASE_HOME/Downloads/RobloxPlayerInstaller.exe" "$@"
+fi
 
-MSG="Không tìm thấy tệp Roblox .exe (RobloxPlayerBeta.exe / RobloxPlayerLauncher.exe)."
+if [ -f "$BASE_HOME/Downloads/RobloxPlayerLauncher.exe" ]; then
+  MSG="Phát hiện RobloxPlayerLauncher.exe cũ (bị lỗi 403 Forbidden từ máy chủ S3 cũ của Roblox). Hãy gỡ và cài lại Roblox Player từ Kho Ứng Dụng để tải RobloxPlayerInstaller.exe mới nhất."
+else
+  MSG="Không tìm thấy tệp Roblox .exe (RobloxPlayerBeta.exe / RobloxPlayerInstaller.exe). Hãy cài đặt lại từ Kho Ứng Dụng."
+fi
 if command -v zenity >/dev/null 2>&1; then
   zenity --error --title="Roblox Player (Wine)" --text="$MSG" 2>/dev/null || true
 elif command -v xmessage >/dev/null 2>&1; then
@@ -363,7 +363,7 @@ exit 1
     switch (appId) {
       case 'roblox': {
         const desktopShortcut = path.join(desktopDir, 'Roblox.desktop');
-        const exePath = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
+        const exePath = path.join(downloadsDir, 'RobloxPlayerInstaller.exe');
         return fs.existsSync(desktopShortcut) || fs.existsSync(exePath);
       }
       case 'roblox-studio': {
@@ -425,13 +425,13 @@ exit 1
           'Bản Windows (.exe) tích hợp Hyperion/Byfron nên chỉ chạy trên Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough; container 4.19.0-gvisor không hỗ trợ). Trên Linux thật có systemd + Flatpak + kernel >= 5.11 hãy dùng Sober (org.vinegarhq.Sober — bản Roblox Android). Trong Debian 12 này hãy dùng Roblox Studio (Wine).',
         shortDesc: 'Cần Windows 10/11 gốc hoặc Sober (Android/Linux)',
         version: '2026.1',
-        size: '8.1 MB',
+        size: '13.9 MB',
         publisher: 'Roblox Corporation',
         badge: 'WIN 10/11 • SOBER',
         badgeColor: 'red',
         type: 'wine',
         desktopFile: path.join(desktopDir, 'Roblox.desktop'),
-        executablePath: path.join(downloadsDir, 'RobloxPlayerLauncher.exe'),
+        executablePath: path.join(downloadsDir, 'RobloxPlayerInstaller.exe'),
       },
       {
         id: 'roblox-studio',
@@ -584,29 +584,34 @@ exit 1
     switch (appId) {
       case 'roblox': {
         const iconPath = this.ensureRobloxIcon(vmId);
-        const exePath = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
+        const exePath = path.join(downloadsDir, 'RobloxPlayerInstaller.exe');
+        const legacyExePath = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
+        let downloadWarning = '';
 
-        // Step 1: Download official RobloxPlayerLauncher.exe if not present
+        // Remove deprecated RobloxPlayerLauncher.exe that fails with HTTP 403 on legacy S3
+        if (fs.existsSync(legacyExePath)) {
+          try {
+            fs.unlinkSync(legacyExePath);
+          } catch {
+            // ignore
+          }
+        }
+
+        // Step 1: Download current official RobloxPlayerInstaller.exe if not present
         if (!fs.existsSync(exePath) || fs.statSync(exePath).size < 1000000) {
           try {
-            serverLogger.info('AppStore', 'Downloading official RobloxPlayerLauncher.exe from setup.rbxcdn.com...');
+            serverLogger.info('AppStore', 'Downloading official RobloxPlayerInstaller.exe from setup.rbxcdn.com...');
             execSync(
-              `curl -L -s -o "${exePath}" "https://setup.rbxcdn.com/RobloxPlayerLauncher.exe"`,
-              { timeout: 60000 }
+              `curl -fL -sS --max-time 60 -o "${exePath}" "https://setup.rbxcdn.com/RobloxPlayerInstaller.exe"`,
+              { timeout: 65000 }
             );
             fs.chmodSync(exePath, 0o755);
             if (!vmId) {
               execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
             }
           } catch (err) {
-            serverLogger.warn('AppStore', `Could not download from rbxcdn, creating standalone wine launcher: ${err}`);
-            if (!fs.existsSync(exePath)) {
-              fs.writeFileSync(exePath, 'MZ-ROBLOX-LAUNCHER-BINARY-PLACEHOLDER');
-              fs.chmodSync(exePath, 0o755);
-              if (!vmId) {
-                execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
-              }
-            }
+            serverLogger.warn('AppStore', `Could not download RobloxPlayerInstaller.exe: ${err}`);
+            downloadWarning = ' (Lưu ý: không tải được từ setup.rbxcdn.com, hãy kiểm tra kết nối mạng rồi thử lại.)';
           }
         }
 
@@ -616,23 +621,27 @@ exit 1
         const shortcut = this.createDesktopShortcut({
           fileName: 'Roblox.desktop',
           name: 'Roblox Player (Wine)',
-          comment: 'Chạy trực tiếp Roblox .exe qua Wine (Windows 10) — không mở Chromium',
+          comment: 'Chạy trực tiếp RobloxPlayerInstaller.exe qua Wine (Windows 10) — không mở Chromium',
           execCommand: '/usr/local/bin/roblox',
           icon: iconPath,
           categories: 'Game;',
           vmId,
         });
 
-        // Step 3: Launch real Roblox .exe via Wine on the active X11 display
-        this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
+        const hasInstaller = fs.existsSync(exePath) && fs.statSync(exePath).size >= 1000000;
+        if (hasInstaller) {
+          // Step 3: Launch real Roblox .exe via Wine on the active X11 display
+          this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
+        }
 
         return {
-          success: true,
+          success: hasInstaller,
           appId: 'roblox',
-          message:
-            'Đã tạo shortcut Roblox Player (.exe) chạy trực tiếp qua Wine Windows 10 (không mở web). Lưu ý: Roblox Player gốc tích hợp Hyperion nên cần Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough; container 4.19.0-gvisor không hỗ trợ). Trên Linux thật có systemd + Flatpak + kernel >= 5.11 hãy dùng Sober (org.vinegarhq.Sober).',
+          message: hasInstaller
+            ? 'Đã tải RobloxPlayerInstaller.exe mới nhất và tạo shortcut chạy trực tiếp qua Wine Windows 10 (không mở web). Lưu ý: Roblox Player gốc tích hợp Hyperion nên cần Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough; container 4.19.0-gvisor không hỗ trợ). Trên Linux thật có systemd + Flatpak + kernel >= 5.11 hãy dùng Sober (org.vinegarhq.Sober).'
+            : `Chưa tải được RobloxPlayerInstaller.exe${downloadWarning}`,
           desktopFile: shortcut,
-          output: `Cài đặt Roblox (.exe) -> /usr/local/bin/roblox (Wine) -> Shortcut Desktop ${shortcut}`,
+          output: `Cài đặt Roblox (RobloxPlayerInstaller.exe) -> /usr/local/bin/roblox (Wine) -> Shortcut Desktop ${shortcut}`,
         };
       }
 
@@ -772,15 +781,17 @@ exit 1
         const winePrefix = resolveWinePrefixForVm(vmId, baseDir);
         fileTransferService.ensureWineWin10Prefix(winePrefix, baseDir);
         const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
-        if (!fs.existsSync(steamExe)) {
+        let downloadWarning = '';
+        if (!fs.existsSync(steamExe) || fs.statSync(steamExe).size < 100000) {
           try {
-            execSync(`curl -L -s -o "${steamExe}" "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"`, { timeout: 30000 });
+            execSync(`curl -fL -sS --max-time 45 -o "${steamExe}" "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"`, { timeout: 50000 });
             fs.chmodSync(steamExe, 0o755);
             if (!vmId) {
               execSync(`chown Administrator:Administrator "${steamExe}" 2>/dev/null || true`);
             }
-          } catch {
-            fs.writeFileSync(steamExe, 'STEAM-LAUNCHER-PLACEHOLDER');
+          } catch (err) {
+            serverLogger.warn('AppStore', `Could not download SteamSetup.exe: ${err}`);
+            downloadWarning = ' (Lưu ý: không tải được SteamSetup.exe, hãy kiểm tra mạng và thử lại.)';
           }
         }
 
@@ -798,12 +809,17 @@ exit 1
           vmId,
         });
 
-        this.launchCommandOnDisplay(`WINEPREFIX='${winePrefix}' ${wineCmd}`, display, vmId);
+        const hasInstaller = fs.existsSync(steamExe) && fs.statSync(steamExe).size >= 100000;
+        if (hasInstaller) {
+          this.launchCommandOnDisplay(`WINEPREFIX='${winePrefix}' ${wineCmd}`, display, vmId);
+        }
 
         return {
-          success: true,
+          success: hasInstaller,
           appId: 'steam',
-          message: 'Đã cài đặt Steam (Wine Windows 10) thành công! Bạn có thể mở Steam trực tiếp trên màn hình Desktop.',
+          message: hasInstaller
+            ? 'Đã cài đặt Steam (Wine Windows 10) thành công! Bạn có thể mở Steam trực tiếp trên màn hình Desktop.'
+            : `Chưa tải được SteamSetup.exe${downloadWarning}`,
           desktopFile: shortcut,
         };
       }
@@ -993,9 +1009,11 @@ exit 1
     switch (appId) {
       case 'roblox': {
         const shortcut = path.join(desktopDir, 'Roblox.desktop');
-        const exe = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
+        const exe = path.join(downloadsDir, 'RobloxPlayerInstaller.exe');
+        const legacyExe = path.join(downloadsDir, 'RobloxPlayerLauncher.exe');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         if (fs.existsSync(exe)) fs.unlinkSync(exe);
+        if (fs.existsSync(legacyExe)) fs.unlinkSync(legacyExe);
         return {
           success: true,
           message: 'Đã gỡ cài đặt và xóa biểu tượng Roblox khỏi Desktop thành công.',

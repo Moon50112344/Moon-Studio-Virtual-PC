@@ -489,6 +489,7 @@ describe('proxyon Backend Config, Exact ProxyScrape v4 Text API & Failover Tests
         // ignore
       }
       await vmManager.setGlobalProxyon(originalProxyon, { syncProxyScrape: false }).catch(() => null);
+      vmProxyBridgeManager.stopAll();
       server.close();
       server.closeAllConnections?.();
     }

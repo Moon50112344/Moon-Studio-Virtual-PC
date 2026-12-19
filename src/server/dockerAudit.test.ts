@@ -12,10 +12,18 @@ test('Dockerfile uses valid BuildKit heredoc COPY instructions without inline RU
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/wine-launcher$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/applications\/wine-exe-runner\.desktop$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/mime\/packages\/moon-ms-shortcut\.xml$/m);
-  assert.match(content, /MOON_WINE_LAUNCHER_V7/);
+  assert.match(content, /MOON_WINE_LAUNCHER_V8/);
+  assert.match(content, /application-x-ms-shortcut\.svg/);
+  assert.match(content, /gtk-update-icon-cache -f -t \/usr\/share\/icons\/hicolor/);
   assert.match(content, /update-mime-database \/usr\/share\/mime/);
   assert.match(content, /application\/x-ms-shortcut;/);
   assert.match(content, /NoDisplay=false/);
+
+  const vncContent = fs.readFileSync(path.resolve(process.cwd(), 'src/server/vncService.ts'), 'utf8');
+  assert.match(vncContent, /icon:\s*'engrampa'/);
+  assert.match(vncContent, /icon:\s*'org\.xfce\.ristretto'/);
+  assert.doesNotMatch(vncContent, /icon:\s*'accessories-archiver'/);
+  assert.doesNotMatch(vncContent, /icon:\s*'multimedia-photo-viewer'/);
 
   // Ensure heredoc terminator is never followed on the next line by && at instruction level
   assert.doesNotMatch(content, /WINE_WRAPPER\s*\n\s*&&/);

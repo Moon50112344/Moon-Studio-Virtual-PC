@@ -30,6 +30,7 @@ export class RdpSessionMonitor {
     this.intervalTimer = setInterval(() => {
       this.pollLogs();
     }, 1500);
+    this.intervalTimer.unref?.();
   }
 
   private pollLogs(): void {

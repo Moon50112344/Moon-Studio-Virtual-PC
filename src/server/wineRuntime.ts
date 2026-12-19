@@ -179,6 +179,7 @@ export function buildWineLauncherScript(): string {
 # MOON_WINE_LAUNCHER_V5: Disable WineDbg / AeDebug crash popups on helper subprocess exceptions
 # MOON_WINE_LAUNCHER_V6: Support Windows .lnk shortcut files via wine start /unix
 # MOON_WINE_LAUNCHER_V7: Run .lnk/.exe directly via Wine with accurate error reporting (no web redirect)
+# MOON_WINE_LAUNCHER_V8: Detect deprecated RobloxPlayerLauncher.exe (S3 403 Forbidden) and guide to RobloxPlayerInstaller.exe / Studio
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
 shift
@@ -304,23 +305,33 @@ case "$TARGET" in
   *.msi|*.MSI)
     exec "$WINE_BIN" msiexec /i "$TARGET" "$@"
     ;;
+  *[Rr][Oo][Bb][Ll][Oo][Xx][Pp][Ll][Aa][Yy][Ee][Rr][Ll][Aa][Uu][Nn][Cc][Hh][Ee][Rr].[Ee][Xx][Ee])
+    _MSG="$(printf 'Tệp RobloxPlayerLauncher.exe đã ngừng hoạt động (bị lỗi 403 Forbidden từ máy chủ S3 cũ của Roblox).\\n\\nHãy gỡ và tải lại từ Kho Ứng Dụng để sử dụng RobloxPlayerInstaller.exe mới nhất, hoặc dùng RobloxStudioInstaller.exe (Roblox Studio chạy được qua Wine OpenGL).')"
+    _show_err "Roblox Launcher đã cũ" "$_MSG"
+    exit 1
+    ;;
   *.lnk|*.LNK)
     _BASE="$(basename "$TARGET")"
     _LOG="/tmp/moon-wine-lnk.log"
     "$WINE_BIN" start /unix "$TARGET" "$@" >"$_LOG" 2>&1
     _RC=$?
-    if [ "$_RC" -ne 0 ] || grep -qiE "wine is not supported|hyperion|byfron" "$_LOG" 2>/dev/null; then
+    if [ "$_RC" -ne 0 ] || grep -qiE "wine is not supported|hyperion|byfron|HttpQueryInfo.*Forbidden|s3\\.amazonaws\\.com/setup\\.roblox" "$_LOG" 2>/dev/null; then
       _SNIP="$(head -c 260 "$_LOG" 2>/dev/null | tr '\\n' ' ')"
-      case "$_BASE" in
-        *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
-          _MSG="$(printf 'Không thể chạy "%s" qua Wine Linux (mã thoát: %s).\\n\\nRoblox Player gốc (.exe) tích hợp chống gian lận Hyperion/Byfron nên bị Roblox chặn trực tiếp trên Wine.\\n\\nChi tiết: %s\\n\\nPhương án thay thế thực tế:\\n- Roblox Studio: không bị Hyperion chặn, có thể chạy qua Wine / Vinegar.\\n- Linux thật (có systemd + Flatpak): dùng Sober (org.vinegarhq.Sober).\\n- Hoặc chạy trên Windows 10 gốc.' "$_BASE" "$_RC" "$_SNIP")"
-          _show_err "Roblox Player trên Wine" "$_MSG"
-          ;;
-        *)
-          _MSG="$(printf 'Không thể mở shortcut "%s" bằng Wine (mã thoát: %s).\\n\\nChi tiết: %s' "$_BASE" "$_RC" "$_SNIP")"
-          _show_err "Wine Shortcut" "$_MSG"
-          ;;
-      esac
+      if grep -qiE "HttpQueryInfo.*Forbidden|s3\\.amazonaws\\.com/setup\\.roblox" "$_LOG" 2>/dev/null; then
+        _MSG="$(printf 'Shortcut "%s" gọi bộ cài Roblox cũ (bị lỗi 403 Forbidden từ máy chủ S3 cũ).\\n\\nChi tiết: %s\\n\\nCách khắc phục: tải RobloxPlayerInstaller.exe mới nhất hoặc dùng RobloxStudioInstaller.exe (Wine OpenGL) từ Kho Ứng Dụng.' "$_BASE" "$_SNIP")"
+        _show_err "Roblox — Bộ cài cũ (403)" "$_MSG"
+      else
+        case "$_BASE" in
+          *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
+            _MSG="$(printf 'Không thể chạy "%s" qua Wine Linux (mã thoát: %s).\\n\\nRoblox Player gốc (.exe) tích hợp chống gian lận Hyperion/Byfron nên bị Roblox chặn trực tiếp trên Wine.\\n\\nChi tiết: %s\\n\\nPhương án thay thế thực tế:\\n- Roblox Studio: không bị Hyperion chặn, có thể chạy qua Wine / Vinegar.\\n- Linux thật (có systemd + Flatpak): dùng Sober (org.vinegarhq.Sober).\\n- Hoặc chạy trên Windows 10 gốc.' "$_BASE" "$_RC" "$_SNIP")"
+            _show_err "Roblox Player trên Wine" "$_MSG"
+            ;;
+          *)
+            _MSG="$(printf 'Không thể mở shortcut "%s" bằng Wine (mã thoát: %s).\\n\\nChi tiết: %s' "$_BASE" "$_RC" "$_SNIP")"
+            _show_err "Wine Shortcut" "$_MSG"
+            ;;
+        esac
+      fi
       [ "$_RC" -ne 0 ] && exit "$_RC"
       exit 1
     fi
