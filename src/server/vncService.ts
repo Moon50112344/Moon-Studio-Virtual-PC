@@ -192,11 +192,20 @@ export class VncDesktopService {
       fs.existsSync('/usr/bin/wine64') ||
       fs.existsSync('/usr/lib/wine/wine64');
     const lnkMimeXmlPath = '/usr/share/mime/packages/moon-ms-shortcut.xml';
+    const globsHasLnk =
+      fs.existsSync('/usr/share/mime/globs2') &&
+      fs.readFileSync('/usr/share/mime/globs2', 'utf8').includes('application/x-ms-shortcut');
+    const mimeCacheHasLnk =
+      fs.existsSync('/usr/share/applications/mimeinfo.cache') &&
+      fs.readFileSync('/usr/share/applications/mimeinfo.cache', 'utf8').includes('application/x-ms-shortcut=wine-exe-runner.desktop');
     const needsWine =
       hasAnyWine &&
       (!fs.existsSync(wineLauncherPath) ||
-        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V6') ||
-        !fs.existsSync(lnkMimeXmlPath));
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V7') ||
+        !fs.existsSync(lnkMimeXmlPath) ||
+        !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('application/x-wine-extension-lnk') ||
+        !globsHasLnk ||
+        !mimeCacheHasLnk);
     const moonTermPath = '/usr/local/bin/moon-terminal';
     const moonTermNeedsUpdate =
       !fs.existsSync(moonTermPath) ||
@@ -394,13 +403,13 @@ Exec=/usr/local/bin/wine-launcher %f
 Icon=wine
 Terminal=false
 NoDisplay=false
-MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-ms-shortcut;
+MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-ms-shortcut;application/x-ms-lnk;application/x-wine-extension-lnk;
 Categories=System;Utility;
 `,
           'utf8'
         );
 
-        // Register Windows .lnk shortcut MIME type so Thunar/XFCE desktop never shows "Open With: unknown"
+        // Register Windows .lnk shortcut MIME type & aliases so Thunar/XFCE desktop never shows "Open With: unknown"
         if (fs.existsSync('/usr/share/mime/packages')) {
           fs.writeFileSync(
             lnkMimeXmlPath,
@@ -408,6 +417,8 @@ Categories=System;Utility;
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-ms-shortcut">
     <comment>Windows Shortcut</comment>
+    <alias type="application/x-ms-lnk"/>
+    <alias type="application/x-wine-extension-lnk"/>
     <glob pattern="*.lnk"/>
     <glob pattern="*.LNK"/>
     <magic priority="60">
@@ -1023,6 +1034,8 @@ application/vnd.microsoft.portable-executable=wine-exe-runner.desktop
 application/x-msdownload=wine-exe-runner.desktop
 application/x-msi=wine-exe-runner.desktop
 application/x-ms-shortcut=wine-exe-runner.desktop
+application/x-ms-lnk=wine-exe-runner.desktop
+application/x-wine-extension-lnk=wine-exe-runner.desktop
 x-scheme-handler/http=moon-chromium.desktop
 x-scheme-handler/https=moon-chromium.desktop
 `,
@@ -1587,7 +1600,7 @@ ${allWorkspacesXml}
           }
         } catch {}
         const dCmd = desktopAliveForHome
-          ? 'sleep 0.25 && /usr/bin/xfdesktop --reload'
+          ? 'sleep 0.25 && (/usr/bin/thunar -q >/dev/null 2>&1 || true) && /usr/bin/xfdesktop --reload'
           : `sleep 0.25 && /usr/bin/xfdesktop --display ${slot.display}`;
         const d = spawn('/bin/sh', ['-c', dCmd], {
           env: refreshEnv,

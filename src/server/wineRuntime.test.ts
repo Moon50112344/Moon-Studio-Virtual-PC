@@ -65,15 +65,18 @@ test('resolveWinePrefixForVm places VM prefixes under /var/tmp/moon-wine outside
   assert.equal(resolveWinePrefixForVm(undefined, '/home/Administrator'), '/home/Administrator/.wine');
 });
 
-test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3/V4/V5/V6, .lnk support, AeDebug suppression, PulseAudio discovery, and wineserver -w safety', () => {
+test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3..V7, .lnk support, zero Chromium redirect, AeDebug suppression, PulseAudio discovery, and wineserver -w safety', () => {
   const script = buildWineLauncherScript();
   assert.match(script, /MOON_WINE_LAUNCHER_V3/);
   assert.match(script, /MOON_WINE_LAUNCHER_V4/);
   assert.match(script, /MOON_WINE_LAUNCHER_V5/);
   assert.match(script, /MOON_WINE_LAUNCHER_V6/);
+  assert.match(script, /MOON_WINE_LAUNCHER_V7/);
   assert.match(script, /\*\.lnk\|\*\.LNK/);
   assert.match(script, /start \/unix "\$TARGET"/);
-  assert.match(script, /\/usr\/local\/bin\/roblox/);
+  assert.doesNotMatch(script, /\/usr\/local\/bin\/roblox/);
+  assert.doesNotMatch(script, /chromium/i);
+  assert.doesNotMatch(script, /roblox\.com/i);
   assert.match(script, /ShowCrashDialog/);
   assert.match(script, /AeDebug/);
   assert.match(script, /PULSE_SERVER/);

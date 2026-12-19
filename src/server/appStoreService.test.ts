@@ -33,6 +33,17 @@ test('AppStoreService installs Roblox and creates Desktop shortcut', async () =>
   assert.ok(roblox);
   assert.equal(roblox.isInstalled, true);
 
+  // Verify Roblox launcher uses Wine directly with zero Chromium / web URL redirect
+  const launcherPath = appStoreService.ensureRobloxLauncher();
+  const launcherScript = fs.readFileSync(launcherPath, 'utf8');
+  assert.match(launcherScript, /MOON_ROBLOX_WINE_V1/);
+  assert.doesNotMatch(launcherScript, /chromium/i);
+  assert.doesNotMatch(launcherScript, /roblox\.com/i);
+
+  // Verify desktop shortcut never labels Roblox as Web / Cloud
+  const shortcutContent = fs.readFileSync(result.desktopFile, 'utf8');
+  assert.doesNotMatch(shortcutContent, /Web \/ Cloud/i);
+
   // Test uninstalling
   const uninst = appStoreService.uninstallApp('roblox');
   assert.equal(uninst.success, true);

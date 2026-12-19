@@ -637,7 +637,7 @@ export class FileTransferService {
         : `env WINEPREFIX="${winePrefix}" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" ${wineBin} "${filePath}"`;
 
       const robloxNotice = isRobloxExe
-        ? '\nLưu ý Roblox trên Linux/Wine: Đã chuyển Wine sang Windows 10 (Build 19045) để vượt lỗi Win 7/8.1, tuy nhiên chống gian lận Hyperion/Byfron của Roblox hiện chặn game 3D gốc chạy trong Wine Linux. Để chơi trực tiếp nên dùng trình duyệt Chromium (Cloud Gaming) hoặc máy ảo Windows 10 có KVM.'
+        ? '\nLưu ý Roblox trên Linux/Wine: Hệ thống chạy trực tiếp tệp .exe qua Wine Windows 10 (Build 19045), không chuyển hướng sang Chromium. Tuy nhiên Roblox Player gốc bị chống gian lận Hyperion/Byfron chặn vĩnh viễn trên Wine Linux (theo xác nhận chính thức của Roblox/VinegarHQ). Để chạy hợp lệ: dùng Roblox Studio qua Wine/Vinegar, Sober (Flatpak: org.vinegarhq.Sober) trên Linux thật có systemd, hoặc Windows 10 gốc.'
         : '';
 
       try {

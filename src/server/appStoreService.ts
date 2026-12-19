@@ -129,46 +129,60 @@ export class AppStoreService {
   }
 
   /**
-   * Ensures the native Roblox desktop client launcher is ready
+   * Ensures the Roblox Wine .exe launcher is ready (never redirects to Chromium / web URL)
    */
   public ensureRobloxLauncher(): string {
     const launcherPath = '/usr/local/bin/roblox';
-    const content = `#!/bin/bash
-# Official Real Roblox Player Launcher for Linux Desktop
-if [ -z "$DISPLAY" ]; then
-  ACTIVE_DISP=$(ps aux | grep -E "Xtigervnc|Xorg|Xvnc|xrdp" | grep -oE ":[0-9]+(\\.[0-9]+)?" | head -n 1)
-  if [ -z "$ACTIVE_DISP" ]; then
-    if [ -S "/tmp/.X11-unix/X10" ]; then
-      ACTIVE_DISP=":10"
-    elif [ -S "/tmp/.X11-unix/X1" ]; then
-      ACTIVE_DISP=":1"
-    elif [ -S "/tmp/.X11-unix/X0" ]; then
-      ACTIVE_DISP=":0"
-    else
-      ACTIVE_DISP=":10"
-    fi
+    const content = `#!/bin/sh
+# MOON_ROBLOX_WINE_V1: Launch real Roblox .exe directly via Wine
+BASE_HOME="\${HOME:-/home/Administrator}"
+if [ -z "$WINEPREFIX" ]; then
+  case "$BASE_HOME" in
+    */data/homes/*)
+      _VM_SEG=$(basename "$BASE_HOME")
+      export WINEPREFIX="/var/tmp/moon-wine/\${_VM_SEG:-vm-moon-win-01}"
+      ;;
+    *)
+      export WINEPREFIX="\${BASE_HOME}/.wine"
+      ;;
+  esac
+fi
+
+if [ -x /usr/local/bin/wine-launcher ]; then
+  RUNNER="/usr/local/bin/wine-launcher"
+else
+  RUNNER="$(command -v wine64 2>/dev/null || command -v wine 2>/dev/null || true)"
+fi
+
+if [ -z "$RUNNER" ]; then
+  echo "Wine binary not found." >&2
+  exit 127
+fi
+
+# 1. Prefer installed RobloxPlayerBeta.exe inside WINEPREFIX
+INSTALLED_EXE="$(find "$WINEPREFIX/drive_c" -maxdepth 6 -iname "RobloxPlayerBeta.exe" 2>/dev/null | head -n 1)"
+if [ -n "$INSTALLED_EXE" ] && [ -f "$INSTALLED_EXE" ]; then
+  exec "$RUNNER" "$INSTALLED_EXE" "$@"
+fi
+
+# 2. Otherwise launch downloaded installer .exe from Downloads
+for CANDIDATE in \\
+  "$BASE_HOME/Downloads/RobloxPlayerLauncher.exe" \\
+  "$BASE_HOME/Downloads/RobloxPlayerInstaller.exe"; do
+  if [ -f "$CANDIDATE" ] && [ -s "$CANDIDATE" ]; then
+    exec "$RUNNER" "$CANDIDATE" "$@"
   fi
-  export DISPLAY="$ACTIVE_DISP"
-fi
+done
 
-ROBLOX_CONF_DIR="\${HOME:-/home/Administrator}/.config/roblox"
-mkdir -p "$ROBLOX_CONF_DIR"
-if [ "$ROBLOX_CONF_DIR" = "/home/Administrator/.config/roblox" ]; then
-  chown -R Administrator:Administrator "$ROBLOX_CONF_DIR" 2>/dev/null || true
+MSG="Không tìm thấy tệp Roblox .exe (RobloxPlayerBeta.exe / RobloxPlayerLauncher.exe)."
+if command -v zenity >/dev/null 2>&1; then
+  zenity --error --title="Roblox Player (Wine)" --text="$MSG" 2>/dev/null || true
+elif command -v xmessage >/dev/null 2>&1; then
+  printf '%s\\n' "$MSG" | xmessage -center -file - >/dev/null 2>&1 || true
+else
+  printf '%s\\n' "$MSG" >&2
 fi
-
-exec chromium \\
-  --no-sandbox \\
-  --disable-dev-shm-usage \\
-  --app="https://www.roblox.com/games" \\
-  --class="RobloxPlayer" \\
-  --name="Roblox Player" \\
-  --window-size=1280,800 \\
-  --start-maximized \\
-  --user-data-dir="$ROBLOX_CONF_DIR" \\
-  --enable-webgl \\
-  --ignore-gpu-blocklist \\
-  "$@" &
+exit 1
 `;
     try {
       fs.writeFileSync(launcherPath, content, { encoding: 'utf8', mode: 0o755 });
@@ -482,27 +496,27 @@ exec chromium \\
 
         this.ensureRobloxLauncher();
 
-        // Step 2: Create Roblox Desktop Shortcut
+        // Step 2: Create Roblox Desktop Shortcut (runs real .exe via Wine, never Chromium)
         const shortcut = this.createDesktopShortcut({
           fileName: 'Roblox.desktop',
-          name: 'Roblox (Web / Cloud)',
-          comment: 'Mở Roblox trên Chromium (bản .exe bị Hyperion chặn trên Wine Linux)',
+          name: 'Roblox Player (Wine)',
+          comment: 'Chạy trực tiếp Roblox .exe qua Wine (Windows 10) — không mở Chromium',
           execCommand: '/usr/local/bin/roblox',
           icon: iconPath,
-          categories: 'Game;Network;',
+          categories: 'Game;',
           vmId,
         });
 
-        // Step 3: Launch Real Roblox Player on the active X11 display
+        // Step 3: Launch real Roblox .exe via Wine on the active X11 display
         this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
 
         return {
           success: true,
           appId: 'roblox',
           message:
-            'Đã cài đặt Roblox Player trên Desktop (mở trang web Roblox trên Chromium). Lưu ý: Roblox gốc (.exe) bị chống gian lận Hyperion chặn trên Wine Linux; bạn có thể đăng nhập chơi Cloud Gaming trên Chromium hoặc tạo máy ảo Windows 10 có KVM.',
+            'Đã tạo shortcut Roblox Player (.exe) chạy trực tiếp qua Wine Windows 10 (đã bỏ mở Chromium). Lưu ý: Roblox Player gốc vẫn bị chống gian lận Hyperion/Byfron chặn vĩnh viễn trên Wine; Roblox Studio có thể chạy qua Wine/Vinegar, hoặc dùng Sober (Flatpak) trên Linux thật có systemd / Windows 10 gốc.',
           desktopFile: shortcut,
-          output: `Cài đặt Roblox hoàn tất -> Trình khởi chạy /usr/local/bin/roblox -> Shortcut Desktop ${shortcut}`,
+          output: `Cài đặt Roblox (.exe) -> /usr/local/bin/roblox (Wine) -> Shortcut Desktop ${shortcut}`,
         };
       }
 
@@ -721,7 +735,7 @@ exec chromium \\
         return {
           success: true,
           message:
-            'Đang mở Roblox Web / Cloud Gaming trên Chromium (bản Roblox .exe gốc bị chống gian lận Hyperion chặn trên Wine Linux).',
+            'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10 (không mở Chromium). Lưu ý: Roblox Player bị Hyperion/Byfron chặn trên Wine Linux.',
         };
       }
 

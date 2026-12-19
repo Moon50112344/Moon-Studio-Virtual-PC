@@ -11,6 +11,11 @@ test('Dockerfile uses valid BuildKit heredoc COPY instructions without inline RU
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/download-windows-iso\.sh$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/wine-launcher$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/applications\/wine-exe-runner\.desktop$/m);
+  assert.match(content, /^COPY <<'EOF' \/usr\/share\/mime\/packages\/moon-ms-shortcut\.xml$/m);
+  assert.match(content, /MOON_WINE_LAUNCHER_V7/);
+  assert.match(content, /update-mime-database \/usr\/share\/mime/);
+  assert.match(content, /application\/x-ms-shortcut;/);
+  assert.match(content, /NoDisplay=false/);
 
   // Ensure heredoc terminator is never followed on the next line by && at instruction level
   assert.doesNotMatch(content, /WINE_WRAPPER\s*\n\s*&&/);

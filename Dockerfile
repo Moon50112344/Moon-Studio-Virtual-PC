@@ -198,8 +198,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 COPY <<'EOF' /usr/local/bin/wine-launcher
-#!/usr/bin/env bash
-# MOON_WINE_LAUNCHER_V5: 32/64-bit Wine Windows 10 runner (non-destructive prefix upgrade + no AeDebug popup)
+#!/bin/sh
+# MOON_WINE_LAUNCHER_V7: 32/64-bit Wine Windows 10 runner (.exe/.msi/.lnk, direct Wine only)
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
 shift
@@ -258,9 +258,42 @@ REG
   fi
   touch "$WINEPREFIX/.moon-win10-v1" "$WINEPREFIX/.moon-win10-v2" "$WINEPREFIX/.moon-win10-v3"
 fi
+_show_err() {
+  _TITLE="$1"
+  _TEXT="$2"
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --title="$_TITLE" --text="$_TEXT" 2>/dev/null || true
+  elif command -v xmessage >/dev/null 2>&1; then
+    printf '%s\n' "$_TEXT" | xmessage -center -file - >/dev/null 2>&1 || true
+  else
+    printf '%s\n' "$_TEXT" >&2
+  fi
+}
 case "$TARGET" in
   *.msi|*.MSI)
     exec wine msiexec /i "$TARGET" "$@"
+    ;;
+  *.lnk|*.LNK)
+    _BASE="$(basename "$TARGET")"
+    _LOG="/tmp/moon-wine-lnk.log"
+    wine start /unix "$TARGET" "$@" >"$_LOG" 2>&1
+    _RC=$?
+    if [ "$_RC" -ne 0 ] || grep -qiE "wine is not supported|hyperion|byfron" "$_LOG" 2>/dev/null; then
+      _SNIP="$(head -c 260 "$_LOG" 2>/dev/null | tr '\n' ' ')"
+      case "$_BASE" in
+        *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
+          _MSG="$(printf 'Không thể chạy "%s" qua Wine Linux (mã thoát: %s).\n\nRoblox Player gốc (.exe) tích hợp chống gian lận Hyperion/Byfron nên bị Roblox chặn trực tiếp trên Wine.\n\nChi tiết: %s\n\nPhương án thay thế thực tế:\n- Roblox Studio: không bị Hyperion chặn, có thể chạy qua Wine / Vinegar.\n- Linux thật (có systemd + Flatpak): dùng Sober (org.vinegarhq.Sober).\n- Hoặc chạy trên Windows 10 gốc.' "$_BASE" "$_RC" "$_SNIP")"
+          _show_err "Roblox Player trên Wine" "$_MSG"
+          ;;
+        *)
+          _MSG="$(printf 'Không thể mở shortcut "%s" bằng Wine (mã thoát: %s).\n\nChi tiết: %s' "$_BASE" "$_RC" "$_SNIP")"
+          _show_err "Wine Shortcut" "$_MSG"
+          ;;
+      esac
+      [ "$_RC" -ne 0 ] && exit "$_RC"
+      exit 1
+    fi
+    exit 0
     ;;
   *)
     exec wine "$TARGET" "$@"
@@ -271,17 +304,39 @@ EOF
 COPY <<'EOF' /usr/share/applications/wine-exe-runner.desktop
 [Desktop Entry]
 Type=Application
-Name=Wine Windows Program Loader
-Comment=Run Windows executable (.exe / .msi) via Wine
+Name=Run Windows Application / Shortcut (Wine)
+Comment=Launch Windows .exe, .msi, or .lnk shortcut with Wine
 Exec=/usr/local/bin/wine-launcher %f
+Icon=wine
 Terminal=false
-Categories=System;Emulator;
-MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;
-NoDisplay=true
+NoDisplay=false
+MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-ms-shortcut;application/x-ms-lnk;application/x-wine-extension-lnk;
+Categories=System;Utility;
+EOF
+
+COPY <<'EOF' /usr/share/mime/packages/moon-ms-shortcut.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-ms-shortcut">
+    <comment>Windows Shortcut</comment>
+    <alias type="application/x-ms-lnk"/>
+    <alias type="application/x-wine-extension-lnk"/>
+    <glob pattern="*.lnk"/>
+    <glob pattern="*.LNK"/>
+    <magic priority="60">
+      <match type="little32" value="0x0000004c" offset="0">
+        <match type="little32" value="0x00021401" offset="4"/>
+      </match>
+    </magic>
+    <generic-icon name="wine"/>
+  </mime-type>
+</mime-info>
 EOF
 
 RUN chmod 755 /usr/local/bin/wine-launcher \
+  && chmod 644 /usr/share/mime/packages/moon-ms-shortcut.xml \
   && (sed -i 's/application\/x-ms-dos-executable;//g' /usr/share/applications/engrampa.desktop || true) \
+  && (update-mime-database /usr/share/mime || true) \
   && (update-desktop-database /usr/share/applications || true)
 
 WORKDIR /app
