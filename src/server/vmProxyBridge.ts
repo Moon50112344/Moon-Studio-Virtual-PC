@@ -334,6 +334,22 @@ export function openHttpConnectTunnel(
   });
 }
 
+function decodeChunkedBody(buf: Buffer): Buffer {
+  const parts: Buffer[] = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    const lineEnd = buf.indexOf('\r\n', offset);
+    if (lineEnd === -1) break;
+    const sizeHex = buf.subarray(offset, lineEnd).toString('ascii').split(';')[0].trim();
+    const size = parseInt(sizeHex, 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    offset = lineEnd + 2;
+    parts.push(buf.subarray(offset, Math.min(offset + size, buf.length)));
+    offset += size + 2;
+  }
+  return Buffer.concat(parts);
+}
+
 async function fetchJsonThroughGateway(
   upstream: UpstreamGatewayConfig,
   targetUrl: string,
@@ -359,12 +375,14 @@ async function fetchJsonThroughGateway(
     tunnelSocket = await openHttpConnectTunnel(upstream, parsed.hostname, port, timeoutMs);
   }
 
+  // Send raw HTTP/1.1 directly on the established proxy tunnel (or TLS over tunnel)
+  // so Node.js globalAgent can NEVER silently bypass the proxy tunnel!
   return new Promise((resolve, reject) => {
-    const finishSocket = isHttps
+    let done = false;
+    const finishSocket: net.Socket = isHttps
       ? tls.connect({ socket: tunnelSocket, servername: parsed.hostname, rejectUnauthorized: false })
       : tunnelSocket;
 
-    let done = false;
     const timer = setTimeout(() => {
       if (!done) {
         done = true;
@@ -381,47 +399,58 @@ async function fetchJsonThroughGateway(
       reject(err);
     };
 
+    const chunks: Buffer[] = [];
+    const sendHttpRequest = () => {
+      if (done) return;
+      const reqPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+      const rawReq = [
+        `GET ${reqPath} HTTP/1.1`,
+        `Host: ${parsed.host}`,
+        'User-Agent: MoonStudio-IP-Verifier/1.0',
+        'Accept: application/json',
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n');
+      finishSocket.write(rawReq);
+    };
+
     finishSocket.once('error', fail);
+    if (isHttps) {
+      finishSocket.once('secureConnect', sendHttpRequest);
+    } else {
+      sendHttpRequest();
+    }
 
-    const reqFn = isHttps ? https.request : http.request;
-    const req = reqFn(
-      {
-        hostname: parsed.hostname,
-        port,
-        path: `${parsed.pathname}${parsed.search}`,
-        method: 'GET',
-        createConnection: () => finishSocket,
-        headers: {
-          Host: parsed.host,
-          'User-Agent': 'MoonStudio-IP-Verifier/1.0',
-          Accept: 'application/json',
-          Connection: 'close',
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          try {
-            const body = Buffer.concat(chunks).toString('utf8').trim();
-            if ((res.statusCode || 500) >= 400) {
-              return reject(new Error(`HTTP ${res.statusCode} from probe ${parsed.hostname}`));
-            }
-            resolve(JSON.parse(body) as Record<string, unknown>);
-          } catch (err) {
-            reject(err);
-          } finally {
-            finishSocket.destroy();
-          }
-        });
+    finishSocket.on('data', (c: Buffer) => chunks.push(c));
+    finishSocket.on('end', () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        const raw = Buffer.concat(chunks);
+        const headerEnd = raw.indexOf('\r\n\r\n');
+        if (headerEnd === -1) {
+          return reject(new Error(`Empty or malformed HTTP response through ${upstream.ipAddress}`));
+        }
+        const headerText = raw.subarray(0, headerEnd).toString('utf8');
+        const statusLine = headerText.split('\r\n')[0] || '';
+        const statusCode = Number(statusLine.split(' ')[1] || 0);
+        if (statusCode < 200 || statusCode >= 400) {
+          return reject(new Error(`HTTP ${statusCode || statusLine} from probe ${parsed.hostname}`));
+        }
+        let bodyBuf: Buffer = raw.subarray(headerEnd + 4);
+        if (/transfer-encoding:\s*chunked/i.test(headerText)) {
+          bodyBuf = decodeChunkedBody(bodyBuf);
+        }
+        const body = bodyBuf.toString('utf8').trim();
+        resolve(JSON.parse(body) as Record<string, unknown>);
+      } catch (err) {
+        reject(err);
+      } finally {
+        finishSocket.destroy();
       }
-    );
-
-    req.once('error', fail);
-    req.end();
+    });
   });
 }
 
@@ -616,6 +645,8 @@ export class VmProxyBridgeManager {
       if (upstream.protocol === 'socks5') {
         openSocks5Tunnel(upstream, parsed.hostname, targetPort, 8000)
           .then((tunnelSock) => {
+            const tunnelAgent = new http.Agent({ keepAlive: false });
+            (tunnelAgent as http.Agent & { createConnection: () => net.Socket }).createConnection = () => tunnelSock;
             const proxyReq = http.request(
               {
                 hostname: parsed.hostname,
@@ -623,7 +654,7 @@ export class VmProxyBridgeManager {
                 path: `${parsed.pathname}${parsed.search}`,
                 method: clientReq.method,
                 headers: { ...clientReq.headers, host: parsed.host },
-                createConnection: () => tunnelSock,
+                agent: tunnelAgent,
               },
               (proxyRes) => {
                 clientRes.writeHead(proxyRes.statusCode || 502, proxyRes.headers);

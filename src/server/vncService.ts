@@ -191,10 +191,12 @@ export class VncDesktopService {
       fs.existsSync('/usr/bin/wine') ||
       fs.existsSync('/usr/bin/wine64') ||
       fs.existsSync('/usr/lib/wine/wine64');
+    const lnkMimeXmlPath = '/usr/share/mime/packages/moon-ms-shortcut.xml';
     const needsWine =
       hasAnyWine &&
       (!fs.existsSync(wineLauncherPath) ||
-        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V5'));
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V6') ||
+        !fs.existsSync(lnkMimeXmlPath));
     const moonTermPath = '/usr/local/bin/moon-terminal';
     const moonTermNeedsUpdate =
       !fs.existsSync(moonTermPath) ||
@@ -386,17 +388,43 @@ esac
           wineDesktopPath,
           `[Desktop Entry]
 Type=Application
-Name=Run Windows Application (Wine)
-Comment=Launch Windows .exe or .msi software with Wine
+Name=Run Windows Application / Shortcut (Wine)
+Comment=Launch Windows .exe, .msi, or .lnk shortcut with Wine
 Exec=/usr/local/bin/wine-launcher %f
 Icon=wine
 Terminal=false
 NoDisplay=false
-MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;application/x-msdownload;
+MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-ms-shortcut;
 Categories=System;Utility;
 `,
           'utf8'
         );
+
+        // Register Windows .lnk shortcut MIME type so Thunar/XFCE desktop never shows "Open With: unknown"
+        if (fs.existsSync('/usr/share/mime/packages')) {
+          fs.writeFileSync(
+            lnkMimeXmlPath,
+            `<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-ms-shortcut">
+    <comment>Windows Shortcut</comment>
+    <glob pattern="*.lnk"/>
+    <glob pattern="*.LNK"/>
+    <magic priority="60">
+      <match type="little32" value="0x0000004c" offset="0">
+        <match type="little32" value="0x00021401" offset="4"/>
+      </match>
+    </magic>
+    <generic-icon name="wine"/>
+  </mime-type>
+</mime-info>
+`,
+            { encoding: 'utf8', mode: 0o644 }
+          );
+          try {
+            spawnSync('update-mime-database', ['/usr/share/mime'], { stdio: 'ignore', timeout: 4000 });
+          } catch {}
+        }
 
         const engrampaDesktop = '/usr/share/applications/engrampa.desktop';
         if (fs.existsSync(engrampaDesktop)) {
@@ -985,7 +1013,7 @@ StartupNotify=${notifyFlag}
         } catch {}
       }
 
-      // Per-VM user MIME defaults so .exe / .msi always open with Wine
+      // Per-VM user MIME defaults so .exe / .msi / .lnk shortcuts always open with Wine
       const mimeAppsPath = path.join(homeDir, '.config', 'mimeapps.list');
       fs.writeFileSync(
         mimeAppsPath,
@@ -994,6 +1022,7 @@ application/x-ms-dos-executable=wine-exe-runner.desktop
 application/vnd.microsoft.portable-executable=wine-exe-runner.desktop
 application/x-msdownload=wine-exe-runner.desktop
 application/x-msi=wine-exe-runner.desktop
+application/x-ms-shortcut=wine-exe-runner.desktop
 x-scheme-handler/http=moon-chromium.desktop
 x-scheme-handler/https=moon-chromium.desktop
 `,

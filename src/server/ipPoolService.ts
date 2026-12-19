@@ -14,8 +14,24 @@ import {
   resolveCountryNameFromCode,
   vmProxyBridgeManager,
 } from './vmProxyBridge';
+import {
+  FREE_PROXY_WARNING,
+  HOST_EXPOSURE_WARNING,
+  PROXYSCRAPE_API_URL,
+  PROXYSCRAPE_REFERENCE_URL,
+  ProxyOnValue,
+} from '../utils/networkWarnings';
 
-export type IpSelectionMode = 'random' | 'select_available' | 'use_my_ip' | 'import_my_ip' | 'private_only';
+export type { ProxyOnValue };
+export { FREE_PROXY_WARNING, HOST_EXPOSURE_WARNING, PROXYSCRAPE_API_URL, PROXYSCRAPE_REFERENCE_URL };
+
+export type IpSelectionMode =
+  | 'random'
+  | 'select_available'
+  | 'use_my_ip'
+  | 'import_my_ip'
+  | 'private_only'
+  | 'direct_host_egress';
 export type IpRecordStatus = 'AVAILABLE' | 'RESERVED' | 'ASSIGNED' | 'EXPIRED' | 'DISABLED';
 export type IpType = 'host_egress' | 'datacenter' | 'residential' | 'isp' | 'floating_ip' | 'user_imported' | 'private_subnet_only';
 export type RoutingCapability = 'host_nat_only' | 'dedicated_proxy_tunnel' | 'dedicated_interface';
@@ -90,6 +106,7 @@ export interface NetworkIpRequestInput {
   mode?: IpSelectionMode | string | null;
   ipRecordId?: string | null;
   countryCode?: string | null;
+  protocol?: ProxyGatewayProtocol | 'ANY' | string | null;
   provider?: string | null;
   strictCountry?: boolean | null;
   requireDedicatedIp?: boolean | null;
@@ -116,6 +133,7 @@ export interface NormalizedNetworkIpRequest {
   mode: IpSelectionMode;
   ipRecordId: string | null;
   countryCode: string;
+  protocolFilter: ProxyGatewayProtocol | 'ANY';
   provider: string;
   strictCountry: boolean;
   requireDedicatedIp: boolean;
@@ -142,7 +160,7 @@ export interface VmNetworkAssignment {
   provider: string;
   ipType: IpType | 'shared_nat_egress';
   routingCapability: RoutingCapability;
-  status: 'RESERVED' | 'ASSIGNED' | 'EXPIRED' | 'UNASSIGNED';
+  status: 'RESERVED' | 'ASSIGNED' | 'EXPIRED' | 'UNASSIGNED' | 'DIRECT_HOST_EGRESS';
   privateIp: string;
   privateSubnetCidr: string;
   privateGatewayIp: string;
@@ -198,6 +216,174 @@ export interface ProbeFnOverride {
 const VALID_MODES = new Set<IpSelectionMode>(['random', 'select_available', 'use_my_ip', 'import_my_ip', 'private_only']);
 const VALID_PROTOCOLS = new Set<ProxyGatewayProtocol>(['direct-host', 'http', 'https', 'socks5', 'direct-routed']);
 
+export const PROXYSCRAPE_API_V4_URL = PROXYSCRAPE_API_URL;
+export type ProxyonConfigSource =
+  | 'env'
+  | 'config_file'
+  | 'default'
+  | 'explicit_option'
+  | 'invalid_env_locked';
+
+export function parseProxyonValue(raw: unknown): ProxyOnValue {
+  if (raw === undefined || raw === null) {
+    return 'true';
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      return 'true';
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower === 'true' || lower === 'false') {
+      return lower as ProxyOnValue;
+    }
+  }
+  throw new IpPoolError(
+    'INVALID_PROXYON_VALUE',
+    400,
+    `Giá trị cấu hình proxyon không hợp lệ: '${String(raw)}'. Chỉ chấp nhận "true" hoặc "false" (mặc định: "true").`
+  );
+}
+
+export interface ParsedProxyScrapeCandidate {
+  ipAddress: string;
+  port: number;
+  protocol: ProxyGatewayProtocol;
+  countryCode: string;
+  countryName: string;
+  region: string;
+  provider: string;
+  latencyMs: number | null;
+}
+
+export function parseProxyScrapeResponse(
+  rawBody: unknown,
+  defaultProtocol: ProxyGatewayProtocol = 'http'
+): ParsedProxyScrapeCandidate[] {
+  const results: ParsedProxyScrapeCandidate[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (cand: {
+    ip: string;
+    port: number;
+    protocol?: string;
+    countryCode?: string;
+    countryName?: string;
+    region?: string;
+    latencyMs?: number | null;
+  }) => {
+    const cleanIp = (cand.ip || '').trim();
+    if (!isValidIpAddress(cleanIp)) return;
+    if (!Number.isInteger(cand.port) || cand.port < 1 || cand.port > 65535) return;
+    const rawProto = (cand.protocol || defaultProtocol).trim().toLowerCase();
+    const proto: ProxyGatewayProtocol =
+      rawProto === 'socks5' || rawProto === 'https' || rawProto === 'http'
+        ? (rawProto as ProxyGatewayProtocol)
+        : defaultProtocol;
+    const key = `${proto}:${cleanIp.toLowerCase()}:${cand.port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const cc = (cand.countryCode || 'UNKNOWN').trim().toUpperCase() || 'UNKNOWN';
+    results.push({
+      ipAddress: cleanIp,
+      port: cand.port,
+      protocol: proto,
+      countryCode: cc,
+      countryName: cand.countryName?.trim() || resolveCountryNameFromCode(cc),
+      region: cand.region?.trim() || 'ProxyScrape Free Pool',
+      provider: 'proxyscrape',
+      latencyMs: typeof cand.latencyMs === 'number' && Number.isFinite(cand.latencyMs) ? Math.round(cand.latencyMs) : null,
+    });
+  };
+
+  let parsedObj: unknown = rawBody;
+  if (typeof rawBody === 'string') {
+    const trimmed = rawBody.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        parsedObj = JSON.parse(trimmed);
+      } catch {
+        parsedObj = trimmed;
+      }
+    }
+  }
+
+  if (parsedObj && typeof parsedObj === 'object') {
+    const list = Array.isArray(parsedObj)
+      ? parsedObj
+      : Array.isArray((parsedObj as { proxies?: unknown[] }).proxies)
+      ? (parsedObj as { proxies: unknown[] }).proxies
+      : [];
+
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as {
+        alive?: boolean;
+        ip?: string;
+        port?: number | string;
+        protocol?: string;
+        proxy?: string;
+        timeout?: number;
+        average_timeout?: number;
+        ip_data?: {
+          country?: string;
+          countryCode?: string;
+          city?: string;
+          regionName?: string;
+          isp?: string;
+        };
+      };
+      if (obj.alive === false) continue;
+
+      let ip = typeof obj.ip === 'string' ? obj.ip.trim() : '';
+      let port = obj.port !== undefined ? Number(obj.port) : 0;
+      let proto = typeof obj.protocol === 'string' ? obj.protocol : defaultProtocol;
+
+      if ((!ip || !port) && typeof obj.proxy === 'string') {
+        const match = obj.proxy.trim().match(/^(?:(https?|socks5):\/\/)?([0-9a-fA-F:.]+):(\d{1,5})$/i);
+        if (match) {
+          if (match[1]) proto = match[1].toLowerCase();
+          ip = match[2];
+          port = Number(match[3]);
+        }
+      }
+
+      const regionParts = [obj.ip_data?.city, obj.ip_data?.regionName].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      );
+      pushCandidate({
+        ip,
+        port,
+        protocol: proto,
+        countryCode: obj.ip_data?.countryCode,
+        countryName: obj.ip_data?.country,
+        region: regionParts.join(', ') || obj.ip_data?.isp || 'ProxyScrape Free Pool',
+        latencyMs: obj.average_timeout ?? obj.timeout ?? null,
+      });
+    }
+    return results;
+  }
+
+  if (typeof parsedObj === 'string') {
+    for (const line of parsedObj.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (!clean || clean.startsWith('#')) continue;
+      const match = clean.match(/^(?:(https?|socks5):\/\/)?(\[?[0-9a-fA-F:.]+\]?):(\d{1,5})$/i);
+      if (!match) continue;
+      const rawIp = match[2].replace(/^\[|\]$/g, '');
+      const port = Number(match[3]);
+      pushCandidate({
+        ip: rawIp,
+        port,
+        protocol: match[1] ? match[1].toLowerCase() : defaultProtocol,
+      });
+    }
+  }
+
+  return results;
+}
+
 export function defaultPortForProtocol(protocol: ProxyGatewayProtocol): number | null {
   switch (protocol) {
     case 'http':
@@ -236,6 +422,18 @@ export function normalizeAndApplyNetworkDefaults(
     countryCode = input.countryCode.trim().toUpperCase();
   } else {
     appliedDefaults.push('countryCode=ANY');
+  }
+
+  let protocolFilter: ProxyGatewayProtocol | 'ANY' = 'ANY';
+  if (typeof input.protocol === 'string' && input.protocol.trim().length > 0) {
+    const cleanProto = input.protocol.trim().toLowerCase();
+    if (cleanProto === 'any') {
+      protocolFilter = 'ANY';
+    } else if (VALID_PROTOCOLS.has(cleanProto as ProxyGatewayProtocol) && cleanProto !== 'direct-host') {
+      protocolFilter = cleanProto as ProxyGatewayProtocol;
+    }
+  } else {
+    appliedDefaults.push('protocolFilter=ANY');
   }
 
   let provider = 'ANY';
@@ -298,6 +496,7 @@ export function normalizeAndApplyNetworkDefaults(
     mode,
     ipRecordId,
     countryCode,
+    protocolFilter,
     provider,
     strictCountry,
     requireDedicatedIp,
@@ -326,11 +525,18 @@ export class IpPoolError extends Error {
 
 export class IpPoolService {
   private registryPath: string;
+  private networkConfigPath: string;
   private vaultKeyPath: string;
   private vaultKey: Buffer | null = null;
   private records: Map<string, IpPoolRecord> = new Map();
   private vmSlotMap: Map<string, number> = new Map();
   private mutexTail: Promise<void> = Promise.resolve();
+  private proxyon: ProxyOnValue = 'true';
+  private proxyonSource: ProxyonConfigSource = 'default';
+  private proxyonConfigError: string | null = null;
+  private activeProxyScrapeController: AbortController | null = null;
+  private fetchFn: typeof fetch = fetch;
+  private proxyScrapeEnabled: boolean;
   private hostEgressInfo: {
     ip: string | null;
     countryCode: string | null;
@@ -349,11 +555,15 @@ export class IpPoolService {
   private probeOverride: ProbeFnOverride | null = null;
   private allowPrivateGatewaysForTest = false;
   private expiryReaperInterval: NodeJS.Timeout | null = null;
+  private proxyScrapeRefreshInterval: NodeJS.Timeout | null = null;
 
   constructor(options?: {
     dataDir?: string;
     probeOverride?: ProbeFnOverride;
     allowPrivateGatewaysForTest?: boolean;
+    proxyon?: ProxyOnValue;
+    fetchFn?: typeof fetch;
+    proxyScrapeEnabled?: boolean;
   }) {
     const dataDir = options?.dataDir || path.resolve(process.cwd(), 'data');
     try {
@@ -362,16 +572,177 @@ export class IpPoolService {
       // ignore
     }
     this.registryPath = path.join(dataDir, 'ip-registry.json');
+    this.networkConfigPath = path.join(dataDir, 'network-config.json');
     this.vaultKeyPath = path.join(dataDir, '.ip-vault.key');
     this.probeOverride = options?.probeOverride || null;
     this.allowPrivateGatewaysForTest =
       Boolean(options?.allowPrivateGatewaysForTest) || process.env.ALLOW_LOCAL_PROXY_FOR_TEST === 'true';
+    if (options?.fetchFn) {
+      this.fetchFn = options.fetchFn;
+    }
+    const isTestHarness = Boolean(options?.probeOverride && options?.proxyScrapeEnabled === undefined && !options?.fetchFn);
+    this.proxyScrapeEnabled =
+      options?.proxyScrapeEnabled ??
+      (isTestHarness ? false : process.env.PROXYSCRAPE_ENABLED !== 'false');
 
+    this.loadNetworkConfig(options?.proxyon);
     this.loadRegistry();
+  }
+
+  private loadNetworkConfig(explicitInitial?: ProxyOnValue): void {
+    this.proxyonConfigError = null;
+    try {
+      if (explicitInitial !== undefined) {
+        this.proxyon = parseProxyonValue(explicitInitial);
+        this.proxyonSource = 'explicit_option';
+        return;
+      }
+
+      // 1. Backend environment variables ALWAYS take priority over persisted config file
+      const envKey = process.env.proxyon !== undefined ? 'proxyon' : process.env.PROXYON !== undefined ? 'PROXYON' : null;
+      if (envKey !== null) {
+        const envRaw = process.env[envKey];
+        if (typeof envRaw === 'string' && envRaw.trim() !== '') {
+          try {
+            this.proxyon = parseProxyonValue(envRaw);
+            this.proxyonSource = 'env';
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.proxyon = 'false';
+            this.proxyonSource = 'invalid_env_locked';
+            this.proxyonConfigError = msg;
+            serverLogger.error(
+              'IPPool',
+              `CRITICAL CONFIG ERROR in ${envKey}='${envRaw}': ${msg}. Applying fail-safe lock (Direct Host Egress) instead of guessing "true".`
+            );
+            return;
+          }
+        }
+      }
+
+      // 2. Persisted backend config file fallback (only when env var is missing or blank)
+      if (fs.existsSync(this.networkConfigPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.networkConfigPath, 'utf8'));
+        const fileRaw = parsed?.proxyon;
+        if (fileRaw === undefined || fileRaw === null || (typeof fileRaw === 'string' && fileRaw.trim() === '')) {
+          this.proxyon = 'true';
+          this.proxyonSource = 'default';
+          return;
+        }
+        try {
+          this.proxyon = parseProxyonValue(fileRaw);
+          this.proxyonSource = 'config_file';
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.proxyon = 'false';
+          this.proxyonSource = 'invalid_env_locked';
+          this.proxyonConfigError = msg;
+          serverLogger.error(
+            'IPPool',
+            `CRITICAL CONFIG ERROR in network-config.json proxyon='${String(fileRaw)}': ${msg}. Applying fail-safe lock instead of guessing "true".`
+          );
+          return;
+        }
+      }
+
+      // 3. Missing everywhere -> default "true"
+      this.proxyon = 'true';
+      this.proxyonSource = 'default';
+      this.saveNetworkConfig();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.proxyon = 'false';
+      this.proxyonSource = 'invalid_env_locked';
+      this.proxyonConfigError = `Failed to load network-config.json: ${msg}`;
+      serverLogger.error('IPPool', `${this.proxyonConfigError}. Applying fail-safe lock instead of guessing "true".`);
+    }
+  }
+
+  private saveNetworkConfig(): void {
+    try {
+      const payload = {
+        version: 1,
+        proxyon: this.proxyon,
+        updatedAt: new Date().toISOString(),
+      };
+      const tmpPath = `${this.networkConfigPath}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, this.networkConfigPath);
+    } catch (err) {
+      serverLogger.error('IPPool', `Failed to persist network-config.json: ${err}`);
+    }
+  }
+
+  public getProxyon(): ProxyOnValue {
+    return this.proxyon;
+  }
+
+  public getProxyonSource(): ProxyonConfigSource {
+    return this.proxyonSource;
+  }
+
+  public getProxyonConfigError(): string | null {
+    return this.proxyonConfigError;
+  }
+
+  public assertProxyonEnabled(actionLabel = 'IP Management'): void {
+    if (this.proxyon !== 'true') {
+      throw new IpPoolError(
+        'PROXYON_DISABLED',
+        403,
+        this.proxyonConfigError
+          ? `Cấu hình proxyon không hợp lệ nên hệ thống đã tự khóa an toàn: ${this.proxyonConfigError}`
+          : `proxyon=false: Chức năng "${actionLabel}" đã bị khóa. Máy ảo hiện hoạt động ở chế độ IP Mode: Direct Host Egress.`
+      );
+    }
+  }
+
+  public setProxyonValue(rawValue: unknown): {
+    proxyon: ProxyOnValue;
+    previous: ProxyOnValue;
+    changed: boolean;
+  } {
+    const next = parseProxyonValue(rawValue);
+    const previous = this.proxyon;
+    this.proxyon = next;
+    this.proxyonSource = 'explicit_option';
+    this.proxyonConfigError = null;
+    this.saveNetworkConfig();
+
+    if (next === 'false') {
+      this.stopProxyScrapeRefresher();
+      if (this.activeProxyScrapeController) {
+        this.activeProxyScrapeController.abort();
+        this.activeProxyScrapeController = null;
+      }
+      vmProxyBridgeManager.stopAll();
+      serverLogger.warn(
+        'IPPool',
+        'Global config proxyon set to "false": locked all proxy switching/fetching, stopped all proxy bridges, VMs route via Direct Host Egress.'
+      );
+    } else {
+      if (this.proxyScrapeEnabled) {
+        this.startProxyScrapeRefresher();
+      }
+      serverLogger.info('IPPool', 'Global config proxyon set to "true": IP & proxy management enabled.');
+    }
+
+    return {
+      proxyon: next,
+      previous,
+      changed: previous !== next,
+    };
   }
 
   public setProbeOverride(fn: ProbeFnOverride | null): void {
     this.probeOverride = fn;
+  }
+
+  public setFetchOverride(fn: typeof fetch): void {
+    this.fetchFn = fn;
+    this.proxyScrapeEnabled = true;
   }
 
   public setAllowPrivateGatewaysForTest(allow: boolean): void {
@@ -533,13 +904,19 @@ export class IpPoolService {
   }
 
   public async initialize(): Promise<void> {
-    await this.syncHostEgressAndEnvProviders();
+    await this.syncHostEgressAndEnvProviders({ includeProxyScrape: this.proxyon === 'true' && this.proxyScrapeEnabled });
     this.startExpiryReaper();
+    if (this.proxyon === 'true' && this.proxyScrapeEnabled) {
+      this.startProxyScrapeRefresher();
+    } else {
+      this.stopProxyScrapeRefresher();
+    }
   }
 
   public startExpiryReaper(): void {
     if (this.expiryReaperInterval) return;
     this.expiryReaperInterval = setInterval(() => {
+      if (this.proxyon !== 'true') return;
       void this.reapExpiredLeases();
     }, 30000);
     this.expiryReaperInterval.unref?.();
@@ -549,6 +926,29 @@ export class IpPoolService {
     if (this.expiryReaperInterval) {
       clearInterval(this.expiryReaperInterval);
       this.expiryReaperInterval = null;
+    }
+  }
+
+  public startProxyScrapeRefresher(): void {
+    if (this.proxyScrapeRefreshInterval || this.proxyon !== 'true' || !this.proxyScrapeEnabled) return;
+    const rawMs = Number(process.env.PROXYSCRAPE_REFRESH_INTERVAL_MS);
+    const intervalMs = Number.isFinite(rawMs) && rawMs >= 60_000 ? rawMs : 5 * 60_000;
+    this.proxyScrapeRefreshInterval = setInterval(() => {
+      if (this.proxyon !== 'true' || !this.proxyScrapeEnabled) {
+        this.stopProxyScrapeRefresher();
+        return;
+      }
+      void this.syncProxyScrapeProxies({ reverifyExisting: true }).catch((err) => {
+        serverLogger.warn('IPPool', `Periodic ProxyScrape refresh failed: ${err}`);
+      });
+    }, intervalMs);
+    this.proxyScrapeRefreshInterval.unref?.();
+  }
+
+  public stopProxyScrapeRefresher(): void {
+    if (this.proxyScrapeRefreshInterval) {
+      clearInterval(this.proxyScrapeRefreshInterval);
+      this.proxyScrapeRefreshInterval = null;
     }
   }
 
@@ -578,16 +978,277 @@ export class IpPoolService {
     });
   }
 
-  public async syncHostEgressAndEnvProviders(): Promise<{
+  public async syncProxyScrapeProxies(options?: {
+    protocol?: string;
+    countryCode?: string;
+    timeout?: number;
+    ssl?: 'yes' | 'no' | 'all';
+    anonymity?: 'elite' | 'anonymous' | 'transparent' | 'all';
+    limit?: number;
+    reverifyExisting?: boolean;
+  }): Promise<{
+    fetchedCount: number;
+    verifiedAddedCount: number;
+    rejectedDeadCount: number;
+    skippedBecauseLocked: boolean;
+    sourceUrl: string;
+    error?: string;
+  }> {
+    if (this.proxyon !== 'true') {
+      return {
+        fetchedCount: 0,
+        verifiedAddedCount: 0,
+        rejectedDeadCount: 0,
+        skippedBecauseLocked: true,
+        sourceUrl: PROXYSCRAPE_API_URL,
+      };
+    }
+
+    if (this.activeProxyScrapeController) {
+      this.activeProxyScrapeController.abort();
+    }
+    const controller = new AbortController();
+    this.activeProxyScrapeController = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const protoParam =
+        options?.protocol && ['http', 'https', 'socks5', 'http,socks5'].includes(options.protocol.toLowerCase())
+          ? options.protocol.toLowerCase()
+          : 'all';
+      const countryParam =
+        options?.countryCode && options.countryCode !== 'ANY'
+          ? options.countryCode.trim().toUpperCase()
+          : 'all';
+      const limit = Math.min(Math.max(options?.limit ?? 24, 1), 60);
+
+      // Base URL matches the exact configured ProxyScrape v4 text API (protocol://IP:PORT)
+      let apiUrl = PROXYSCRAPE_API_URL;
+      if (protoParam !== 'all') {
+        apiUrl += `&protocol=${encodeURIComponent(protoParam)}`;
+      }
+      if (countryParam !== 'all') {
+        apiUrl += `&country=${encodeURIComponent(countryParam)}`;
+      }
+      if (typeof options?.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0) {
+        apiUrl += `&timeout=${Math.round(options.timeout)}`;
+      }
+      if (options?.ssl && options.ssl !== 'all') {
+        apiUrl += `&ssl=${encodeURIComponent(options.ssl)}`;
+      }
+      if (options?.anonymity && options.anonymity !== 'all') {
+        apiUrl += `&anonymity=${encodeURIComponent(options.anonymity)}`;
+      }
+
+      let candidates: ParsedProxyScrapeCandidate[] = [];
+      let fetchErr: string | undefined;
+
+      try {
+        const res = await this.fetchFn(apiUrl, { signal: controller.signal });
+        if (res.ok) {
+          const text = await res.text();
+          candidates = parseProxyScrapeResponse(text, protoParam === 'all' ? 'http' : (protoParam as ProxyGatewayProtocol));
+        } else {
+          fetchErr = `ProxyScrape API HTTP ${res.status}`;
+        }
+      } catch (err) {
+        if (controller.signal.aborted || this.proxyon !== 'true') {
+          return {
+            fetchedCount: 0,
+            verifiedAddedCount: 0,
+            rejectedDeadCount: 0,
+            skippedBecauseLocked: this.proxyon !== 'true',
+            sourceUrl: apiUrl,
+          };
+        }
+        fetchErr = err instanceof Error ? err.message : String(err);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      if (this.proxyon !== 'true' || controller.signal.aborted) {
+        return {
+          fetchedCount: 0,
+          verifiedAddedCount: 0,
+          rejectedDeadCount: 0,
+          skippedBecauseLocked: this.proxyon !== 'true',
+          sourceUrl: apiUrl,
+        };
+      }
+
+      let verifiedAddedCount = 0;
+      let rejectedDeadCount = 0;
+
+      // Also re-verify existing AVAILABLE proxyscrape entries and drop dead ones from available list
+      if (options?.reverifyExisting !== false) {
+        const existingFree = Array.from(this.records.values()).filter(
+          (r) => r.provider === 'proxyscrape' && r.status === 'AVAILABLE'
+        );
+        if (existingFree.length > 0) {
+          const checks = await Promise.allSettled(
+            existingFree.slice(0, 12).map(async (rec) => {
+              const p = await this.runProbe({
+                ipAddress: rec.ipAddress,
+                port: rec.port,
+                protocol: rec.protocol,
+              });
+              const hitsHost = Boolean(
+                this.hostEgressInfo.ip && p.outboundIp && p.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+              );
+              return { recId: rec.id, ok: Boolean(p.reachable && p.outboundIp && !hitsHost), probe: p };
+            })
+          );
+          await this.withAllocationLock(async () => {
+            let changed = false;
+            for (const c of checks) {
+              if (c.status !== 'fulfilled') continue;
+              const rec = this.records.get(c.value.recId);
+              if (!rec || rec.status !== 'AVAILABLE') continue;
+              if (!c.value.ok) {
+                rec.status = 'DISABLED';
+                rec.verificationError = c.value.probe.error || 'ProxyScrape proxy dead/unreachable';
+                rec.lastVerifiedAt = new Date().toISOString();
+                rejectedDeadCount++;
+                changed = true;
+              } else {
+                rec.lastVerifiedAt = new Date().toISOString();
+                rec.latencyMs = c.value.probe.latencyMs;
+                rec.verifiedOutboundIp = c.value.probe.outboundIp;
+                changed = true;
+              }
+            }
+            if (changed) this.saveRegistry();
+          });
+        }
+      }
+
+      // Filter candidates against Host IP, SSRF, and existing records before probing
+      const filteredCandidates = candidates.filter((cand) => {
+        if (this.hostEgressInfo.ip && cand.ipAddress.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()) {
+          return false;
+        }
+        const ssrf = isBlockedInternalOrReservedIp(cand.ipAddress, {
+          allowLoopbackOrPrivateForTest: this.allowPrivateGatewaysForTest,
+        });
+        if (ssrf.blocked) return false;
+        const already = Array.from(this.records.values()).find(
+          (r) =>
+            r.ipAddress.toLowerCase() === cand.ipAddress.toLowerCase() &&
+            (r.port ?? null) === cand.port &&
+            r.status !== 'EXPIRED'
+        );
+        return !already;
+      });
+
+      // Interleave HTTP, HTTPS, and SOCKS5 candidates so a single slow protocol never crowds out working proxies
+      const httpCands = filteredCandidates.filter((c) => c.protocol === 'http');
+      const socksCands = filteredCandidates.filter((c) => c.protocol === 'socks5');
+      const httpsCands = filteredCandidates.filter((c) => c.protocol === 'https');
+      const interleaved: ParsedProxyScrapeCandidate[] = [];
+      const maxLen = Math.max(httpCands.length, socksCands.length, httpsCands.length);
+      for (let i = 0; i < maxLen && interleaved.length < limit; i++) {
+        if (httpCands[i]) interleaved.push(httpCands[i]);
+        if (socksCands[i] && interleaved.length < limit) interleaved.push(socksCands[i]);
+        if (httpsCands[i] && interleaved.length < limit) interleaved.push(httpsCands[i]);
+      }
+
+      const batch = interleaved.slice(0, Math.min(limit, 24));
+      const probeResults = await Promise.allSettled(
+        batch.map(async (cand) => {
+          if (this.proxyon !== 'true') return { cand, ok: false, probe: null };
+          const probe = await this.runProbe({
+            ipAddress: cand.ipAddress,
+            port: cand.port,
+            protocol: cand.protocol,
+          });
+          const hitsHost = Boolean(
+            this.hostEgressInfo.ip && probe.outboundIp && probe.outboundIp.toLowerCase() === this.hostEgressInfo.ip.toLowerCase()
+          );
+          return {
+            cand,
+            ok: Boolean(probe.reachable && probe.outboundIp && !hitsHost),
+            probe,
+          };
+        })
+      );
+
+      if (this.proxyon !== 'true') {
+        return {
+          fetchedCount: candidates.length,
+          verifiedAddedCount: 0,
+          rejectedDeadCount,
+          skippedBecauseLocked: true,
+          sourceUrl: apiUrl,
+        };
+      }
+
+      for (const item of probeResults) {
+        if (item.status !== 'fulfilled') continue;
+        const { cand, ok, probe } = item.value;
+        if (!ok || !probe || !probe.outboundIp) {
+          rejectedDeadCount++;
+          continue;
+        }
+        const added = await this.upsertProviderIpRecord({
+          idPrefix: 'ps',
+          ipAddress: cand.ipAddress,
+          port: cand.port,
+          protocol: cand.protocol,
+          countryCode: probe.countryCode || cand.countryCode,
+          region: probe.region || cand.region,
+          provider: 'proxyscrape',
+          ipType: 'datacenter',
+          verifiedOutboundIp: probe.outboundIp,
+          verifiedCountry: probe.countryCode || cand.countryCode,
+          latencyMs: probe.latencyMs ?? cand.latencyMs,
+        });
+        if (added) verifiedAddedCount++;
+      }
+
+      serverLogger.info(
+        'IPPool',
+        `ProxyScrape sync: fetched=${candidates.length}, verifiedAdded=${verifiedAddedCount}, rejectedDead=${rejectedDeadCount}`
+      );
+
+      return {
+        fetchedCount: candidates.length,
+        verifiedAddedCount,
+        rejectedDeadCount,
+        skippedBecauseLocked: false,
+        sourceUrl: apiUrl,
+        ...(fetchErr ? { error: fetchErr } : {}),
+      };
+    } finally {
+      clearTimeout(timeoutId);
+      if (this.activeProxyScrapeController === controller) {
+        this.activeProxyScrapeController = null;
+      }
+    }
+  }
+
+  public async syncHostEgressAndEnvProviders(options?: {
+    includeProxyScrape?: boolean;
+    protocol?: string;
+    countryCode?: string;
+    timeout?: number;
+    ssl?: 'yes' | 'no' | 'all';
+    anonymity?: 'elite' | 'anonymous' | 'transparent' | 'all';
+  }): Promise<{
     hostEgressIp: string | null;
     hostEgressMasked: string | null;
     syncedCount: number;
     providersChecked: string[];
+    proxyScrapeStats?: {
+      fetchedCount: number;
+      verifiedAddedCount: number;
+      rejectedDeadCount: number;
+    };
+    skippedBecauseLocked?: boolean;
   }> {
     const providersChecked: string[] = ['host-egress'];
     let syncedCount = 0;
 
-    // 1. Real Host Egress Probe — strictly internal for masking & collision checks; NEVER inserted into VM IP pool!
+    // 1. Real Host Egress Probe — strictly internal for masking & exposure notice; NEVER inserted into VM IP pool!
     const hostProbe = await this.runProbe({ ipAddress: '127.0.0.1', protocol: 'direct-host' });
     if (hostProbe.reachable && hostProbe.outboundIp) {
       serverLogger.registerSensitiveHostIp(hostProbe.outboundIp);
@@ -612,6 +1273,19 @@ export class IpPoolService {
       }
       if (removed) this.saveRegistry();
     });
+
+    const maskedHost = this.hostEgressInfo.ip ? maskIpAddress(this.hostEgressInfo.ip) : null;
+
+    // When proxyon=false, NEVER fetch/sync any proxies or external proxy providers!
+    if (this.proxyon !== 'true') {
+      return {
+        hostEgressIp: maskedHost,
+        hostEgressMasked: maskedHost,
+        syncedCount: 0,
+        providersChecked,
+        skippedBecauseLocked: true,
+      };
+    }
 
     // 2. Optional Static Operator Pool (DEDICATED_IP_POOL_JSON)
     const staticPoolJson = process.env.DEDICATED_IP_POOL_JSON?.trim();
@@ -649,7 +1323,7 @@ export class IpPoolService {
       serverLogger.registerSecret(webshareKey);
       providersChecked.push('webshare');
       try {
-        const res = await fetch('https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page_size=100', {
+        const res = await this.fetchFn('https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page_size=100', {
           headers: { Authorization: `Token ${webshareKey}` },
           signal: AbortSignal.timeout(8000),
         });
@@ -696,7 +1370,7 @@ export class IpPoolService {
       serverLogger.registerSecret(hetznerToken);
       providersChecked.push('hetzner-cloud');
       try {
-        const res = await fetch('https://api.hetzner.cloud/v1/floating_ips', {
+        const res = await this.fetchFn('https://api.hetzner.cloud/v1/floating_ips', {
           headers: { Authorization: `Bearer ${hetznerToken}` },
           signal: AbortSignal.timeout(8000),
         });
@@ -736,12 +1410,34 @@ export class IpPoolService {
       }
     }
 
-    const maskedHost = this.hostEgressInfo.ip ? maskIpAddress(this.hostEgressInfo.ip) : null;
+    // 5. Default Free Proxy Provider: ProxyScrape (verified before entering AVAILABLE pool)
+    let proxyScrapeStats:
+      | { fetchedCount: number; verifiedAddedCount: number; rejectedDeadCount: number }
+      | undefined;
+    const shouldRunProxyScrape = options?.includeProxyScrape ?? this.proxyScrapeEnabled;
+    if (shouldRunProxyScrape && this.proxyon === 'true') {
+      providersChecked.push('proxyscrape');
+      const ps = await this.syncProxyScrapeProxies({
+        protocol: options?.protocol,
+        countryCode: options?.countryCode,
+        timeout: options?.timeout,
+        ssl: options?.ssl,
+        anonymity: options?.anonymity,
+      });
+      syncedCount += ps.verifiedAddedCount;
+      proxyScrapeStats = {
+        fetchedCount: ps.fetchedCount,
+        verifiedAddedCount: ps.verifiedAddedCount,
+        rejectedDeadCount: ps.rejectedDeadCount,
+      };
+    }
+
     return {
       hostEgressIp: maskedHost,
       hostEgressMasked: maskedHost,
       syncedCount,
       providersChecked,
+      ...(proxyScrapeStats ? { proxyScrapeStats } : {}),
     };
   }
 
@@ -757,6 +1453,9 @@ export class IpPoolService {
     username?: string;
     password?: string;
     token?: string;
+    verifiedOutboundIp?: string | null;
+    verifiedCountry?: string | null;
+    latencyMs?: number | null;
   }): Promise<boolean> {
     const cleanIp = cfg.ipAddress.trim();
     if (!isValidIpAddress(cleanIp)) return false;
@@ -801,11 +1500,11 @@ export class IpPoolService {
         reservedAt: null,
         assignedAt: null,
         expiresAt: null,
-        lastVerifiedAt: null,
-        verifiedOutboundIp: null,
-        verifiedCountry: null,
+        lastVerifiedAt: cfg.verifiedOutboundIp ? now : null,
+        verifiedOutboundIp: cfg.verifiedOutboundIp ?? null,
+        verifiedCountry: cfg.verifiedCountry ?? null,
         verificationError: null,
-        latencyMs: null,
+        latencyMs: cfg.latencyMs ?? null,
         hasAuth: Boolean(encryptedAuth),
         encryptedAuth,
       });
@@ -819,6 +1518,7 @@ export class IpPoolService {
     probe: GatewayProbeResult;
     appliedDefaults: string[];
   }> {
+    this.assertProxyonEnabled('Import My IP');
     const appliedDefaults: string[] = [];
     const cleanIp = typeof payload.ipAddress === 'string' ? payload.ipAddress.trim() : '';
     if (!cleanIp || !isValidIpAddress(cleanIp)) {
@@ -1085,6 +1785,52 @@ export class IpPoolService {
     };
   }
 
+  public buildDirectHostEgressAssignment(
+    vmId: string,
+    clientPublicIp: string,
+    subnet?: { privateIp: string; privateGatewayIp: string; privateSubnetCidr: string },
+    routingNotice?: string
+  ): VmNetworkAssignment {
+    const sub = subnet || this.allocatePrivateSubnetForVm(vmId);
+    const maskedHost = this.getMaskedHostIp();
+    const safeClientIp = this.sanitizeClientIpForDisplay(clientPublicIp);
+    const nowIso = new Date().toISOString();
+
+    return {
+      ipRecordId: null,
+      selectionMode: 'direct_host_egress',
+      dedicatedIpAssigned: false,
+      assignedIp: maskedHost || sub.privateIp,
+      assignedPublicIp: null,
+      assignedPort: null,
+      protocol: 'direct-host',
+      countryCode: this.hostEgressInfo.countryCode || 'HOST',
+      countryName: this.hostEgressInfo.countryName || 'Host Direct Egress',
+      region: this.hostEgressInfo.region || 'Direct Host Egress',
+      provider: 'direct-host-egress',
+      ipType: 'host_egress',
+      routingCapability: 'host_nat_only',
+      status: 'DIRECT_HOST_EGRESS',
+      privateIp: sub.privateIp,
+      privateSubnetCidr: sub.privateSubnetCidr,
+      privateGatewayIp: sub.privateGatewayIp,
+      hostEgressIp: maskedHost,
+      hostEgressMasked: maskedHost,
+      clientPublicIp: safeClientIp,
+      outboundVerifiedIp: maskedHost,
+      outboundVerifiedCountry: this.hostEgressInfo.countryCode,
+      outboundMatchesAssigned: false,
+      bridgePort: null,
+      assignedAt: nowIso,
+      expiresAt: null,
+      lastVerifiedAt: this.hostEgressInfo.probedAt,
+      routingNotice:
+        routingNotice ||
+        `IP Mode: Direct Host Egress — Proxy đang bị tắt (proxyon=false). Máy ảo sử dụng kết nối Internet trực tiếp qua Host Egress (${maskedHost || 'masked'}).`,
+      appliedDefaults: ['proxyon=false', 'mode=direct_host_egress'],
+    };
+  }
+
   public async checkUseMyIpCapability(
     clientPublicIp: string,
     options?: { gatewayPort?: number | null; protocol?: ProxyGatewayProtocol | string | null }
@@ -1099,8 +1845,9 @@ export class IpPoolService {
     routingCapability: RoutingCapability;
     explanation: string;
   }> {
+    this.assertProxyonEnabled('Use My IP');
     if (!this.hostEgressInfo.ip) {
-      await this.syncHostEgressAndEnvProviders();
+      await this.syncHostEgressAndEnvProviders({ includeProxyScrape: false });
     }
     const rawHostIp = this.hostEgressInfo.ip;
     const maskedHostIp = this.getMaskedHostIp();
@@ -1184,11 +1931,30 @@ export class IpPoolService {
     request?: NetworkIpRequestInput | null;
     excludeRecordIds?: string[];
   }): Promise<VmNetworkAssignment> {
-    await this.reapExpiredLeases();
     if (!this.hostEgressInfo.ip) {
-      await this.syncHostEgressAndEnvProviders();
+      await this.syncHostEgressAndEnvProviders({ includeProxyScrape: false });
     }
 
+    // When proxyon=false: lock all proxy modes and route VM directly via Direct Host Egress
+    if (this.proxyon !== 'true') {
+      const requestedMode = typeof params.request?.mode === 'string' ? params.request.mode.trim() : '';
+      if (
+        requestedMode &&
+        requestedMode !== 'direct_host_egress' &&
+        requestedMode !== 'private_only'
+      ) {
+        throw new IpPoolError(
+          'PROXYON_DISABLED',
+          403,
+          `proxyon=false: Không thể gán proxy hoặc đổi IP theo chế độ '${requestedMode}'. Hệ thống đang khóa chuyển đổi IP (Direct Host Egress).`
+        );
+      }
+      vmProxyBridgeManager.stopBridgeForVm(params.vmId);
+      const subnet = this.allocatePrivateSubnetForVm(params.vmId);
+      return this.buildDirectHostEgressAssignment(params.vmId, params.clientPublicIp, subnet);
+    }
+
+    await this.reapExpiredLeases();
     const norm = normalizeAndApplyNetworkDefaults(params.request);
     const subnet = this.allocatePrivateSubnetForVm(params.vmId);
     const expiresIso = norm.leaseDurationMinutes
@@ -1351,6 +2117,18 @@ export class IpPoolService {
         if (norm.provider !== 'ANY') {
           const byProv = pool.filter((r) => r.provider.toLowerCase() === norm.provider.toLowerCase());
           if (byProv.length > 0) pool = byProv;
+        }
+        if (norm.protocolFilter !== 'ANY') {
+          const byProto = pool.filter((r) => r.protocol.toLowerCase() === norm.protocolFilter.toLowerCase());
+          if (byProto.length > 0) {
+            pool = byProto;
+          } else {
+            throw new IpPoolError(
+              'NO_AVAILABLE_IP_FOR_PROTOCOL',
+              409,
+              `Không có proxy khả dụng cho giao thức '${norm.protocolFilter.toUpperCase()}'.`
+            );
+          }
         }
 
         if (pool.length === 0) return null;
@@ -1633,6 +2411,7 @@ export class IpPoolService {
     previousRecordId: string | null;
     previousPublicIp: string | null;
   }> {
+    this.assertProxyonEnabled('Đổi IP VM');
     const oldRecordId = params.currentAssignment?.ipRecordId || null;
     const oldPublicIp = params.currentAssignment?.assignedPublicIp || null;
     const norm = normalizeAndApplyNetworkDefaults(params.request);
@@ -1696,6 +2475,7 @@ export class IpPoolService {
     assignment: VmNetworkAssignment;
     probe: GatewayProbeResult;
   }> {
+    this.assertProxyonEnabled('Chỉnh sửa IP VM');
     const rec =
       (currentAssignment?.ipRecordId ? this.records.get(currentAssignment.ipRecordId) : undefined) ||
       Array.from(this.records.values()).find((r) => r.vmId === payload.vmId);
@@ -1885,6 +2665,7 @@ export class IpPoolService {
     releasedRecordId: string | null;
     releasedIp: string | null;
   }> {
+    this.assertProxyonEnabled('Gỡ / Giải phóng IP VM');
     const rec =
       (params.currentAssignment?.ipRecordId ? this.records.get(params.currentAssignment.ipRecordId) : undefined) ||
       Array.from(this.records.values()).find((r) => r.vmId === params.vmId);
@@ -1919,6 +2700,7 @@ export class IpPoolService {
   }
 
   public async deletePoolRecord(recordId: string): Promise<{ deleted: boolean; ipAddress?: string }> {
+    this.assertProxyonEnabled('Xóa IP khỏi Pool');
     return this.withAllocationLock(async () => {
       const rec = this.records.get(recordId);
       if (!rec) {
@@ -1938,6 +2720,10 @@ export class IpPoolService {
     });
   }
 
+  public async releaseRecordForVmPublic(recordId: string, vmId: string): Promise<void> {
+    await this.releaseSpecificRecordForVm(recordId, vmId);
+  }
+
   private async releaseSpecificRecordForVm(recordId: string, vmId: string): Promise<void> {
     await this.withAllocationLock(async () => {
       const rec = this.records.get(recordId);
@@ -1954,6 +2740,10 @@ export class IpPoolService {
   }
 
   public async ensureBridgeForAssignedVm(vmId: string, assignment?: VmNetworkAssignment | null): Promise<number | null> {
+    if (this.proxyon !== 'true') {
+      vmProxyBridgeManager.stopBridgeForVm(vmId);
+      return null;
+    }
     if (!assignment?.ipRecordId) {
       vmProxyBridgeManager.stopBridgeForVm(vmId);
       return null;
@@ -1983,6 +2773,7 @@ export class IpPoolService {
   }
 
   public getGuestProxyEnvFileContent(vmId: string): string {
+    if (this.proxyon !== 'true') return '';
     const env = vmProxyBridgeManager.getBridgeEnv(vmId);
     if (!env.MOON_VM_PROXY_URL) return '';
     // Only write loopback proxy bridge URL — NEVER write upstream credentials to guest files
@@ -2000,9 +2791,73 @@ export class IpPoolService {
     ].join('\n');
   }
 
-  public async verifyLiveVmOutboundIp(vmId: string): Promise<{
+  /**
+   * Failover an active VM whose proxy disconnected/failed verification:
+   * marks dead proxy DISABLED, picks & live-probes next working proxy, updates real bridge routing,
+   * and NEVER falls back to Host Egress when proxyon="true".
+   */
+  public async failoverVmProxy(
+    vmId: string,
+    clientPublicIp = '127.0.0.1'
+  ): Promise<{
+    failedRecordId: string | null;
+    failedIp: string | null;
+    assignment: VmNetworkAssignment;
+  }> {
+    this.assertProxyonEnabled('Chuyển dự phòng proxy (Failover)');
+    const current = Array.from(this.records.values()).find((r) => r.vmId === vmId);
+    const failedRecordId = current?.id || null;
+    const failedIp = current?.ipAddress || null;
+    const preferredCountry = current?.countryCode && current.countryCode !== 'UNKNOWN' ? current.countryCode : undefined;
+    const userId = current?.userId || clientPublicIp;
+
+    if (current) {
+      await this.withAllocationLock(async () => {
+        const target = this.records.get(current.id);
+        if (target && target.vmId === vmId) {
+          target.status = 'DISABLED';
+          target.vmId = null;
+          target.userId = null;
+          target.vmPrivateIp = null;
+          target.reservedAt = null;
+          target.assignedAt = null;
+          target.verificationError = 'Active proxy disconnected/unreachable; triggered auto-failover';
+          target.lastVerifiedAt = new Date().toISOString();
+          this.saveRegistry();
+        }
+      });
+      vmProxyBridgeManager.stopBridgeForVm(vmId);
+    }
+
+    const excludeIds = failedRecordId ? [failedRecordId] : [];
+    const assignment = await this.allocateIpForVm({
+      vmId,
+      userId,
+      clientPublicIp,
+      excludeRecordIds: excludeIds,
+      request: {
+        mode: 'random',
+        countryCode: preferredCountry || 'ANY',
+        strictCountry: false,
+      },
+    });
+
+    serverLogger.warn(
+      'IPPool',
+      `Failover succeeded for VM ${vmId}: ${failedIp || 'none'} -> ${assignment.assignedPublicIp || assignment.privateIp} (bridge :${assignment.bridgePort || 'none'})`,
+      vmId
+    );
+    return { failedRecordId, failedIp, assignment };
+  }
+
+  public async verifyLiveVmOutboundIp(
+    vmId: string,
+    options?: { autoFailover?: boolean; clientPublicIp?: string }
+  ): Promise<{
     verified: boolean;
     vmId: string;
+    proxyon: ProxyOnValue;
+    ipMode: string;
     assignedIp: string | null;
     outboundIp: string | null;
     matchesHostEgress: boolean;
@@ -2013,29 +2868,48 @@ export class IpPoolService {
     latencyMs: number;
     viaBridgePort: number | null;
     matchesAssigned: boolean;
+    failoverOccurred?: boolean;
+    previousAssignedIp?: string | null;
+    failoverAssignment?: VmNetworkAssignment;
     error?: string;
     checkedAt: string;
   }> {
     if (!this.hostEgressInfo.ip) {
-      await this.syncHostEgressAndEnvProviders();
+      await this.syncHostEgressAndEnvProviders({ includeProxyScrape: false });
     }
-    const rec = Array.from(this.records.values()).find((r) => r.vmId === vmId);
-    const bridge = vmProxyBridgeManager.getBridge(vmId);
+    const rec = this.proxyon === 'true' ? Array.from(this.records.values()).find((r) => r.vmId === vmId) : undefined;
+    const bridge = this.proxyon === 'true' ? vmProxyBridgeManager.getBridge(vmId) : undefined;
     let probe: GatewayProbeResult;
 
-    if (bridge) {
+    if (this.proxyon === 'true' && rec && (rec.protocol === 'http' || rec.protocol === 'https' || rec.protocol === 'socks5')) {
+      if (this.probeOverride) {
+        const auth = this.decryptAuthSecret(rec.encryptedAuth);
+        probe = await this.runProbe({
+          ipAddress: rec.ipAddress,
+          port: rec.port,
+          protocol: rec.protocol,
+          ...auth,
+        });
+      } else if (bridge) {
+        probe = await this.runProbe({
+          ipAddress: bridge.listenHost,
+          port: bridge.listenPort,
+          protocol: 'http',
+        });
+      } else {
+        const auth = this.decryptAuthSecret(rec.encryptedAuth);
+        probe = await this.runProbe({
+          ipAddress: rec.ipAddress,
+          port: rec.port,
+          protocol: rec.protocol,
+          ...auth,
+        });
+      }
+    } else if (this.proxyon === 'true' && bridge) {
       probe = await this.runProbe({
         ipAddress: bridge.listenHost,
         port: bridge.listenPort,
         protocol: 'http',
-      });
-    } else if (rec && (rec.protocol === 'http' || rec.protocol === 'https' || rec.protocol === 'socks5')) {
-      const auth = this.decryptAuthSecret(rec.encryptedAuth);
-      probe = await this.runProbe({
-        ipAddress: rec.ipAddress,
-        port: rec.port,
-        protocol: rec.protocol,
-        ...auth,
       });
     } else {
       probe = await this.runProbe({
@@ -2051,6 +2925,56 @@ export class IpPoolService {
     );
 
     const checkedAt = new Date().toISOString();
+
+    // Auto-failover when active proxy dies or leaks Host Egress (ONLY when proxyon="true")
+    if (this.proxyon === 'true' && rec && options?.autoFailover && (!probe.reachable || !probe.outboundIp || matchesHostEgress)) {
+      try {
+        const failover = await this.failoverVmProxy(vmId, options.clientPublicIp || rec.userId || '127.0.0.1');
+        return {
+          verified: true,
+          vmId,
+          proxyon: this.proxyon,
+          ipMode: 'dedicated_proxy',
+          assignedIp: failover.assignment.assignedPublicIp || failover.assignment.assignedIp,
+          outboundIp: failover.assignment.outboundVerifiedIp,
+          matchesHostEgress: false,
+          hostEgressMasked: this.getMaskedHostIp(),
+          countryCode: failover.assignment.outboundVerifiedCountry || failover.assignment.countryCode,
+          countryName: failover.assignment.countryName,
+          region: failover.assignment.region,
+          latencyMs: 0,
+          viaBridgePort: failover.assignment.bridgePort,
+          matchesAssigned: failover.assignment.outboundMatchesAssigned,
+          failoverOccurred: true,
+          previousAssignedIp: failover.failedIp,
+          failoverAssignment: failover.assignment,
+          checkedAt: new Date().toISOString(),
+        };
+      } catch (failoverErr) {
+        const msg = failoverErr instanceof Error ? failoverErr.message : String(failoverErr);
+        return {
+          verified: false,
+          vmId,
+          proxyon: this.proxyon,
+          ipMode: 'dedicated_proxy',
+          assignedIp: rec.ipAddress,
+          outboundIp: null,
+          matchesHostEgress: false,
+          hostEgressMasked: this.getMaskedHostIp(),
+          countryCode: null,
+          countryName: null,
+          region: null,
+          latencyMs: probe.latencyMs,
+          viaBridgePort: null,
+          matchesAssigned: false,
+          failoverOccurred: false,
+          previousAssignedIp: rec.ipAddress,
+          error: `Proxy ${rec.ipAddress} mất kết nối và không còn proxy hợp lệ để failover: ${msg}`,
+          checkedAt,
+        };
+      }
+    }
+
     if (rec && probe.reachable && probe.outboundIp && !matchesHostEgress) {
       await this.withAllocationLock(async () => {
         const cur = this.records.get(rec.id);
@@ -2074,6 +2998,8 @@ export class IpPoolService {
     return {
       verified: Boolean(probe.reachable && probe.outboundIp),
       vmId,
+      proxyon: this.proxyon,
+      ipMode: this.proxyon === 'true' ? (rec ? 'dedicated_proxy' : 'private_isolated') : 'Direct Host Egress',
       assignedIp: rec?.ipAddress || null,
       outboundIp: safeOutbound,
       matchesHostEgress,
@@ -2084,9 +3010,12 @@ export class IpPoolService {
       latencyMs: probe.latencyMs,
       viaBridgePort: bridge?.listenPort ?? null,
       matchesAssigned,
-      error: matchesHostEgress
-        ? `Lưu lượng hiện đang đi qua Host NAT (${maskedHost || 'masked'}); VM chưa gắn proxy/tunnel riêng.`
-        : probe.error,
+      error:
+        this.proxyon === 'false'
+          ? undefined
+          : matchesHostEgress
+          ? `Lưu lượng hiện đang đi qua Host NAT (${maskedHost || 'masked'}); VM chưa gắn proxy/tunnel riêng.`
+          : probe.error,
       checkedAt,
     };
   }
@@ -2120,10 +3049,21 @@ export class IpPoolService {
   }
 
   public getRegistrySummary(clientIp?: string): {
+    proxyon: ProxyOnValue;
+    proxyonSource: ProxyonConfigSource;
+    proxyonConfigError: string | null;
+    ipModeLabel: string;
+    proxyScrapeApiUrl: string;
+    proxyScrapeUrl: string;
+    warnings: {
+      freeProxy: typeof FREE_PROXY_WARNING;
+      hostExposure: typeof HOST_EXPOSURE_WARNING;
+    };
     availableIps: PublicIpPoolRecord[];
     allRecords: PublicIpPoolRecord[];
     countries: Array<{ code: string; name: string; availableCount: number; totalCount: number }>;
     providers: string[];
+    protocols: string[];
     stats: {
       total: number;
       available: number;
@@ -2143,13 +3083,17 @@ export class IpPoolService {
     clientIp: string;
     defaults: NormalizedNetworkIpRequest;
   } {
-    const all = Array.from(this.records.values())
-      .filter((r) => r.ipType !== 'host_egress' && r.id !== 'ip-host-egress-primary')
-      .map((r) => this.toPublicRecord(r));
+    const isLocked = this.proxyon !== 'true';
+    const all = isLocked
+      ? []
+      : Array.from(this.records.values())
+          .filter((r) => r.ipType !== 'host_egress' && r.id !== 'ip-host-egress-primary')
+          .map((r) => this.toPublicRecord(r));
     const availableIps = all.filter((r) => r.status === 'AVAILABLE');
 
     const countryMap = new Map<string, { code: string; name: string; availableCount: number; totalCount: number }>();
     const providerSet = new Set<string>();
+    const protocolSet = new Set<string>();
     const stats = {
       total: all.length,
       available: 0,
@@ -2167,6 +3111,7 @@ export class IpPoolService {
       else if (r.status === 'DISABLED') stats.disabled++;
 
       providerSet.add(r.provider);
+      protocolSet.add(r.protocol);
       const cc = (r.countryCode || 'UNKNOWN').toUpperCase();
       const entry = countryMap.get(cc) || {
         code: cc,
@@ -2183,10 +3128,21 @@ export class IpPoolService {
     const safeClientIp = this.sanitizeClientIpForDisplay(clientIp || '127.0.0.1');
 
     return {
+      proxyon: this.proxyon,
+      proxyonSource: this.proxyonSource,
+      proxyonConfigError: this.proxyonConfigError,
+      ipModeLabel: isLocked ? 'IP Mode: Direct Host Egress' : 'IP Mode: Public Proxy Pool / Configured Gateways',
+      proxyScrapeApiUrl: PROXYSCRAPE_API_URL,
+      proxyScrapeUrl: PROXYSCRAPE_REFERENCE_URL,
+      warnings: {
+        freeProxy: FREE_PROXY_WARNING,
+        hostExposure: HOST_EXPOSURE_WARNING,
+      },
       availableIps,
       allRecords: all,
       countries: Array.from(countryMap.values()).sort((a, b) => b.availableCount - a.availableCount),
       providers: Array.from(providerSet),
+      protocols: Array.from(protocolSet),
       stats,
       hostEgress: {
         ip: maskedHost,

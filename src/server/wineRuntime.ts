@@ -177,6 +177,7 @@ export function buildWineLauncherScript(): string {
 # MOON_WINE_LAUNCHER_V3
 # MOON_WINE_LAUNCHER_V4: Safe 32/64-bit Wine loader selector + PulseAudio discovery + external /var/tmp prefix
 # MOON_WINE_LAUNCHER_V5: Disable WineDbg / AeDebug crash popups on helper subprocess exceptions
+# MOON_WINE_LAUNCHER_V6: Support Windows .lnk shortcut files via wine start /unix (+ Roblox fallback dialog)
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
 shift
@@ -289,6 +290,33 @@ fi
 case "$TARGET" in
   *.msi|*.MSI)
     exec "$WINE_BIN" msiexec /i "$TARGET" "$@"
+    ;;
+  *.lnk|*.LNK)
+    _BASE="$(basename "$TARGET")"
+    case "$_BASE" in
+      *[Rr][Oo][Bb][Ll][Oo][Xx]*)
+        "$WINE_BIN" start /unix "$TARGET" "$@" >/tmp/moon-wine-lnk.log 2>&1 &
+        _WPID=$!
+        sleep 2
+        if ! kill -0 "$_WPID" 2>/dev/null; then
+          if [ -x /usr/local/bin/roblox ]; then
+            if command -v zenity >/dev/null 2>&1; then
+              zenity --question --title="Roblox trên Linux / Wine" \
+                --text="Shortcut '$_BASE' không chạy trực tiếp được trên Wine Linux (chống gian lận Hyperion/Byfron của Roblox chặn Wine).\\n\\nBạn có muốn mở Roblox (Web / Cloud) trên trình duyệt Chromium ngay không?" \
+                --ok-label="Mở Roblox trên Chromium" --cancel-label="Đóng" 2>/dev/null && exec /usr/local/bin/roblox
+            elif command -v xmessage >/dev/null 2>&1; then
+              xmessage -center -buttons "Mo Roblox Web:0,Dong:1" "Shortcut '$_BASE' bi Hyperion chan tren Wine Linux. Ban co muon mo Roblox tren Chromium?" && exec /usr/local/bin/roblox
+            else
+              exec /usr/local/bin/roblox
+            fi
+          fi
+        fi
+        exit 0
+        ;;
+      *)
+        exec "$WINE_BIN" start /unix "$TARGET" "$@"
+        ;;
+    esac
     ;;
   *)
     exec "$WINE_BIN" "$TARGET" "$@"

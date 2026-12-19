@@ -152,6 +152,19 @@ function resolveScopedVmId(
   return { resolved: false };
 }
 
+function requireProxyonEnabled(res: Response, actionLabel: string): boolean {
+  if (ipPoolService.getProxyon() !== 'true') {
+    res.status(403).json({
+      success: false,
+      code: 'PROXYON_DISABLED',
+      proxyon: 'false',
+      error: `proxyon=false: Không thể thực hiện "${actionLabel}" vì hệ thống đang khóa chuyển đổi IP (IP Mode: Direct Host Egress).`,
+    });
+    return false;
+  }
+  return true;
+}
+
 /**
  * Main User Connection Endpoint (Section VIII & VI)
  * Strictly isolated per client IP: 1 IP / 1 dedicated machine.
@@ -161,11 +174,19 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
   const safeClientIp = sanitizeDisplayIp(clientIp);
   const rawQuota = checkIpMachineQuota(vmManager.getAllVms(), clientIp, 1);
   const ipQuota = { ...rawQuota, clientIp: safeClientIp };
+  const poolSummary = ipPoolService.getRegistrySummary(clientIp);
   const info = vmManager.getPublicConnectionInfo(clientIp, req.get('host'));
   if (!info) {
     return res.json({
       success: true,
       hasMachine: false,
+      proxyon: poolSummary.proxyon,
+      proxyonSource: poolSummary.proxyonSource,
+      proxyonConfigError: poolSummary.proxyonConfigError,
+      ipModeLabel: poolSummary.ipModeLabel,
+      proxyScrapeApiUrl: poolSummary.proxyScrapeApiUrl,
+      hostEgress: poolSummary.hostEgress,
+      warnings: poolSummary.warnings,
       clientIp: safeClientIp,
       ipQuota,
       ipAddress: '',
@@ -174,13 +195,23 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
       password: '',
       status: 'Unallocated',
       novncUrl: '/novnc.html',
-      networkNotice: `IP ${safeClientIp} hiện chưa có máy ảo riêng (0/1). Hãy khởi tạo máy ảo riêng hoặc cấu hình IP riêng trước khi tạo VM.`,
+      networkNotice:
+        poolSummary.proxyon === 'false'
+          ? `IP Mode: Direct Host Egress (${poolSummary.hostEgress.ip || 'masked'}). Proxy đã tắt (proxyon=false).`
+          : `IP ${safeClientIp} hiện chưa có máy ảo riêng (0/1). Hãy khởi tạo máy ảo riêng hoặc cấu hình proxy trước khi tạo VM.`,
     });
   }
 
   return res.json({
     success: true,
     hasMachine: true,
+    proxyon: info.proxyon,
+    proxyonSource: poolSummary.proxyonSource,
+    proxyonConfigError: poolSummary.proxyonConfigError,
+    ipModeLabel: info.ipModeLabel,
+    proxyScrapeApiUrl: poolSummary.proxyScrapeApiUrl,
+    hostEgress: poolSummary.hostEgress,
+    warnings: poolSummary.warnings,
     clientIp: safeClientIp,
     ipAddress: info.ipAddress,
     realEgressIp: info.realEgressIp,
@@ -218,26 +249,73 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
 });
 
 /**
+ * Global proxyon Configuration Endpoint — READ-ONLY (configured strictly via backend env/config)
+ */
+apiRouter.get('/network/proxyon', (req: Request, res: Response) => {
+  const clientIp = extractClientIp(req);
+  const summary = ipPoolService.getRegistrySummary(clientIp);
+  return res.json({
+    success: true,
+    proxyon: summary.proxyon,
+    source: summary.proxyonSource,
+    configError: summary.proxyonConfigError,
+    readOnly: true,
+    ipModeLabel: summary.ipModeLabel,
+    proxyScrapeApiUrl: summary.proxyScrapeApiUrl,
+    proxyScrapeUrl: summary.proxyScrapeUrl,
+    hostEgress: summary.hostEgress,
+    warnings: summary.warnings,
+  });
+});
+
+function handleRejectFrontendProxyonMutation(_req: Request, res: Response) {
+  return res.status(403).json({
+    success: false,
+    code: 'PROXYON_CONFIG_READONLY',
+    proxyon: ipPoolService.getProxyon(),
+    error:
+      'Biến proxyon chỉ được cấu hình ở backend (.env / environment config). Frontend không được phép thay đổi giá trị này.',
+  });
+}
+
+apiRouter.put('/network/proxyon', handleRejectFrontendProxyonMutation);
+apiRouter.post('/network/proxyon', handleRejectFrontendProxyonMutation);
+
+/**
  * Network & Dedicated IP Pool Discovery Endpoint (Never exposes secrets)
  */
 apiRouter.get('/network/ip-pool', async (req: Request, res: Response) => {
   try {
-    await ipPoolService.reapExpiredLeases();
+    if (ipPoolService.getProxyon() === 'true') {
+      await ipPoolService.reapExpiredLeases();
+    }
     const clientIp = extractClientIp(req);
     const summary = ipPoolService.getRegistrySummary(clientIp);
     const countryFilter = typeof req.query.country === 'string' ? req.query.country.trim().toUpperCase() : '';
-    const availableIps =
+    const protocolFilter = typeof req.query.protocol === 'string' ? req.query.protocol.trim().toLowerCase() : '';
+    let availableIps =
       countryFilter && countryFilter !== 'ANY'
         ? summary.availableIps.filter((r) => r.countryCode.toUpperCase() === countryFilter)
         : summary.availableIps;
+    if (protocolFilter && protocolFilter !== 'any') {
+      availableIps = availableIps.filter((r) => r.protocol.toLowerCase() === protocolFilter);
+    }
 
     return res.json({
       success: true,
+      proxyon: summary.proxyon,
+      proxyonSource: summary.proxyonSource,
+      proxyonConfigError: summary.proxyonConfigError,
+      ipModeLabel: summary.ipModeLabel,
+      proxyScrapeApiUrl: summary.proxyScrapeApiUrl,
+      proxyScrapeUrl: summary.proxyScrapeUrl,
+      warnings: summary.warnings,
       clientIp: summary.clientIp,
       availableIps,
       allRecords: summary.allRecords,
       countries: summary.countries,
       providers: summary.providers,
+      protocols: summary.protocols,
       stats: summary.stats,
       hostEgress: summary.hostEgress,
       defaults: summary.defaults,
@@ -249,23 +327,51 @@ apiRouter.get('/network/ip-pool', async (req: Request, res: Response) => {
 });
 
 /**
- * Sync configured Host Egress & Real IP Providers (Webshare, Hetzner, env pool)
+ * Sync configured Host Egress, ProxyScrape Free Proxies & Real IP Providers
  */
 apiRouter.post('/network/providers/sync', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Đồng bộ Proxy / IP Pool')) return;
   try {
     const clientIp = extractClientIp(req);
-    const syncResult = await ipPoolService.syncHostEgressAndEnvProviders();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawTimeout = body.timeout !== undefined ? Number(body.timeout) : undefined;
+    const rawSsl =
+      typeof body.ssl === 'string' && ['yes', 'no', 'all'].includes(body.ssl.toLowerCase())
+        ? (body.ssl.toLowerCase() as 'yes' | 'no' | 'all')
+        : undefined;
+    const rawAnonymity =
+      typeof body.anonymity === 'string' &&
+      ['elite', 'anonymous', 'transparent', 'all'].includes(body.anonymity.toLowerCase())
+        ? (body.anonymity.toLowerCase() as 'elite' | 'anonymous' | 'transparent' | 'all')
+        : undefined;
+    const syncResult = await ipPoolService.syncHostEgressAndEnvProviders({
+      includeProxyScrape: typeof body.includeProxyScrape === 'boolean' ? body.includeProxyScrape : true,
+      protocol: typeof body.protocol === 'string' ? body.protocol : undefined,
+      countryCode: typeof body.countryCode === 'string' ? body.countryCode : undefined,
+      timeout: Number.isFinite(rawTimeout) && (rawTimeout as number) > 0 ? rawTimeout : undefined,
+      ssl: rawSsl,
+      anonymity: rawAnonymity,
+    });
     const summary = ipPoolService.getRegistrySummary(clientIp);
     return res.json({
       success: true,
+      proxyon: summary.proxyon,
       ...syncResult,
       stats: summary.stats,
       availableIps: summary.availableIps,
       countries: summary.countries,
       providers: summary.providers,
+      protocols: summary.protocols,
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+      });
+    }
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
     return res.status(500).json({ success: false, error: msg });
   }
 });
@@ -274,6 +380,7 @@ apiRouter.post('/network/providers/sync', async (req: Request, res: Response) =>
  * Import & Verify User Dedicated IP / Proxy Gateway (Encrypts auth with AES-256-GCM; rejects duplicates & dead gateways)
  */
 apiRouter.post('/network/ip-pool/import', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Import My IP')) return;
   try {
     const clientIp = extractClientIp(req);
     const body = req.body || {};
@@ -318,6 +425,7 @@ apiRouter.post('/network/ip-pool/import', async (req: Request, res: Response) =>
  * Check "Use My IP" capability honestly (distinguishes client IP vs host egress vs routable client gateway)
  */
 apiRouter.post('/network/use-my-ip/check', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Use My IP')) return;
   try {
     const clientIp = extractClientIp(req);
     const body = req.body || {};
@@ -330,6 +438,13 @@ apiRouter.post('/network/use-my-ip/check', async (req: Request, res: Response) =
     });
     return res.json({ success: true, ...result });
   } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+      });
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return res.status(500).json({ success: false, error: msg });
   }
@@ -339,6 +454,7 @@ apiRouter.post('/network/use-my-ip/check', async (req: Request, res: Response) =
  * Delete a pool IP record (only when not currently assigned/reserved to an active VM)
  */
 apiRouter.delete('/network/ip-pool/:recordId', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Xóa IP khỏi Pool')) return;
   try {
     const result = await ipPoolService.deletePoolRecord(req.params.recordId);
     return res.json({ success: true, ...result });
@@ -674,7 +790,7 @@ apiRouter.get('/vms', (req: Request, res: Response) => {
     .map((vm) =>
       vm.isPolicyManaged || vm.isApiManaged ? sanitizePublicRecord(vm as unknown as Record<string, unknown>) : vm
     );
-  return res.json({ success: true, clientIp: safeClientIp, vms });
+  return res.json({ success: true, proxyon: ipPoolService.getProxyon(), clientIp: safeClientIp, vms });
 });
 
 apiRouter.post('/vms', async (req: Request, res: Response) => {
@@ -718,9 +834,24 @@ apiRouter.post('/vms', async (req: Request, res: Response) => {
   }
 
   const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : undefined;
-  const networkIpConfig = req.body?.networkIpConfig && typeof req.body.networkIpConfig === 'object'
-    ? req.body.networkIpConfig
-    : normalizeAndApplyNetworkDefaults({});
+  const proxyon = ipPoolService.getProxyon();
+  const explicitRawNetCfg =
+    req.body?.networkIpConfig && typeof req.body.networkIpConfig === 'object' ? req.body.networkIpConfig : null;
+  if (proxyon !== 'true') {
+    const requestedMode = typeof explicitRawNetCfg?.mode === 'string' ? explicitRawNetCfg.mode.trim() : '';
+    if (requestedMode && requestedMode !== 'direct_host_egress' && requestedMode !== 'private_only') {
+      return res.status(403).json({
+        success: false,
+        code: 'PROXYON_DISABLED',
+        proxyon: 'false',
+        error: `proxyon=false: Không thể khởi tạo máy ảo với chế độ proxy/IP '${requestedMode}'. Hệ thống đang chạy ở chế độ Direct Host Egress.`,
+      });
+    }
+  }
+  const networkIpConfig =
+    proxyon !== 'true'
+      ? { mode: 'direct_host_egress' }
+      : explicitRawNetCfg || normalizeAndApplyNetworkDefaults({});
   const preflight = vmManager.checkProvisioningPreflight(osId, parsedMemoryMb);
   if (!preflight.ready) {
     return res.status(422).json({
@@ -772,8 +903,17 @@ apiRouter.post('/vms/:id/network/verify', async (req: Request, res: Response) =>
       await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
       vncDesktopService.syncVmNetworkEnvFile(vm.id);
     }
-    const result = await ipPoolService.verifyLiveVmOutboundIp(vm.id);
-    if (vm.networkAssignment && result.verified && result.outboundIp) {
+    const autoFailover = req.body?.autoFailover !== false;
+    const clientIp = extractClientIp(req);
+    const result = await ipPoolService.verifyLiveVmOutboundIp(vm.id, {
+      autoFailover,
+      clientPublicIp: clientIp,
+    });
+    if (result.failoverOccurred && result.failoverAssignment) {
+      vm.networkAssignment = result.failoverAssignment;
+      vm.updatedAt = result.checkedAt;
+      vncDesktopService.syncVmNetworkEnvFile(vm.id);
+    } else if (vm.networkAssignment && result.verified && result.outboundIp) {
       vm.networkAssignment.outboundVerifiedIp = result.outboundIp;
       vm.networkAssignment.outboundVerifiedCountry = result.countryCode;
       vm.networkAssignment.outboundMatchesAssigned = result.matchesAssigned;
@@ -785,7 +925,7 @@ apiRouter.post('/vms/:id/network/verify', async (req: Request, res: Response) =>
       privateIp: vm.networkAssignment?.privateIp || null,
       assignedPublicIp: vm.networkAssignment?.assignedPublicIp || null,
       hostEgressIp: result.hostEgressMasked || vm.networkAssignment?.hostEgressMasked || vm.networkAssignment?.hostEgressIp || null,
-      clientPublicIp: vm.networkAssignment?.clientPublicIp || sanitizeDisplayIp(extractClientIp(req)),
+      clientPublicIp: vm.networkAssignment?.clientPublicIp || sanitizeDisplayIp(clientIp),
       assignment: vm.networkAssignment || null,
       hasNetworkBackup: Boolean(vm.networkBackup),
     });
@@ -799,6 +939,7 @@ apiRouter.post('/vms/:id/network/verify', async (req: Request, res: Response) =>
  * Non-Destructive Change IP for an existing VM (preserves disk, files, Wine prefix, and vmId)
  */
 apiRouter.post('/vms/:id/network/change', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Đổi IP máy ảo')) return;
   const vm = requireOwnedVm(req, res, req.params.id);
   if (!vm) return;
   const clientIp = extractClientIp(req);
@@ -833,6 +974,7 @@ apiRouter.post('/vms/:id/network/change', async (req: Request, res: Response) =>
  * Non-Destructive Edit IP details for an existing VM (with connectivity check + auto-rollback on failure)
  */
 apiRouter.patch('/vms/:id/network', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Chỉnh sửa IP máy ảo')) return;
   const vm = requireOwnedVm(req, res, req.params.id);
   if (!vm) return;
   try {
@@ -875,6 +1017,7 @@ apiRouter.patch('/vms/:id/network', async (req: Request, res: Response) => {
  * Non-Destructive Delete / Release Dedicated IP from VM (requires confirm=true, preserves VM disk & files)
  */
 apiRouter.delete('/vms/:id/network', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Gỡ / Giải phóng IP máy ảo')) return;
   const vm = requireOwnedVm(req, res, req.params.id);
   if (!vm) return;
   const clientIp = extractClientIp(req);
@@ -907,6 +1050,7 @@ apiRouter.delete('/vms/:id/network', async (req: Request, res: Response) => {
  * Rollback VM IP to previous working backup without affecting VM files
  */
 apiRouter.post('/vms/:id/network/rollback', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Khôi phục IP trước đó')) return;
   const vm = requireOwnedVm(req, res, req.params.id);
   if (!vm) return;
   const clientIp = extractClientIp(req);
@@ -1147,6 +1291,7 @@ apiRouter.post('/vms/:id/rebuild', async (req: Request, res: Response) => {
  * Rotates public IP/port via tunnel reload and updates VM state
  */
 apiRouter.post('/reload-ip', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Đổi IP / Cổng (Reload IP)')) return;
   const requestedVmId = (req.body?.vmId as string) || undefined;
   const preferBackup = Boolean(req.body?.preferBackup);
   const clientIp = extractClientIp(req);
@@ -1188,6 +1333,13 @@ apiRouter.post('/reload-ip', async (req: Request, res: Response) => {
         : result.relayNotice || `Đã cập nhật IP Egress thật: ${result.newEndpoint}`,
     });
   } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+      });
+    }
     const msg = err instanceof Error ? err.message : String(err);
     serverLogger.error('API', `Reload IP failed: ${msg}`);
     return res.status(500).json({ success: false, error: msg });
@@ -1195,6 +1347,7 @@ apiRouter.post('/reload-ip', async (req: Request, res: Response) => {
 });
 
 apiRouter.post('/vms/:id/reload-ip', async (req: Request, res: Response) => {
+  if (!requireProxyonEnabled(res, 'Đổi IP / Cổng (Reload IP)')) return;
   const ownedVm = requireOwnedVm(req, res, req.params.id);
   if (!ownedVm) return;
   const preferBackup = Boolean(req.body?.preferBackup);
@@ -1219,6 +1372,13 @@ apiRouter.post('/vms/:id/reload-ip', async (req: Request, res: Response) => {
         : result.relayNotice || `Đã cập nhật IP Egress thật cho ${result.vm.name}: ${result.newEndpoint}`,
     });
   } catch (err: unknown) {
+    if (err instanceof IpPoolError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: serverLogger.maskSensitiveText(err.message),
+      });
+    }
     const msg = err instanceof Error ? err.message : String(err);
     serverLogger.error('API', `Reload IP for ${req.params.id} failed: ${msg}`);
     return res.status(500).json({ success: false, error: msg });

@@ -45,9 +45,23 @@ import {
   PreCreateNetworkIpConfig,
   IpPoolSummaryDto,
 } from './components/IpConfigurationModal';
+import {
+  FREE_PROXY_WARNING,
+  HOST_EXPOSURE_WARNING,
+  PROXYSCRAPE_REFERENCE_URL,
+  ProxyOnValue,
+} from './utils/networkWarnings';
 
 interface ConnectionInfo {
   hasMachine?: boolean;
+  proxyon?: ProxyOnValue;
+  proxyonSource?: string;
+  proxyonConfigError?: string | null;
+  ipModeLabel?: string;
+  hostEgress?: {
+    ip: string | null;
+    masked?: boolean;
+  } | null;
   clientIp?: string;
   ipAddress: string;
   realEgressIp?: string;
@@ -154,9 +168,12 @@ export default function App() {
   const [preCreateIpConfig, setPreCreateIpConfig] = useState<PreCreateNetworkIpConfig>({
     mode: 'random',
     countryCode: 'ANY',
+    protocol: 'ANY',
     requireDedicatedIp: true,
     autoFallbackOnConflict: true,
   });
+  const [proxyon, setProxyon] = useState<ProxyOnValue>('true');
+  const [proxyonConfigError, setProxyonConfigError] = useState<string | null>(null);
   const [ipPoolPreview, setIpPoolPreview] = useState<IpPoolSummaryDto | null>(null);
   const [provisionError, setProvisionError] = useState<{ code?: string; message: string } | null>(null);
   const [isTroubleshootModalOpen, setIsTroubleshootModalOpen] = useState<boolean>(false);
@@ -174,6 +191,10 @@ export default function App() {
         const json = await res.json();
         if (json?.success) {
           setIpPoolPreview(json);
+          if (json.proxyon === 'true' || json.proxyon === 'false') {
+            setProxyon(json.proxyon);
+          }
+          setProxyonConfigError(json.proxyonConfigError || null);
         }
       }
     } catch {
@@ -228,6 +249,11 @@ export default function App() {
         const endpoint = json.publicEndpoint || json.connectionAddress || (ipAddr ? `${ipAddr}:${port}` : '');
         setData({
           hasMachine,
+          proxyon: json.proxyon,
+          proxyonSource: json.proxyonSource,
+          proxyonConfigError: json.proxyonConfigError || null,
+          ipModeLabel: json.ipModeLabel,
+          hostEgress: json.hostEgress || null,
           clientIp: json.clientIp || json.ipQuota?.clientIp,
           ipAddress: ipAddr,
           realEgressIp: json.realEgressIp,
@@ -262,6 +288,10 @@ export default function App() {
           hasNetworkBackup: Boolean(json.hasNetworkBackup),
           networkAssignment: json.networkAssignment || null,
         });
+        if (json.proxyon === 'true' || json.proxyon === 'false') {
+          setProxyon(json.proxyon);
+        }
+        setProxyonConfigError(json.proxyonConfigError || null);
         if (json.osId) {
           setSelectedOsFilter(json.osId);
         }
@@ -316,7 +346,10 @@ export default function App() {
   const handleProvisionDedicatedDebian = async (overrideNetworkConfig?: PreCreateNetworkIpConfig) => {
     setActionLoading(true);
     setProvisionError(null);
-    const chosenNetworkConfig = overrideNetworkConfig || preCreateIpConfig;
+    const chosenNetworkConfig =
+      proxyon === 'false'
+        ? { mode: 'direct_host_egress' }
+        : overrideNetworkConfig || preCreateIpConfig;
     try {
       const res = await fetch('/api/v1/vms', {
         method: 'POST',
@@ -467,6 +500,12 @@ export default function App() {
   const activeOsId = data?.osId || currentVm?.osId || 'debian-12';
   const isWindows7 = activeOsId === 'windows-7';
   const isWindows10 = activeOsId === 'windows-10';
+  const isProxyLocked = proxyon === 'false';
+  const maskedHostIp =
+    data?.hostEgress?.ip ||
+    data?.networkAssignment?.hostEgressMasked ||
+    ipPoolPreview?.hostEgress?.ip ||
+    'masked';
 
   return (
     <main className="min-h-screen bg-[#070b14] text-white flex flex-col items-center justify-start p-4 sm:p-6 md:p-8 font-sans selection:bg-[#2f8bff]/30 selection:text-white">
@@ -673,18 +712,20 @@ export default function App() {
                 Tái tạo
               </button>
 
-              <button
-                type="button"
-                disabled={isReloadingIp || actionLoading}
-                onClick={() => handleReloadIp(false)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#42d6a0]/10 hover:bg-[#42d6a0]/20 text-[#42d6a0] border border-[#42d6a0]/30 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
-                title="Tải lại IP và cấp phát cổng kết nối mới"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 text-[#42d6a0] ${isReloadingIp ? 'animate-spin' : ''}`} />
-                <span>{isReloadingIp ? 'Đang đổi...' : 'Đổi IP / Cổng'}</span>
-              </button>
+              {!isProxyLocked && (
+                <button
+                  type="button"
+                  disabled={isReloadingIp || actionLoading}
+                  onClick={() => handleReloadIp(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#42d6a0]/10 hover:bg-[#42d6a0]/20 text-[#42d6a0] border border-[#42d6a0]/30 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  title="Tải lại IP và cấp phát cổng kết nối mới"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-[#42d6a0] ${isReloadingIp ? 'animate-spin' : ''}`} />
+                  <span>{isReloadingIp ? 'Đang đổi...' : 'Đổi IP / Cổng'}</span>
+                </button>
+              )}
 
-              {data?.vmId && (
+              {!isProxyLocked && data?.vmId && (
                 <button
                   type="button"
                   data-testid="open-header-ip-config-btn"
@@ -714,6 +755,13 @@ export default function App() {
               )}
             </div>
           </div>
+
+          {proxyonConfigError && (
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/40 text-xs text-red-200 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
+              <span>Lỗi cấu hình backend: {proxyonConfigError}</span>
+            </div>
+          )}
 
           {/* Honest VM Provisioning Failure or Active Installation Banner */}
           {data?.status === 'Failed' && data?.failureReason && (
@@ -758,20 +806,65 @@ export default function App() {
             </div>
           )}
 
-          {/* Zero-Fake Network Commitment Banner */}
-          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-3">
-            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-            <div className="text-xs text-emerald-200/90 leading-relaxed">
-              <span className="font-bold text-emerald-400 block mb-0.5">
-                Cách ly IP thật &amp; Bảo vệ IP Host — Cam kết 100% KHÔNG dùng IP Host làm IP riêng VM
-              </span>
-              {data?.networkNotice || (
-                <>
-                  Máy ảo sử dụng IP riêng từ Pool đã xác thực hoặc Private Subnet cô lập (10.200.x.2). Bạn có thể điều khiển qua <strong>noVNC</strong> hoặc <strong>Cloud Web Shell</strong> bên dưới.
-                </>
-              )}
+          {/* Mandatory Mode Banner: Free Proxy Warning (proxyon=true) OR Direct Host Exposure Warning (proxyon=false) */}
+          {isProxyLocked ? (
+            <div
+              className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 flex items-start gap-3"
+              data-testid="direct-host-egress-banner"
+            >
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-100/90 leading-relaxed space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-amber-300">{HOST_EXPOSURE_WARNING.title}</span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/20 text-amber-200 border border-amber-500/40">
+                    {HOST_EXPOSURE_WARNING.statusLabel}
+                  </span>
+                </div>
+                <p>{HOST_EXPOSURE_WARNING.message}</p>
+                <div className="text-[11px] font-mono text-amber-200">
+                  Host Public IP (Masked): <strong>{maskedHostIp}</strong>
+                </div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <>
+              <div
+                className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 flex items-start gap-3"
+                data-testid="free-proxy-warning-banner"
+              >
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-100/90 leading-relaxed space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-amber-300">{FREE_PROXY_WARNING.title}</span>
+                    <a
+                      href={PROXYSCRAPE_REFERENCE_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] font-mono text-[#2f8bff] hover:underline"
+                    >
+                      ProxyScrape Free Proxy List
+                    </a>
+                  </div>
+                  <p>{FREE_PROXY_WARNING.message}</p>
+                  <p className="text-[11px] text-amber-200/80">{FREE_PROXY_WARNING.publicNote}</p>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-3">
+                <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="text-xs text-emerald-200/90 leading-relaxed">
+                  <span className="font-bold text-emerald-400 block mb-0.5">
+                    Cách ly IP thật &amp; Bảo vệ IP Host — Cam kết 100% KHÔNG dùng IP Host làm IP riêng VM
+                  </span>
+                  {data?.networkNotice || (
+                    <>
+                      Máy ảo sử dụng IP riêng từ Pool đã xác thực hoặc Private Subnet cô lập (10.200.x.2). Bạn có thể điều khiển qua <strong>noVNC</strong> hoặc <strong>Cloud Web Shell</strong> bên dưới.
+                    </>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
 
           {/* Loading or Error State */}
           {loading && !data && (
@@ -806,12 +899,16 @@ export default function App() {
                     IP của bạn ({data.clientIp || data.ipQuota?.clientIp || 'Unknown'}) chưa có máy ảo riêng (0/1)
                   </h4>
                   <p className="text-xs text-[#8a99ad]">
-                    Mỗi địa chỉ IP được cấp <strong>1 máy ảo hoàn toàn riêng biệt</strong> (không dùng chung màn hình, tệp hay âm thanh với IP khác, tuyệt đối không dùng chung Host IP). Hãy khởi tạo máy riêng hoặc tùy chỉnh IP trước khi tạo:
+                    {isProxyLocked
+                      ? 'Mỗi địa chỉ IP được cấp 1 máy ảo hoàn toàn riêng biệt. Chế độ Direct Host Egress đang bật (proxyon="false").'
+                      : 'Mỗi địa chỉ IP được cấp 1 máy ảo hoàn toàn riêng biệt (không dùng chung màn hình, tệp hay âm thanh với IP khác, tuyệt đối không dùng chung Host IP). Hãy khởi tạo máy riêng hoặc tùy chỉnh IP trước khi tạo:'}
                   </p>
                 </div>
-                <span className="px-2.5 py-1 rounded-lg bg-[#0d1424] border border-[#1e2a44] text-[11px] font-mono text-[#42d6a0]">
-                  Pool: {ipPoolPreview ? `${ipPoolPreview.stats.available}/${ipPoolPreview.stats.total} khả dụng` : '...'}
-                </span>
+                {!isProxyLocked && (
+                  <span className="px-2.5 py-1 rounded-lg bg-[#0d1424] border border-[#1e2a44] text-[11px] font-mono text-[#42d6a0]">
+                    Pool: {ipPoolPreview ? `${ipPoolPreview.stats.available}/${ipPoolPreview.stats.total} khả dụng` : '...'}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
@@ -833,35 +930,39 @@ export default function App() {
                   <Plus className="w-4 h-4" />
                   Chọn Windows 10 / Windows 7
                 </button>
-                <button
-                  type="button"
-                  disabled={actionLoading}
-                  data-testid="open-ip-config-btn"
-                  onClick={() => {
-                    setIpConfigModeTarget('pre_create');
-                    setIsIpConfigModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  <SlidersHorizontal className="w-4 h-4" />
-                  <span>IP Configuration</span>
-                  <span className="px-1.5 py-0.5 rounded bg-[#42d6a0]/15 text-[10px] font-mono">
-                    {preCreateIpConfig.mode}
-                  </span>
-                </button>
+                {!isProxyLocked && (
+                  <button
+                    type="button"
+                    disabled={actionLoading}
+                    data-testid="open-ip-config-btn"
+                    onClick={() => {
+                      setIpConfigModeTarget('pre_create');
+                      setIsIpConfigModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                    <span>IP Configuration</span>
+                    <span className="px-1.5 py-0.5 rounded bg-[#42d6a0]/15 text-[10px] font-mono">
+                      {preCreateIpConfig.mode}
+                    </span>
+                  </button>
+                )}
               </div>
 
-              {/* Compact inline configured IP status bar */}
-              <div className="p-2.5 rounded-lg bg-[#0d1424] border border-[#1e2a44] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#8a99ad]">
-                <span>
-                  Cấu hình IP: <strong className="text-white">{preCreateIpConfig.mode}</strong>
-                  {' · '}Country: <strong className="text-white">{preCreateIpConfig.countryCode || 'ANY'}</strong>
-                  {' · '}Host Egress (Masked): <strong className="text-[#42d6a0]">{ipPoolPreview?.hostEgress?.ip || '--'}</strong>
-                </span>
-                <span className="text-[10px] text-[#8a99ad]">
-                  Default: HTTP :8080 · Zero Host IP Fallback
-                </span>
-              </div>
+              {!isProxyLocked && (
+                <div className="p-2.5 rounded-lg bg-[#0d1424] border border-[#1e2a44] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#8a99ad]">
+                  <span>
+                    Cấu hình IP: <strong className="text-white">{preCreateIpConfig.mode}</strong>
+                    {' · '}Country: <strong className="text-white">{preCreateIpConfig.countryCode || 'ANY'}</strong>
+                    {' · '}Protocol: <strong className="text-white">{preCreateIpConfig.protocol || 'ANY'}</strong>
+                    {' · '}Host Egress (Masked): <strong className="text-[#42d6a0]">{maskedHostIp}</strong>
+                  </span>
+                  <span className="text-[10px] text-[#8a99ad]">
+                    Default: ProxyScrape Pool · Zero Host IP Fallback
+                  </span>
+                </div>
+              )}
 
               {provisionError && (
                 <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-2.5">
@@ -869,35 +970,37 @@ export default function App() {
                     <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                     <span>{provisionError.message}</span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIpConfigModeTarget('pre_create');
-                        setIsIpConfigModalOpen(true);
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white text-[11px] font-semibold cursor-pointer"
-                    >
-                      Mở IP Configuration (Import / Sync IP)
-                    </button>
-                    <button
-                      type="button"
-                      disabled={actionLoading}
-                      onClick={() => {
-                        const privateCfg: PreCreateNetworkIpConfig = {
-                          mode: 'private_only',
-                          countryCode: 'ANY',
-                          requireDedicatedIp: false,
-                          autoFallbackOnConflict: true,
-                        };
-                        setPreCreateIpConfig(privateCfg);
-                        void handleProvisionDedicatedDebian(privateCfg);
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-[11px] font-semibold cursor-pointer"
-                    >
-                      Tạo với Private Subnet nội bộ (10.200.x.2)
-                    </button>
-                  </div>
+                  {!isProxyLocked && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIpConfigModeTarget('pre_create');
+                          setIsIpConfigModalOpen(true);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        Mở IP Configuration (Import / Sync IP)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionLoading}
+                        onClick={() => {
+                          const privateCfg: PreCreateNetworkIpConfig = {
+                            mode: 'private_only',
+                            countryCode: 'ANY',
+                            requireDedicatedIp: false,
+                            autoFallbackOnConflict: true,
+                          };
+                          setPreCreateIpConfig(privateCfg);
+                          void handleProvisionDedicatedDebian(privateCfg);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#0d1424] hover:bg-[#1e2a44] text-[#42d6a0] border border-[#42d6a0]/40 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Tạo với Private Subnet nội bộ (10.200.x.2)
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -957,17 +1060,19 @@ export default function App() {
                     )}
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={isReloadingIp || actionLoading}
-                    onClick={() => handleReloadIp(false)}
-                    aria-label="Tải lại IP và đổi cổng kết nối"
-                    title="Tải lại IP và cấp phát cổng kết nối mới nếu không thể truy cập"
-                    className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-lg bg-[#070b14] hover:bg-[#1e2a44] text-[#42d6a0] hover:text-white border border-[#42d6a0]/40 font-semibold text-xs transition-colors shadow-md shadow-[#42d6a0]/10 shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-4 h-4 text-[#42d6a0] ${isReloadingIp ? 'animate-spin' : ''}`} />
-                    <span>{isReloadingIp ? 'Đang đổi IP...' : 'Tải lại IP (Reload IP)'}</span>
-                  </button>
+                  {!isProxyLocked && (
+                    <button
+                      type="button"
+                      disabled={isReloadingIp || actionLoading}
+                      onClick={() => handleReloadIp(false)}
+                      aria-label="Tải lại IP và đổi cổng kết nối"
+                      title="Tải lại IP và cấp phát cổng kết nối mới nếu không thể truy cập"
+                      className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-lg bg-[#070b14] hover:bg-[#1e2a44] text-[#42d6a0] hover:text-white border border-[#42d6a0]/40 font-semibold text-xs transition-colors shadow-md shadow-[#42d6a0]/10 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-4 h-4 text-[#42d6a0] ${isReloadingIp ? 'animate-spin' : ''}`} />
+                      <span>{isReloadingIp ? 'Đang đổi IP...' : 'Tải lại IP (Reload IP)'}</span>
+                    </button>
+                  )}
                 </div>
 
                 {reloadSuccessMsg && (
@@ -1016,9 +1121,15 @@ export default function App() {
                 <div className="p-3 rounded-lg bg-[#070b14] border border-[#1e2a44] flex flex-wrap items-center justify-between gap-2.5 text-xs">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2 font-semibold text-white">
-                      <span>Phương án dự phòng (noVNC &amp; Backup IP)</span>
+                      <span>
+                        {isProxyLocked
+                          ? 'Truy cập Desktop (noVNC Web Console)'
+                          : 'Phương án dự phòng (noVNC & Backup IP)'}
+                      </span>
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1e2a44] text-[#42d6a0]">
-                        {data.ipProvider === 'host-egress'
+                        {isProxyLocked
+                          ? HOST_EXPOSURE_WARNING.statusLabel
+                          : data.ipProvider === 'host-egress'
                           ? 'Relay / Private Isolated'
                           : data.isBackupProvider
                           ? `Backup: ${data.ipProvider}`
@@ -1029,7 +1140,11 @@ export default function App() {
                       {data.ipQuota
                         ? `IP ${data.ipQuota.clientIp}: đang dùng ${data.ipQuota.activeCount}/${data.ipQuota.maxMachines} máy ảo riêng (chỉ dùng 1 máy cho tới khi xóa). `
                         : ''}
-                      Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS) hoặc đổi sang IP dự phòng:
+                      {isProxyLocked ? (
+                        <>Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS).</>
+                      ) : (
+                        <>Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS) hoặc đổi sang IP dự phòng:</>
+                      )}
                     </p>
                   </div>
 
@@ -1040,16 +1155,18 @@ export default function App() {
                     >
                       Mở noVNC (.html)
                     </a>
-                    <button
-                      type="button"
-                      disabled={isReloadingIp || actionLoading}
-                      onClick={() => handleReloadIp(true)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#2f8bff]/15 hover:bg-[#2f8bff]/25 text-[#2f8bff] border border-[#2f8bff]/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                      title="Chủ động chuyển sang nhà cung cấp Relay dự phòng hoặc IP Egress thật"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isReloadingIp ? 'animate-spin' : ''}`} />
-                      <span>Chuyển Backup IP</span>
-                    </button>
+                    {!isProxyLocked && (
+                      <button
+                        type="button"
+                        disabled={isReloadingIp || actionLoading}
+                        onClick={() => handleReloadIp(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#2f8bff]/15 hover:bg-[#2f8bff]/25 text-[#2f8bff] border border-[#2f8bff]/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                        title="Chủ động chuyển sang nhà cung cấp Relay dự phòng hoặc IP Egress thật"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isReloadingIp ? 'animate-spin' : ''}`} />
+                        <span>Chuyển Backup IP</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1118,8 +1235,8 @@ export default function App() {
                 )}
               </div>
 
-              {/* Dedicated Per-VM IP & Outbound Verification Breakdown */}
-              {data.networkAssignment && (
+              {/* Dedicated Per-VM IP & Outbound Verification Breakdown (Hidden completely when proxyon=false) */}
+              {!isProxyLocked && data.networkAssignment && (
                 <div className="p-3.5 rounded-xl bg-[#070b14] border border-[#1e2a44] space-y-3" data-testid="vm-dedicated-ip-panel">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -1407,6 +1524,7 @@ export default function App() {
         <CreateVmModal
           isOpen={isCreateModalOpen}
           onClose={() => setIsCreateModalOpen(false)}
+          proxyon={proxyon}
           osList={osList}
           initialOs={selectedOsFilter}
           initialNetworkConfig={preCreateIpConfig}
@@ -1419,23 +1537,26 @@ export default function App() {
         />
 
         {/* Unified IP Configuration & Non-Destructive VM IP Lifecycle Modal */}
-        <IpConfigurationModal
-          isOpen={isIpConfigModalOpen}
-          onClose={() => setIsIpConfigModalOpen(false)}
-          vmId={ipConfigModeTarget === 'active_vm' && data?.hasMachine !== false ? data?.vmId : null}
-          vmName={currentVm?.name || data?.osName}
-          currentAssignment={ipConfigModeTarget === 'active_vm' ? data?.networkAssignment : null}
-          hasNetworkBackup={Boolean(data?.hasNetworkBackup)}
-          preCreateConfig={preCreateIpConfig}
-          onApplyPreCreateConfig={(cfg) => {
-            setPreCreateIpConfig(cfg);
-            setProvisionError(null);
-            void fetchIpPoolPreview();
-          }}
-          onVmNetworkUpdated={async () => {
-            await Promise.all([fetchConnection(), fetchVms(), fetchIpPoolPreview()]);
-          }}
-        />
+        {!isProxyLocked && (
+          <IpConfigurationModal
+            isOpen={isIpConfigModalOpen}
+            onClose={() => setIsIpConfigModalOpen(false)}
+            proxyon={proxyon}
+            vmId={ipConfigModeTarget === 'active_vm' && data?.hasMachine !== false ? data?.vmId : null}
+            vmName={currentVm?.name || data?.osName}
+            currentAssignment={ipConfigModeTarget === 'active_vm' ? data?.networkAssignment : null}
+            hasNetworkBackup={Boolean(data?.hasNetworkBackup)}
+            preCreateConfig={preCreateIpConfig}
+            onApplyPreCreateConfig={(cfg) => {
+              setPreCreateIpConfig(cfg);
+              setProvisionError(null);
+              void fetchIpPoolPreview();
+            }}
+            onVmNetworkUpdated={async () => {
+              await Promise.all([fetchConnection(), fetchVms(), fetchIpPoolPreview()]);
+            }}
+          />
+        )}
 
         {/* Modal for Windows App Troubleshooting */}
         <WindowsAppTroubleshootModal

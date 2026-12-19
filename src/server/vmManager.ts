@@ -34,8 +34,10 @@ import { vncDesktopService } from './vncService';
 import { vmAudioService } from './audioService';
 import {
   ipPoolService,
+  IpPoolError,
   EditVmIpPayload,
   NetworkIpRequestInput,
+  ProxyOnValue,
   VmNetworkAssignment,
 } from './ipPoolService';
 
@@ -349,10 +351,17 @@ export class VmManager {
     probeHostInfrastructure();
     await ipPoolService.initialize();
 
+    const proxyon = ipPoolService.getProxyon();
     let vm = this.vms.get(this.primaryVmId);
     if (!vm) {
       serverLogger.info('VMManager', `No existing primary VM found. Provisioning default Debian 12 VM...`);
       const primaryPoolStats = ipPoolService.getRegistrySummary().stats;
+      const defaultNetCfg: NetworkIpRequestInput =
+        proxyon === 'false'
+          ? { mode: 'direct_host_egress' }
+          : primaryPoolStats.available > 0
+          ? { mode: 'random' }
+          : { mode: 'private_only' };
       vm = await this.createVm({
         id: this.primaryVmId,
         name: 'Moon Studio Cloud Linux (Debian 12)',
@@ -362,16 +371,41 @@ export class VmManager {
         diskGb: 40,
         username: 'Administrator',
         ownerIp: '127.0.0.1',
-        networkIpConfig: primaryPoolStats.available > 0 ? { mode: 'random' } : { mode: 'private_only' },
+        networkIpConfig: defaultNetCfg,
       });
     } else {
       serverLogger.info('VMManager', `Loaded existing VM: ${vm.id} (${vm.osId} - ${vm.status})`);
       const sensitiveIps = new Set(serverLogger.getSensitiveHostIps());
       for (const existingVm of this.vms.values()) {
+        if (proxyon === 'false') {
+          ipPoolService.stopBridgeForVm(existingVm.id);
+          if (existingVm.networkAssignment?.ipRecordId) {
+            await ipPoolService.releaseRecordForVmPublic(existingVm.networkAssignment.ipRecordId, existingVm.id);
+          }
+          if (existingVm.networkAssignment?.dedicatedIpAssigned && !existingVm.networkBackup) {
+            existingVm.networkBackup = {
+              assignment: { ...existingVm.networkAssignment },
+              backedUpAt: new Date().toISOString(),
+              reason: 'proxyon_disabled_startup',
+            };
+          }
+          existingVm.networkAssignment = ipPoolService.buildDirectHostEgressAssignment(
+            existingVm.id,
+            existingVm.ownerIp || '127.0.0.1'
+          );
+          const safeAddr =
+            existingVm.networkAssignment.hostEgressMasked || existingVm.networkAssignment.privateIp;
+          existingVm.ipAddress = safeAddr;
+          existingVm.publicEndpoint = `${safeAddr}:${existingVm.localPort}`;
+          vncDesktopService.syncVmNetworkEnvFile(existingVm.id);
+          continue;
+        }
+
         const hasForbiddenHostAssignment =
           !existingVm.networkAssignment ||
           existingVm.networkAssignment.ipRecordId === 'ip-host-egress-primary' ||
           existingVm.networkAssignment.ipType === 'host_egress' ||
+          existingVm.networkAssignment.selectionMode === 'direct_host_egress' ||
           existingVm.networkAssignment.assignedPublicIp === existingVm.networkAssignment.hostEgressIp ||
           sensitiveIps.has(existingVm.ipAddress);
 
@@ -1223,9 +1257,32 @@ export class VmManager {
       this.syncVmLifecycle(vm, 'BOOTING');
       vm.statusMessage = `Đang khởi động máy ảo ${vm.osName}...`;
       vm.updatedAt = new Date().toISOString();
-      if (vm.networkAssignment) {
-        await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+      if (ipPoolService.getProxyon() === 'false') {
+        ipPoolService.stopBridgeForVm(vm.id);
+        if (vm.networkAssignment?.ipRecordId) {
+          await ipPoolService.releaseRecordForVmPublic(vm.networkAssignment.ipRecordId, vm.id);
+        }
+        vm.networkAssignment = ipPoolService.buildDirectHostEgressAssignment(vm.id, vm.ownerIp || '127.0.0.1');
+        const maskedHost = vm.networkAssignment.hostEgressMasked || vm.networkAssignment.privateIp;
+        vm.ipAddress = maskedHost;
+        vm.publicEndpoint = `${maskedHost}:${vm.localPort}`;
         vncDesktopService.syncVmNetworkEnvFile(vm.id);
+      } else {
+        if (!vm.networkAssignment || vm.networkAssignment.ipType === 'host_egress' || vm.networkAssignment.selectionMode === 'direct_host_egress') {
+          try {
+            vm.networkAssignment = await ipPoolService.allocateIpForVm({
+              vmId: vm.id,
+              userId: vm.ownerIp || '127.0.0.1',
+              clientPublicIp: vm.ownerIp || '127.0.0.1',
+            });
+          } catch {
+            vm.networkAssignment = ipPoolService.buildPrivateIsolatedAssignment(vm.id, vm.ownerIp || '127.0.0.1');
+          }
+        }
+        if (vm.networkAssignment) {
+          await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+          vncDesktopService.syncVmNetworkEnvFile(vm.id);
+        }
       }
       this.saveState();
 
@@ -1392,9 +1449,32 @@ export class VmManager {
 
       const isWindows = vm.osId === 'windows-10' || vm.osId === 'windows-7';
       serverLogger.info('VMManager', `Restarting VM ${vmId} (${vm.osId})...`, vmId);
-      if (vm.networkAssignment) {
-        await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+      if (ipPoolService.getProxyon() === 'false') {
+        ipPoolService.stopBridgeForVm(vm.id);
+        if (vm.networkAssignment?.ipRecordId) {
+          await ipPoolService.releaseRecordForVmPublic(vm.networkAssignment.ipRecordId, vm.id);
+        }
+        vm.networkAssignment = ipPoolService.buildDirectHostEgressAssignment(vm.id, vm.ownerIp || '127.0.0.1');
+        const maskedHost = vm.networkAssignment.hostEgressMasked || vm.networkAssignment.privateIp;
+        vm.ipAddress = maskedHost;
+        vm.publicEndpoint = `${maskedHost}:${vm.localPort}`;
         vncDesktopService.syncVmNetworkEnvFile(vm.id);
+      } else {
+        if (!vm.networkAssignment || vm.networkAssignment.ipType === 'host_egress' || vm.networkAssignment.selectionMode === 'direct_host_egress') {
+          try {
+            vm.networkAssignment = await ipPoolService.allocateIpForVm({
+              vmId: vm.id,
+              userId: vm.ownerIp || '127.0.0.1',
+              clientPublicIp: vm.ownerIp || '127.0.0.1',
+            });
+          } catch {
+            vm.networkAssignment = ipPoolService.buildPrivateIsolatedAssignment(vm.id, vm.ownerIp || '127.0.0.1');
+          }
+        }
+        if (vm.networkAssignment) {
+          await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+          vncDesktopService.syncVmNetworkEnvFile(vm.id);
+        }
       }
       vm.status = 'Booting';
       vm.statusMessage = 'Đang khởi động lại máy ảo...';
@@ -1643,6 +1723,7 @@ export class VmManager {
     newEndpoint: string;
     port: number | null;
   }> {
+    ipPoolService.assertProxyonEnabled('Đổi IP / Cổng (Reload IP)');
     const targetId = vmId || this.primaryVmId;
     const vm = this.vms.get(targetId) || (!vmId ? this.getPrimaryVm() : undefined);
     if (!vm) {
@@ -2080,7 +2161,121 @@ export class VmManager {
     return { vm: restored.vm, assignment: restored.assignment };
   }
 
+  public async setGlobalProxyon(
+    rawValue: unknown,
+    options?: { syncProxyScrape?: boolean }
+  ): Promise<{
+    proxyon: ProxyOnValue;
+    previous: ProxyOnValue;
+    changed: boolean;
+    vmsUpdated: number;
+    hostEgressMasked: string | null;
+  }> {
+    const change = ipPoolService.setProxyonValue(rawValue);
+    let vmsUpdated = 0;
+
+    if (change.proxyon === 'false') {
+      await ipPoolService.syncHostEgressAndEnvProviders({ includeProxyScrape: false });
+      const nowIso = new Date().toISOString();
+      for (const vm of this.vms.values()) {
+        ipPoolService.stopBridgeForVm(vm.id);
+        if (vm.networkAssignment?.dedicatedIpAssigned && !vm.networkBackup) {
+          vm.networkBackup = {
+            assignment: { ...vm.networkAssignment },
+            backedUpAt: nowIso,
+            reason: 'proxyon_disabled',
+          };
+        }
+        if (vm.networkAssignment?.ipRecordId) {
+          await ipPoolService.releaseRecordForVmPublic(vm.networkAssignment.ipRecordId, vm.id);
+        }
+        vm.networkAssignment = ipPoolService.buildDirectHostEgressAssignment(vm.id, vm.ownerIp || '127.0.0.1');
+        const maskedHost = vm.networkAssignment.hostEgressMasked || vm.networkAssignment.privateIp;
+        const tunnel = tunnelManager.getStatus(vm.id);
+        const isTunnelActive = tunnel.active && Boolean(tunnel.publicPort) && Boolean(tunnel.publicHost);
+        if (!isTunnelActive) {
+          vm.ipAddress = maskedHost;
+          vm.publicEndpoint = vm.status === 'Stopped' ? 'Stopped' : `${maskedHost}:${vm.localPort}`;
+        }
+        vncDesktopService.syncVmNetworkEnvFile(vm.id);
+        vm.updatedAt = nowIso;
+        vmsUpdated++;
+      }
+      this.saveState();
+    } else {
+      await ipPoolService.syncHostEgressAndEnvProviders({
+        includeProxyScrape: options?.syncProxyScrape ?? false,
+      });
+      const nowIso = new Date().toISOString();
+      for (const vm of this.vms.values()) {
+        const needsRestore =
+          !vm.networkAssignment ||
+          vm.networkAssignment.selectionMode === 'direct_host_egress' ||
+          vm.networkAssignment.ipType === 'host_egress';
+        if (needsRestore) {
+          let nextAssignment: VmNetworkAssignment | null = null;
+          const backupId = vm.networkBackup?.assignment?.ipRecordId;
+          if (backupId) {
+            try {
+              nextAssignment = await ipPoolService.allocateIpForVm({
+                vmId: vm.id,
+                userId: vm.ownerIp || '127.0.0.1',
+                clientPublicIp: vm.ownerIp || '127.0.0.1',
+                request: {
+                  mode: 'select_available',
+                  ipRecordId: backupId,
+                  autoFallbackOnConflict: false,
+                },
+              });
+            } catch {
+              nextAssignment = null;
+            }
+          }
+          if (!nextAssignment) {
+            try {
+              nextAssignment = await ipPoolService.allocateIpForVm({
+                vmId: vm.id,
+                userId: vm.ownerIp || '127.0.0.1',
+                clientPublicIp: vm.ownerIp || '127.0.0.1',
+                request: { mode: 'random' },
+              });
+            } catch {
+              // Never fall back to Host Egress when proxyon=true; isolate on Private Subnet until a valid proxy is synced/imported
+              nextAssignment = ipPoolService.buildPrivateIsolatedAssignment(vm.id, vm.ownerIp || '127.0.0.1');
+            }
+          }
+          vm.networkAssignment = nextAssignment;
+          const tunnel = tunnelManager.getStatus(vm.id);
+          const isTunnelActive = tunnel.active && Boolean(tunnel.publicPort) && Boolean(tunnel.publicHost);
+          if (!isTunnelActive) {
+            const safeAddr = nextAssignment.assignedPublicIp || nextAssignment.privateIp;
+            vm.ipAddress = safeAddr;
+            vm.publicEndpoint = vm.status === 'Stopped' ? 'Stopped' : `${safeAddr}:${vm.localPort}`;
+          }
+          if (vm.status !== 'Stopped' && vm.status !== 'Failed') {
+            await ipPoolService.ensureBridgeForAssignedVm(vm.id, vm.networkAssignment);
+          }
+          vncDesktopService.syncVmNetworkEnvFile(vm.id);
+          vm.updatedAt = nowIso;
+          vmsUpdated++;
+        }
+      }
+      if (vmsUpdated > 0) {
+        this.saveState();
+      }
+    }
+
+    const summary = ipPoolService.getRegistrySummary();
+    return {
+      ...change,
+      vmsUpdated,
+      hostEgressMasked: summary.hostEgress.ip,
+    };
+  }
+
   public getPublicConnectionInfo(clientIp?: string, requestHost?: string): {
+    proxyon: ProxyOnValue;
+    ipModeLabel: string;
     ipAddress: string;
     realEgressIp: string;
     ingressHost: string;
@@ -2116,6 +2311,9 @@ export class VmManager {
     if (!vm) return null;
     this.syncVmLifecycle(vm, vm.lifecycleState);
 
+    const proxyon = ipPoolService.getProxyon();
+    const isProxyLocked = proxyon !== 'true';
+    const ipModeLabel = isProxyLocked ? 'IP Mode: Direct Host Egress' : 'IP Mode: Managed Dedicated IP / Proxy Pool';
     const tunnel = tunnelManager.getStatus(vm.id);
     const isStoppedOrFailed = vm.status === 'Stopped' || vm.status === 'Failed';
     const isTunnelActive = !isStoppedOrFailed && tunnel.active && Boolean(tunnel.publicPort) && Boolean(tunnel.publicHost);
@@ -2124,11 +2322,16 @@ export class VmManager {
       vm.ipAddress && !vm.ipAddress.includes('...') && !sensitiveIps.has(vm.ipAddress)
         ? vm.ipAddress
         : null;
-    const realIp =
-      vm.networkAssignment?.assignedPublicIp ||
-      safeStoredIp ||
-      vm.networkAssignment?.privateIp ||
-      '10.200.0.2';
+    const maskedHost =
+      vm.networkAssignment?.hostEgressMasked ||
+      ipPoolService.getRegistrySummary().hostEgress.ip ||
+      (vm.networkAssignment?.hostEgressIp ? maskIpAddress(vm.networkAssignment.hostEgressIp) : null);
+    const realIp = isProxyLocked
+      ? maskedHost || safeStoredIp || vm.networkAssignment?.privateIp || '10.200.0.2'
+      : vm.networkAssignment?.assignedPublicIp ||
+        safeStoredIp ||
+        vm.networkAssignment?.privateIp ||
+        '10.200.0.2';
     const connectionHost = isTunnelActive ? tunnel.publicHost : realIp;
     const port = isTunnelActive ? (tunnel.publicPort || vm.localPort) : vm.localPort;
     const endpoint = vm.status === 'Stopped'
@@ -2146,9 +2349,6 @@ export class VmManager {
     const isWindows = vm.osId === 'windows-10' || vm.osId === 'windows-7';
     const lifecycleState = vm.lifecycleState || 'PENDING';
     const lifecycleLabel = vm.lifecycleLabel || getLifecycleDisplayInfo(lifecycleState).label;
-    const maskedHost =
-      vm.networkAssignment?.hostEgressMasked ||
-      (vm.networkAssignment?.hostEgressIp ? maskIpAddress(vm.networkAssignment.hostEgressIp) : null);
 
     const rawNotice = vm.status === 'Failed'
       ? `Máy ảo ${vm.osName} hiện không khả dụng: ${vm.failureReason || vm.statusMessage || 'Khởi tạo thất bại.'}`
@@ -2156,16 +2356,22 @@ export class VmManager {
       ? `Máy ảo ${vm.osName} đang tạm dừng (Stopped). Nhấn nút "Bật máy" để khởi động lại tiến trình QEMU và cấp phát cổng kết nối mới.`
       : isWindows && vm.status === 'Installing'
       ? `Máy ảo ${vm.osName} đang chạy trình cài đặt Windows thật trên QEMU (${lifecycleState}). Hãy dùng bảng điều khiển Framebuffer tương tác bên dưới để thao tác trực tiếp; cổng RDP (${endpoint}) sẽ mở khi cài đặt hoàn tất.`
+      : isProxyLocked
+      ? `IP Mode: Direct Host Egress — Hệ thống đang khóa chuyển đổi IP (proxyon=false). Lưu lượng Internet từ máy ảo đi trực tiếp qua Host (${maskedHost || 'masked'}).`
       : isTunnelActive
       ? `Đã kích hoạt Public TCP Relay (${tunnel.providerId || 'bore.pub'}) qua ${endpoint}. Bạn có thể kết nối trực tiếp từ Windows App (mstsc) bằng địa chỉ này!`
       : vm.networkAssignment?.routingNotice ||
         `VM đang chạy trên Private Subnet cô lập (${vm.networkAssignment?.privateIp || '10.200.0.2'}). Mở "IP Configuration" để gán Dedicated IP hoặc dùng noVNC Web Console bên dưới.`;
 
     return {
+      proxyon,
+      ipModeLabel,
       ipAddress: serverLogger.maskSensitiveText(connectionHost),
       realEgressIp: serverLogger.maskSensitiveText(
-        vm.networkAssignment?.outboundVerifiedIp ||
-        (vm.networkAssignment?.dedicatedIpAssigned ? realIp : maskedHost || vm.networkAssignment?.privateIp || '10.200.0.2')
+        isProxyLocked
+          ? maskedHost || vm.networkAssignment?.privateIp || '10.200.0.2'
+          : vm.networkAssignment?.outboundVerifiedIp ||
+            (vm.networkAssignment?.dedicatedIpAssigned ? realIp : maskedHost || vm.networkAssignment?.privateIp || '10.200.0.2')
       ),
       ingressHost,
       port,
@@ -2181,7 +2387,9 @@ export class VmManager {
       osName: vm.osName,
       isVerified,
       directTcpBlocked: !isTunnelActive,
-      ipProvider: isTunnelActive
+      ipProvider: isProxyLocked
+        ? 'direct-host-egress'
+        : isTunnelActive
         ? (tunnel.providerId || 'bore.pub:7835')
         : (vm.networkAssignment?.provider || 'moon-private-subnet'),
       isBackupProvider: isTunnelActive ? Boolean(tunnel.isBackupProvider) : false,
@@ -2195,7 +2403,7 @@ export class VmManager {
       failureReason: vm.failureReason ? serverLogger.maskSensitiveText(vm.failureReason) : undefined,
       statusMessage: vm.statusMessage ? serverLogger.maskSensitiveText(vm.statusMessage) : undefined,
       networkAssignment: vm.networkAssignment || null,
-      hasNetworkBackup: Boolean(vm.networkBackup),
+      hasNetworkBackup: !isProxyLocked && Boolean(vm.networkBackup),
       networkNotice: serverLogger.maskSensitiveText(rawNotice),
     };
   }
