@@ -114,3 +114,25 @@ test('AppStoreService exposes Roblox Studio (Wine OpenGL) with clean launcher an
   assert.doesNotMatch(launcherScript, /roblox\.com/i);
 });
 
+test('AppStoreService includes Sober and full desktop suite using official extracted PNG icons with zero hand-drawn Roblox SVGs', () => {
+  const catalog = appStoreService.getCatalog();
+  for (const requiredId of ['sober', 'gimp', 'libreoffice', 'inkscape', 'audacity', 'qbittorrent', 'filezilla', 'evince']) {
+    assert.ok(catalog.some((item) => item.id === requiredId), `${requiredId} must exist in catalog`);
+  }
+
+  const robloxIconPath = appStoreService.ensureRobloxIcon();
+  const studioIconPath = appStoreService.ensureRobloxStudioIcon();
+  assert.match(robloxIconPath, /roblox\.png$/);
+  assert.match(studioIconPath, /roblox-studio\.png$/);
+  assert.equal(fs.existsSync(robloxIconPath), true);
+  assert.equal(fs.existsSync(studioIconPath), true);
+
+  const serviceSource = fs.readFileSync(path.resolve(process.cwd(), 'src/server/appStoreService.ts'), 'utf8');
+  const uiSource = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AppGameStore.tsx'), 'utf8');
+  assert.doesNotMatch(serviceSource, /proxyon=false/i);
+  assert.doesNotMatch(uiSource, /proxyon=false/i);
+  assert.doesNotMatch(serviceSource, /<svg[\s\S]{0,200}(#E2231A|#00A2FF)/i);
+  assert.doesNotMatch(uiSource, /<svg[\s\S]{0,200}(#E2231A|#00A2FF)/i);
+  assert.match(uiSource, /\/assets\/icons\/roblox\.png/);
+  assert.match(uiSource, /\/assets\/icons\/roblox-studio\.png/);
+});

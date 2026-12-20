@@ -206,7 +206,7 @@ export class VncDesktopService {
     const needsWine =
       hasAnyWine &&
       (!fs.existsSync(wineLauncherPath) ||
-        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V9') ||
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V10') ||
         !fs.existsSync(lnkMimeXmlPath) ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('application/x-wine-extension-lnk') ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('<icon name="application-x-ms-shortcut"/>') ||
@@ -462,11 +462,26 @@ Categories=System;Utility;
               // ignore if missing
             }
             fs.symlinkSync(wineSvgSrc, targetLink);
-            spawnSync('gtk-update-icon-cache', ['-f', '-t', '/usr/share/icons/hicolor'], {
-              stdio: 'ignore',
-              timeout: 4000,
-            });
           }
+          // Install official extracted Roblox & Roblox Studio PNG icons into hicolor theme
+          const iconPairs: Array<[string, string]> = [
+            ['roblox.png', '/usr/share/icons/hicolor/256x256/apps/roblox.png'],
+            ['roblox-48.png', '/usr/share/icons/hicolor/48x48/apps/roblox.png'],
+            ['roblox-studio.png', '/usr/share/icons/hicolor/256x256/apps/roblox-studio.png'],
+            ['roblox-studio-48.png', '/usr/share/icons/hicolor/48x48/apps/roblox-studio.png'],
+          ];
+          for (const [srcName, destPath] of iconPairs) {
+            const srcPath = path.resolve(process.cwd(), 'public/assets/icons', srcName);
+            if (fs.existsSync(srcPath)) {
+              fs.mkdirSync(path.dirname(destPath), { recursive: true });
+              fs.copyFileSync(srcPath, destPath);
+              fs.chmodSync(destPath, 0o644);
+            }
+          }
+          spawnSync('gtk-update-icon-cache', ['-f', '-t', '/usr/share/icons/hicolor'], {
+            stdio: 'ignore',
+            timeout: 4000,
+          });
         } catch {
           // ignore icon cache errors on read-only environments
         }

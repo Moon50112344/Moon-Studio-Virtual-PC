@@ -796,3 +796,72 @@ export class VmProxyBridgeManager {
 }
 
 export const vmProxyBridgeManager = new VmProxyBridgeManager();
+
+export async function probeHttpsUrlViaBridge(
+  bridgePort: number,
+  targetUrl: string,
+  timeoutMs = 5500
+): Promise<{ ok: boolean; statusCode: number; error?: string }> {
+  const parsed = new URL(targetUrl);
+  const targetPort = Number(parsed.port || 443);
+  try {
+    const tunnelSock = await openHttpConnectTunnel(
+      { ipAddress: '127.0.0.1', port: bridgePort, protocol: 'http' },
+      parsed.hostname,
+      targetPort,
+      timeoutMs
+    );
+    return await new Promise((resolve) => {
+      let settled = false;
+      const done = (res: { ok: boolean; statusCode: number; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          tlsSock.destroy();
+        } catch {
+          // ignore
+        }
+        resolve(res);
+      };
+      const tlsSock = tls.connect({
+        socket: tunnelSock,
+        servername: parsed.hostname,
+        rejectUnauthorized: true,
+      });
+      const timer = setTimeout(() => {
+        done({ ok: false, statusCode: 0, error: `Timeout reaching ${parsed.hostname} via bridge :${bridgePort}` });
+      }, timeoutMs);
+      tlsSock.once('error', (err) => {
+        done({ ok: false, statusCode: 0, error: err.message });
+      });
+      tlsSock.once('secureConnect', () => {
+        const reqPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+        tlsSock.write(
+          `GET ${reqPath} HTTP/1.1\r\nHost: ${parsed.host}\r\nUser-Agent: MoonStudio-RobloxPreflight/1.0\r\nConnection: close\r\n\r\n`
+        );
+      });
+      let headBuf = Buffer.alloc(0);
+      tlsSock.on('data', (chunk: Buffer) => {
+        headBuf = Buffer.concat([headBuf, chunk]);
+        const lineEnd = headBuf.indexOf('\r\n');
+        if (lineEnd !== -1) {
+          const statusLine = headBuf.subarray(0, lineEnd).toString('utf8');
+          const code = Number(statusLine.split(' ')[1] || 0);
+          done({
+            ok: code >= 200 && code < 400,
+            statusCode: code,
+            error: code >= 200 && code < 400 ? undefined : `HTTP ${code}`,
+          });
+        }
+      });
+      tlsSock.on('end', () => {
+        if (!settled) {
+          done({ ok: false, statusCode: 0, error: 'Empty response from target via bridge' });
+        }
+      });
+    });
+  } catch (err) {
+    return { ok: false, statusCode: 0, error: err instanceof Error ? err.message : String(err) };
+  }
+}

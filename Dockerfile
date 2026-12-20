@@ -162,6 +162,40 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mesa-vulkan-drivers \
     ffmpeg \
     dbus-x11 \
+    flatpak \
+    bubblewrap \
+    xdg-desktop-portal \
+    gimp \
+    libreoffice \
+    inkscape \
+    audacity \
+    qbittorrent \
+    filezilla \
+    evince \
+    vlc \
+    telegram-desktop \
+    minetest \
+    supertuxkart \
+    prboom-plus \
+    freedoom \
+    papirus-icon-theme \
+    adwaita-icon-theme \
+    fonts-noto-core \
+    fonts-roboto \
+    tmux \
+    vim \
+    nano \
+    jq \
+    ripgrep \
+    neofetch \
+    unrar-free \
+    zip \
+    net-tools \
+    dnsutils \
+    iputils-ping \
+    traceroute \
+    whois \
+    xfce4-goodies \
   && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
        dpkg --add-architecture i386 \
        && apt-get update \
@@ -202,6 +236,7 @@ COPY <<'EOF' /usr/local/bin/wine-launcher
 # MOON_WINE_LAUNCHER_V7: 32/64-bit Wine Windows 10 runner (.exe/.msi/.lnk, direct Wine only)
 # MOON_WINE_LAUNCHER_V8: Detect deprecated RobloxPlayerLauncher.exe (S3 403 Forbidden) and guide to RobloxPlayerInstaller.exe / Studio
 # MOON_WINE_LAUNCHER_V9: Disable core dumps, load per-VM proxy env, and preflight Roblox CDN reachability/TLS before launch
+# MOON_WINE_LAUNCHER_V10: Auto-failover VM proxy for Roblox CDN on TLS/network error without asking to disable proxyon
 ulimit -c 0 2>/dev/null || true
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
@@ -290,9 +325,24 @@ _check_roblox_cdn() {
   _ERR="$(curl -fsS --max-time 6 -o /dev/null "$_URL" 2>&1)"
   _CRC=$?
   if [ "$_CRC" -ne 0 ]; then
+    _VM_SEG=""
+    case "$HOME" in
+      */data/homes/*) _VM_SEG="$(basename "$HOME")" ;;
+    esac
+    _API_PORT="${PORT:-3000}"
+    if [ -n "$_VM_SEG" ]; then
+      curl -fsS --max-time 28 -X POST "http://127.0.0.1:${_API_PORT}/api/v1/vms/${_VM_SEG}/network/ensure-roblox" >/dev/null 2>&1 || true
+      if [ -f "${HOME}/.moon-net.env" ]; then
+        . "${HOME}/.moon-net.env"
+      fi
+      _ERR="$(curl -fsS --max-time 7 -o /dev/null "$_URL" 2>&1)"
+      _CRC=$?
+    fi
+  fi
+  if [ "$_CRC" -ne 0 ]; then
     _PROXY_INFO="${MOON_VM_PROXY_URL:-${HTTPS_PROXY:-${https_proxy:-direct}}}"
     _DETAIL="$(printf '%s' "$_ERR" | head -c 220 | tr '\n' ' ')"
-    _MSG="$(printf 'Không thể kết nối tới clientsettingscdn.roblox.com (%s, mã lỗi curl: %s).\n\nĐường mạng đang dùng: %s\nChi tiết: %s\n\nNguyên nhân thường gặp:\n- Proxy miễn phí (ProxyScrape) đang chọn bị chết, chặn Roblox CDN, hoặc lỗi chứng chỉ SSL (self-signed/MITM).\n- Hoặc cầu nối proxy cục bộ đã dừng sau khi khởi động lại server.\n\nCách khắc phục:\n- Bấm "Đổi IP / Cổng" trên bảng điều khiển Moon Studio để chuyển sang proxy sạch mới (đã kiểm tra TLS).\n- Hoặc nếu không cần proxy, cấu hình proxyon=false ở backend.' "$_VARIANT" "$_CRC" "$_PROXY_INFO" "$_DETAIL")"
+    _MSG="$(printf 'Không thể kết nối tới clientsettingscdn.roblox.com (%s, mã lỗi curl: %s) sau khi đã tự động xoay proxy sạch.\n\nĐường mạng đang dùng: %s\nChi tiết: %s\n\nVui lòng bấm "Đổi IP / Cổng" hoặc "Đồng bộ ProxyScrape" trên Moon Studio rồi mở lại.' "$_VARIANT" "$_CRC" "$_PROXY_INFO" "$_DETAIL")"
     _show_err "Roblox — Lỗi mạng / Proxy" "$_MSG"
     return 1
   fi
@@ -389,10 +439,42 @@ COPY <<'EOF' /usr/share/mime/packages/moon-ms-shortcut.xml
 </mime-info>
 EOF
 
-RUN chmod 755 /usr/local/bin/wine-launcher \
+COPY <<'EOF' /usr/local/bin/sober-roblox
+#!/bin/sh
+# MOON_SOBER_V1: Launch official org.vinegarhq.Sober via Flatpak (requires Linux kernel >= 5.11 + GPU GLES3/Vulkan)
+_show_err() {
+  _TITLE="$1"
+  _TEXT="$2"
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --title="$_TITLE" --text="$_TEXT" 2>/dev/null || true
+  elif command -v xmessage >/dev/null 2>&1; then
+    printf '%s\n' "$_TEXT" | xmessage -center -file - >/dev/null 2>&1 || true
+  else
+    printf '%s\n' "$_TEXT" >&2
+  fi
+}
+KERNEL="$(uname -r 2>/dev/null || echo unknown)"
+case "$KERNEL" in
+  *gvisor*|*GVISOR*)
+    _show_err "Sober (Roblox Android)" "Không thể chạy Sober (org.vinegarhq.Sober) trên nhân $KERNEL.\n\nSober bắt buộc Linux kernel >= 5.11 thật + Flatpak (bubblewrap) + GPU Vulkan/OpenGL ES 3.0 (/dev/dri). Máy chủ/container gVisor này không có kernel >= 5.11 và không có GPU (/dev/dri).\n\nTrên VPS KVM/máy Linux thật (kernel >= 5.11 + GPU), nút Sober sẽ tự cài và chạy trực tiếp."
+    exit 1
+    ;;
+esac
+flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
+if ! flatpak info org.vinegarhq.Sober >/dev/null 2>&1; then
+  flatpak install --noninteractive -y flathub org.vinegarhq.Sober || {
+    _show_err "Sober (Roblox Android)" "Không thể cài org.vinegarhq.Sober từ Flathub trên môi trường này (kernel: $KERNEL)."
+    exit 1
+  }
+fi
+exec flatpak run org.vinegarhq.Sober "$@"
+EOF
+
+RUN chmod 755 /usr/local/bin/wine-launcher /usr/local/bin/sober-roblox \
   && chmod 644 /usr/share/mime/packages/moon-ms-shortcut.xml \
-  && mkdir -p /usr/share/icons/hicolor/scalable/mimetypes \
+  && mkdir -p /usr/share/icons/hicolor/scalable/mimetypes /usr/share/icons/hicolor/256x256/apps /usr/share/icons/hicolor/48x48/apps \
   && ln -sf /usr/share/icons/hicolor/scalable/apps/wine.svg /usr/share/icons/hicolor/scalable/mimetypes/application-x-ms-shortcut.svg \
+  && (flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true) \
   && (sed -i 's/application\/x-ms-dos-executable;//g' /usr/share/applications/engrampa.desktop || true) \
   && (update-mime-database /usr/share/mime || true) \
   && (update-desktop-database /usr/share/applications || true) \
@@ -407,7 +489,12 @@ COPY . .
 COPY --from=iso-downloader /usr/local/bin/download-windows-iso.sh /usr/local/bin/download-windows-iso.sh
 COPY --from=iso-downloader /app/data/iso /app/data/iso
 
-RUN npm run build \
+RUN cp -f public/assets/icons/roblox.png /usr/share/icons/hicolor/256x256/apps/roblox.png \
+  && cp -f public/assets/icons/roblox-48.png /usr/share/icons/hicolor/48x48/apps/roblox.png \
+  && cp -f public/assets/icons/roblox-studio.png /usr/share/icons/hicolor/256x256/apps/roblox-studio.png \
+  && cp -f public/assets/icons/roblox-studio-48.png /usr/share/icons/hicolor/48x48/apps/roblox-studio.png \
+  && (gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true) \
+  && npm run build \
   && npm prune --omit=dev \
   && npm cache clean --force \
   && mkdir -p /app/data/disks /app/data/tpm /app/data/provisioning /app/data/iso /app/data/homes /app/data/logs /tmp/uploads

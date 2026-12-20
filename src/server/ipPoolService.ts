@@ -11,6 +11,7 @@ import {
   isBlockedInternalOrReservedIp,
   isValidIpAddress,
   probeGatewayOutboundIp,
+  probeHttpsUrlViaBridge,
   resolveCountryNameFromCode,
   vmProxyBridgeManager,
 } from './vmProxyBridge';
@@ -2848,6 +2849,80 @@ export class IpPoolService {
       vmId
     );
     return { failedRecordId, failedIp, assignment };
+  }
+
+  public async ensureRobloxReachableProxyForVm(
+    vmId: string,
+    clientPublicIp = '127.0.0.1',
+    maxAttempts = 5
+  ): Promise<{
+    reachable: boolean;
+    failoverOccurred: boolean;
+    bridgePort: number | null;
+    assignment: VmNetworkAssignment | null;
+    error?: string;
+  }> {
+    if (this.proxyon !== 'true') {
+      return { reachable: true, failoverOccurred: false, bridgePort: null, assignment: null };
+    }
+    const targetUrl = 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64';
+    let failoverOccurred = false;
+    let lastError: string | undefined;
+    let latestAssignment: VmNetworkAssignment | null = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const bridge = vmProxyBridgeManager.getBridge(vmId);
+      if (bridge) {
+        const probe = await probeHttpsUrlViaBridge(bridge.listenPort, targetUrl, 4500);
+        if (probe.ok) {
+          return {
+            reachable: true,
+            failoverOccurred,
+            bridgePort: bridge.listenPort,
+            assignment: latestAssignment,
+          };
+        }
+        lastError = probe.error || `HTTP ${probe.statusCode}`;
+        serverLogger.warn(
+          'IPPool',
+          `Proxy bridge :${bridge.listenPort} for VM ${vmId} failed Roblox CDN TLS check (${lastError}); auto-failing over (${attempt + 1}/${maxAttempts})`,
+          vmId
+        );
+      } else {
+        lastError = 'No active proxy bridge for VM';
+      }
+
+      try {
+        const rotated = await this.failoverVmProxy(vmId, clientPublicIp);
+        latestAssignment = rotated.assignment;
+        failoverOccurred = true;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        break;
+      }
+    }
+
+    const finalBridge = vmProxyBridgeManager.getBridge(vmId);
+    if (finalBridge) {
+      const finalProbe = await probeHttpsUrlViaBridge(finalBridge.listenPort, targetUrl, 4500);
+      if (finalProbe.ok) {
+        return {
+          reachable: true,
+          failoverOccurred,
+          bridgePort: finalBridge.listenPort,
+          assignment: latestAssignment,
+        };
+      }
+      lastError = finalProbe.error || `HTTP ${finalProbe.statusCode}`;
+    }
+
+    return {
+      reachable: false,
+      failoverOccurred,
+      bridgePort: finalBridge?.listenPort ?? null,
+      assignment: latestAssignment,
+      error: lastError || 'Không tìm được proxy sạch kết nối được tới Roblox CDN.',
+    };
   }
 
   public async verifyLiveVmOutboundIp(

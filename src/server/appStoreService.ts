@@ -6,6 +6,7 @@ import { fileTransferService } from './fileTransfer';
 import { vmAudioService } from './audioService';
 import { resolveWineExecutionConfig, resolveWinePrefixForVm } from './wineRuntime';
 import { vmProxyBridgeManager } from './vmProxyBridge';
+import { ipPoolService } from './ipPoolService';
 
 export interface AppCatalogItem {
   id: string;
@@ -262,61 +263,124 @@ exit 1
   }
 
   /**
-   * Writes the high-resolution vector icon for Roblox Studio (blue badge)
+   * Ensures the Sober (org.vinegarhq.Sober — Roblox Android for Linux) Flatpak launcher script exists
    */
-  public ensureRobloxStudioIcon(vmId?: string): string {
-    this.ensureDirs(vmId);
-    const { iconsDir } = this.getPathsForVm(vmId);
-    const iconPath = path.join(iconsDir, 'roblox-studio.svg');
-    if (!fs.existsSync(iconPath)) {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="110" fill="#0d172a"/>
-  <g transform="rotate(-15 256 256)">
-    <rect x="136" y="136" width="240" height="240" rx="36" fill="#00A2FF"/>
-    <rect x="216" y="216" width="80" height="80" rx="12" fill="#0d172a"/>
-  </g>
-</svg>`;
+  public ensureSoberLauncher(): string {
+    const launcherPath = '/usr/local/bin/sober-roblox';
+    const content = `#!/bin/sh
+# MOON_SOBER_V1: Launch official org.vinegarhq.Sober via Flatpak (requires Linux kernel >= 5.11 + GPU GLES3/Vulkan)
+_show_err() {
+  _TITLE="$1"
+  _TEXT="$2"
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --title="$_TITLE" --text="$_TEXT" 2>/dev/null || true
+  elif command -v xmessage >/dev/null 2>&1; then
+    printf '%s\\n' "$_TEXT" | xmessage -center -file - >/dev/null 2>&1 || true
+  else
+    printf '%s\\n' "$_TEXT" >&2
+  fi
+}
+
+KERNEL="$(uname -r 2>/dev/null || echo unknown)"
+case "$KERNEL" in
+  *gvisor*|*GVISOR*)
+    _show_err "Sober (Roblox Android)" "Không thể chạy Sober (org.vinegarhq.Sober) trên nhân $KERNEL.\\n\\nSober bắt buộc Linux kernel >= 5.11 thật + Flatpak (bubblewrap) + GPU Vulkan/OpenGL ES 3.0 (/dev/dri). Máy chủ/container gVisor này không có kernel >= 5.11 và không có GPU (/dev/dri).\\n\\nTrên VPS KVM/máy Linux thật (kernel >= 5.11 + GPU), nút Sober sẽ tự cài và chạy trực tiếp."
+    exit 1
+    ;;
+esac
+
+if ! command -v flatpak >/dev/null 2>&1; then
+  _show_err "Sober (Roblox Android)" "Chưa cài đặt Flatpak trong container này (cần build lại Dockerfile mới)."
+  exit 1
+fi
+
+flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
+if ! flatpak info org.vinegarhq.Sober >/dev/null 2>&1; then
+  flatpak install --noninteractive -y flathub org.vinegarhq.Sober || {
+    _show_err "Sober (Roblox Android)" "Không thể cài org.vinegarhq.Sober từ Flathub trên môi trường này (kernel: $KERNEL). Kiểm tra quyền user namespaces / /dev/dri / kết nối mạng."
+    exit 1
+  }
+fi
+exec flatpak run org.vinegarhq.Sober "$@"
+`;
+    try {
+      fs.writeFileSync(launcherPath, content, { encoding: 'utf8', mode: 0o755 });
+    } catch {
+      // ignore
+    }
+    return launcherPath;
+  }
+
+  private ensureOfficialPngIcon(options: {
+    name: string;
+    exeFallbackName: string;
+    vmId?: string;
+  }): string {
+    this.ensureDirs(options.vmId);
+    const { iconsDir, downloadsDir } = this.getPathsForVm(options.vmId);
+    const legacySvg = path.join(iconsDir, `${options.name}.svg`);
+    if (fs.existsSync(legacySvg)) {
       try {
-        fs.writeFileSync(iconPath, svg, 'utf8');
-        if (!vmId) {
+        fs.unlinkSync(legacySvg);
+      } catch {
+        // ignore
+      }
+    }
+    const iconPath = path.join(iconsDir, `${options.name}.png`);
+    const bundledPng = path.resolve(process.cwd(), 'public/assets/icons', `${options.name}.png`);
+    const sysPng = `/usr/share/icons/hicolor/256x256/apps/${options.name}.png`;
+    try {
+      if (fs.existsSync(bundledPng)) {
+        fs.copyFileSync(bundledPng, iconPath);
+      } else if (fs.existsSync(sysPng)) {
+        fs.copyFileSync(sysPng, iconPath);
+      } else {
+        const exePath = path.join(downloadsDir, options.exeFallbackName);
+        if (fs.existsSync(exePath)) {
+          const tmpDir = `/tmp/moon-ico-${options.name}-${Date.now()}`;
+          fs.mkdirSync(tmpDir, { recursive: true });
+          execSync(`wrestool -x -t 14 "${exePath}" -o "${tmpDir}/" && for f in "${tmpDir}"/*.ico; do icotool -x "$f" -o "${tmpDir}/"; done`, { timeout: 10000, stdio: 'ignore' });
+          const pngs = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.png'));
+          const best = pngs.find((f) => f.includes('256x256')) || pngs.find((f) => f.includes('48x48')) || pngs[0];
+          if (best) {
+            fs.copyFileSync(path.join(tmpDir, best), iconPath);
+          }
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
+      if (fs.existsSync(iconPath)) {
+        if (!options.vmId) {
           execSync(`chmod 644 "${iconPath}" && chown Administrator:Administrator "${iconPath}" 2>/dev/null || true`);
         } else {
           fs.chmodSync(iconPath, 0o644);
         }
-      } catch {
-        // ignore
       }
+    } catch {
+      // ignore
     }
     return iconPath;
   }
 
   /**
-   * Writes the official high-resolution vector icon for Roblox
+   * Copies the official Roblox Studio PNG icon extracted from RobloxStudioInstaller.exe
+   */
+  public ensureRobloxStudioIcon(vmId?: string): string {
+    return this.ensureOfficialPngIcon({
+      name: 'roblox-studio',
+      exeFallbackName: 'RobloxStudioInstaller.exe',
+      vmId,
+    });
+  }
+
+  /**
+   * Copies the official Roblox PNG icon extracted from RobloxPlayerInstaller.exe
    */
   public ensureRobloxIcon(vmId?: string): string {
-    this.ensureDirs(vmId);
-    const { iconsDir } = this.getPathsForVm(vmId);
-    const iconPath = path.join(iconsDir, 'roblox.svg');
-    if (!fs.existsSync(iconPath)) {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="110" fill="#111216"/>
-  <g transform="rotate(-15 256 256)">
-    <rect x="136" y="136" width="240" height="240" rx="36" fill="#E2231A"/>
-    <rect x="216" y="216" width="80" height="80" rx="12" fill="#111216"/>
-  </g>
-</svg>`;
-      try {
-        fs.writeFileSync(iconPath, svg, 'utf8');
-        if (!vmId) {
-          execSync(`chmod 644 "${iconPath}" && chown Administrator:Administrator "${iconPath}" 2>/dev/null || true`);
-        } else {
-          fs.chmodSync(iconPath, 0o644);
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return iconPath;
+    return this.ensureOfficialPngIcon({
+      name: 'roblox',
+      exeFallbackName: 'RobloxPlayerInstaller.exe',
+      vmId,
+    });
   }
 
   /**
@@ -409,6 +473,38 @@ exit 1
           fs.existsSync(shortcut) ||
           (!vmId && (fs.existsSync('/usr/bin/code') || fs.existsSync('/usr/bin/codium')))
         );
+      }
+      case 'sober': {
+        const shortcut = path.join(desktopDir, 'Sober.desktop');
+        return fs.existsSync(shortcut);
+      }
+      case 'gimp': {
+        const shortcut = path.join(desktopDir, 'GIMP.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/gimp'));
+      }
+      case 'libreoffice': {
+        const shortcut = path.join(desktopDir, 'LibreOffice.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/libreoffice'));
+      }
+      case 'inkscape': {
+        const shortcut = path.join(desktopDir, 'Inkscape.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/inkscape'));
+      }
+      case 'audacity': {
+        const shortcut = path.join(desktopDir, 'Audacity.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/audacity'));
+      }
+      case 'qbittorrent': {
+        const shortcut = path.join(desktopDir, 'qBittorrent.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/qbittorrent'));
+      }
+      case 'filezilla': {
+        const shortcut = path.join(desktopDir, 'FileZilla.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/filezilla'));
+      }
+      case 'evince': {
+        const shortcut = path.join(desktopDir, 'Evince.desktop');
+        return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/evince'));
       }
       default:
         return false;
@@ -560,6 +656,127 @@ exit 1
         type: 'native',
         desktopFile: path.join(desktopDir, 'VSCode.desktop'),
       },
+      {
+        id: 'sober',
+        name: 'Sober (Roblox Android)',
+        category: 'game',
+        categoryLabel: 'Trò chơi 3D (Flatpak)',
+        description:
+          'Chạy Roblox bản Android chính thức qua Flatpak (org.vinegarhq.Sober) trên Linux x86-64. Yêu cầu kernel >= 5.11 thật + Flatpak (bubblewrap) + GPU Vulkan/GLES3 (/dev/dri). Hoạt động sẵn trên VPS/Linux thật tương thích.',
+        shortDesc: 'Roblox qua Flatpak (org.vinegarhq.Sober)',
+        version: 'Flathub',
+        size: '45 MB',
+        publisher: 'VinegarHQ',
+        badge: 'FLATPAK',
+        badgeColor: 'emerald',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Sober.desktop'),
+      },
+      {
+        id: 'gimp',
+        name: 'GIMP Image Editor',
+        category: 'app',
+        categoryLabel: 'Đồ họa & Ảnh',
+        description: 'Trình chỉnh sửa ảnh raster chuyên nghiệp mã nguồn mở tương tự Photoshop, hỗ trợ layer, mask, bộ lọc và xuất nhiều định dạng.',
+        shortDesc: 'Chỉnh sửa ảnh chuyên nghiệp',
+        version: '2.10',
+        size: '160 MB',
+        publisher: 'GNU Project',
+        badge: 'ĐỒ HỌA',
+        badgeColor: 'amber',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'GIMP.desktop'),
+      },
+      {
+        id: 'libreoffice',
+        name: 'LibreOffice Suite',
+        category: 'app',
+        categoryLabel: 'Văn phòng',
+        description: 'Bộ ứng dụng văn phòng đầy đủ gồm Writer (Word), Calc (Excel), Impress (PowerPoint), tương thích tốt định dạng Microsoft Office.',
+        shortDesc: 'Word, Excel, PowerPoint miễn phí',
+        version: '7.4',
+        size: '420 MB',
+        publisher: 'The Document Foundation',
+        badge: 'VĂN PHÒNG',
+        badgeColor: 'blue',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'LibreOffice.desktop'),
+      },
+      {
+        id: 'inkscape',
+        name: 'Inkscape Vector',
+        category: 'app',
+        categoryLabel: 'Đồ họa Vector',
+        description: 'Phần mềm thiết kế đồ họa vector SVG chuyên nghiệp tương đương Illustrator, phù hợp vẽ logo, icon, sơ đồ kỹ thuật.',
+        shortDesc: 'Thiết kế vector SVG chuyên nghiệp',
+        version: '1.2',
+        size: '140 MB',
+        publisher: 'Inkscape Project',
+        badge: 'VECTOR',
+        badgeColor: 'purple',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Inkscape.desktop'),
+      },
+      {
+        id: 'audacity',
+        name: 'Audacity Audio',
+        category: 'app',
+        categoryLabel: 'Âm thanh',
+        description: 'Trình thu âm và chỉnh sửa âm thanh đa rãnh mã nguồn mở phổ biến nhất trên Linux & Windows.',
+        shortDesc: 'Thu âm & biên tập âm thanh',
+        version: '3.2',
+        size: '52 MB',
+        publisher: 'Muse Group',
+        badge: 'ÂM THANH',
+        badgeColor: 'cyan',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Audacity.desktop'),
+      },
+      {
+        id: 'qbittorrent',
+        name: 'qBittorrent',
+        category: 'tool',
+        categoryLabel: 'Tải xuống',
+        description: 'Trình tải tệp BitTorrent nhẹ, không quảng cáo, hỗ trợ magnet link và điều khiển băng thông chi tiết.',
+        shortDesc: 'Trình tải torrent không quảng cáo',
+        version: '4.5',
+        size: '22 MB',
+        publisher: 'qBittorrent Team',
+        badge: 'TIỆN ÍCH',
+        badgeColor: 'indigo',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'qBittorrent.desktop'),
+      },
+      {
+        id: 'filezilla',
+        name: 'FileZilla FTP',
+        category: 'tool',
+        categoryLabel: 'Mạng & Tệp tin',
+        description: 'Công cụ truyền tệp FTP/FTPS/SFTP nhanh chóng và ổn định giữa máy chủ và máy khách.',
+        shortDesc: 'Quản lý truyền tệp FTP/SFTP',
+        version: '3.63',
+        size: '18 MB',
+        publisher: 'FileZilla Project',
+        badge: 'MẠNG',
+        badgeColor: 'orange',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'FileZilla.desktop'),
+      },
+      {
+        id: 'evince',
+        name: 'Evince PDF Viewer',
+        category: 'app',
+        categoryLabel: 'Tài liệu',
+        description: 'Trình đọc tài liệu PDF, PostScript, DjVu, TIFF nhẹ và nhanh trên môi trường XFCE Linux.',
+        shortDesc: 'Đọc PDF nhẹ & mượt',
+        version: '43.1',
+        size: '12 MB',
+        publisher: 'GNOME Project',
+        badge: 'TÀI LIỆU',
+        badgeColor: 'emerald',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Evince.desktop'),
+      },
     ];
 
     return rawCatalog.map((item) => ({
@@ -635,6 +852,9 @@ exit 1
 
         const hasInstaller = fs.existsSync(exePath) && fs.statSync(exePath).size >= 1000000;
         if (hasInstaller) {
+          if (vmId) {
+            await ipPoolService.ensureRobloxReachableProxyForVm(vmId).catch(() => null);
+          }
           // Step 3: Launch real Roblox .exe via Wine on the active X11 display
           this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
         }
@@ -643,10 +863,32 @@ exit 1
           success: hasInstaller,
           appId: 'roblox',
           message: hasInstaller
-            ? 'Đã tải RobloxPlayerInstaller.exe mới nhất và tạo shortcut chạy trực tiếp qua Wine Windows 10 (không mở web). Lưu ý: Roblox Player gốc tích hợp Hyperion nên cần Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough; container 4.19.0-gvisor không hỗ trợ). Trên Linux thật có systemd + Flatpak + kernel >= 5.11 hãy dùng Sober (org.vinegarhq.Sober).'
+            ? 'Đã tải RobloxPlayerInstaller.exe mới nhất (icon gốc từ file .exe) và tự động kiểm tra proxy sạch tới Roblox CDN. Lưu ý: Roblox Player bản .exe gắn Hyperion nên chỉ chạy trên Windows 10/11 gốc (hoặc KVM/VFIO GPU passthrough). Trên Linux kernel >= 5.11 + GPU hãy dùng mục Sober (org.vinegarhq.Sober).'
             : `Chưa tải được RobloxPlayerInstaller.exe${downloadWarning}`,
           desktopFile: shortcut,
           output: `Cài đặt Roblox (RobloxPlayerInstaller.exe) -> /usr/local/bin/roblox (Wine) -> Shortcut Desktop ${shortcut}`,
+        };
+      }
+
+      case 'sober': {
+        const iconPath = this.ensureRobloxIcon(vmId);
+        this.ensureSoberLauncher();
+        const shortcut = this.createDesktopShortcut({
+          fileName: 'Sober.desktop',
+          name: 'Sober (Roblox Android)',
+          comment: 'Chạy Roblox Android qua Flatpak (org.vinegarhq.Sober)',
+          execCommand: '/usr/local/bin/sober-roblox',
+          icon: iconPath,
+          categories: 'Game;',
+          vmId,
+        });
+        this.launchCommandOnDisplay('/usr/local/bin/sober-roblox', display, vmId);
+        return {
+          success: true,
+          appId: 'sober',
+          message:
+            'Đã tạo lối tắt Sober (org.vinegarhq.Sober) với icon Roblox gốc. Trên Linux thật có kernel >= 5.11 + Flatpak + GPU (/dev/dri) sẽ tự cài và mở Roblox từ Flathub.',
+          desktopFile: shortcut,
         };
       }
 
@@ -686,6 +928,9 @@ exit 1
 
         const hasInstaller = fs.existsSync(exePath) && fs.statSync(exePath).size > 0;
         if (hasInstaller) {
+          if (vmId) {
+            await ipPoolService.ensureRobloxReachableProxyForVm(vmId).catch(() => null);
+          }
           this.launchCommandOnDisplay('/usr/local/bin/roblox-studio', display, vmId);
         }
 
@@ -902,6 +1147,35 @@ exit 1
         };
       }
 
+      case 'gimp': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'GIMP.desktop', name: 'GIMP Image Editor', comment: 'Chỉnh sửa ảnh chuyên nghiệp', execCommand: 'gimp', icon: 'gimp', categories: 'Graphics;', vmId });
+        return { success: true, appId: 'gimp', message: 'Đã tạo lối tắt GIMP Image Editor trên Desktop.', desktopFile: shortcut };
+      }
+      case 'libreoffice': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'LibreOffice.desktop', name: 'LibreOffice', comment: 'Bộ ứng dụng văn phòng', execCommand: 'libreoffice', icon: 'libreoffice-startcenter', categories: 'Office;', vmId });
+        return { success: true, appId: 'libreoffice', message: 'Đã tạo lối tắt LibreOffice trên Desktop.', desktopFile: shortcut };
+      }
+      case 'inkscape': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'Inkscape.desktop', name: 'Inkscape', comment: 'Thiết kế vector SVG', execCommand: 'inkscape', icon: 'org.inkscape.Inkscape', categories: 'Graphics;', vmId });
+        return { success: true, appId: 'inkscape', message: 'Đã tạo lối tắt Inkscape trên Desktop.', desktopFile: shortcut };
+      }
+      case 'audacity': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'Audacity.desktop', name: 'Audacity', comment: 'Thu âm & biên tập âm thanh', execCommand: 'audacity', icon: 'audacity', categories: 'AudioVideo;', vmId });
+        return { success: true, appId: 'audacity', message: 'Đã tạo lối tắt Audacity trên Desktop.', desktopFile: shortcut };
+      }
+      case 'qbittorrent': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'qBittorrent.desktop', name: 'qBittorrent', comment: 'Trình tải torrent', execCommand: 'qbittorrent', icon: 'qbittorrent', categories: 'Network;', vmId });
+        return { success: true, appId: 'qbittorrent', message: 'Đã tạo lối tắt qBittorrent trên Desktop.', desktopFile: shortcut };
+      }
+      case 'filezilla': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'FileZilla.desktop', name: 'FileZilla', comment: 'Quản lý truyền tệp FTP/SFTP', execCommand: 'filezilla', icon: 'filezilla', categories: 'Network;', vmId });
+        return { success: true, appId: 'filezilla', message: 'Đã tạo lối tắt FileZilla trên Desktop.', desktopFile: shortcut };
+      }
+      case 'evince': {
+        const shortcut = this.createDesktopShortcut({ fileName: 'Evince.desktop', name: 'Evince PDF Viewer', comment: 'Đọc PDF nhẹ & mượt', execCommand: 'evince', icon: 'org.gnome.Evince', categories: 'Office;', vmId });
+        return { success: true, appId: 'evince', message: 'Đã tạo lối tắt Evince PDF Viewer trên Desktop.', desktopFile: shortcut };
+      }
+
       default:
         throw new Error(`Ứng dụng "${appId}" không tồn tại trong danh mục.`);
     }
@@ -910,29 +1184,44 @@ exit 1
   /**
    * Launches an installed app on the active remote display
    */
-  public launchApp(appId: string, vmId?: string): { success: boolean; message: string } {
+  public async launchApp(appId: string, vmId?: string): Promise<{ success: boolean; message: string }> {
     const display = this.detectActiveDisplay(vmId);
     const { downloadsDir } = this.getPathsForVm(vmId);
     serverLogger.info('AppStore', `Launching app: ${appId} on display: ${display} (VM: ${vmId || 'host'})`);
 
     switch (appId) {
       case 'roblox': {
+        if (vmId) {
+          await ipPoolService.ensureRobloxReachableProxyForVm(vmId).catch(() => null);
+        }
         this.ensureRobloxLauncher();
         this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
         return {
           success: true,
           message:
-            'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10. Lưu ý: Roblox Player cần Windows 10/11 gốc (hoặc Sober org.vinegarhq.Sober trên Linux có systemd + Flatpak + kernel >= 5.11).',
+            'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10 (tự động kiểm tra & xoay proxy sạch tới Roblox CDN). Lưu ý: Roblox Player cần Windows 10/11 gốc hoặc Sober (org.vinegarhq.Sober) trên Linux kernel >= 5.11 + GPU.',
+        };
+      }
+
+      case 'sober': {
+        this.ensureSoberLauncher();
+        this.launchCommandOnDisplay('/usr/local/bin/sober-roblox', display, vmId);
+        return {
+          success: true,
+          message: 'Đang mở Sober (org.vinegarhq.Sober) qua Flatpak.',
         };
       }
 
       case 'roblox-studio': {
+        if (vmId) {
+          await ipPoolService.ensureRobloxReachableProxyForVm(vmId).catch(() => null);
+        }
         this.ensureRobloxStudioLauncher();
         this.launchCommandOnDisplay('/usr/local/bin/roblox-studio', display, vmId);
         return {
           success: true,
           message:
-            'Đang mở Roblox Studio qua Wine Windows 10 (OpenGL renderer=gl, không gắn Hyperion).',
+            'Đang mở Roblox Studio qua Wine Windows 10 (OpenGL renderer=gl, không gắn Hyperion, đã tự kiểm tra proxy sạch tới Roblox CDN).',
         };
       }
 
@@ -998,6 +1287,34 @@ exit 1
           success: true,
           message: 'Đang mở Visual Studio Code trên Desktop!',
         };
+      }
+      case 'gimp': {
+        this.launchCommandOnDisplay('gimp', display, vmId);
+        return { success: true, message: 'Đang mở GIMP Image Editor!' };
+      }
+      case 'libreoffice': {
+        this.launchCommandOnDisplay('libreoffice', display, vmId);
+        return { success: true, message: 'Đang mở LibreOffice!' };
+      }
+      case 'inkscape': {
+        this.launchCommandOnDisplay('inkscape', display, vmId);
+        return { success: true, message: 'Đang mở Inkscape!' };
+      }
+      case 'audacity': {
+        this.launchCommandOnDisplay('audacity', display, vmId);
+        return { success: true, message: 'Đang mở Audacity!' };
+      }
+      case 'qbittorrent': {
+        this.launchCommandOnDisplay('qbittorrent', display, vmId);
+        return { success: true, message: 'Đang mở qBittorrent!' };
+      }
+      case 'filezilla': {
+        this.launchCommandOnDisplay('filezilla', display, vmId);
+        return { success: true, message: 'Đang mở FileZilla!' };
+      }
+      case 'evince': {
+        this.launchCommandOnDisplay('evince', display, vmId);
+        return { success: true, message: 'Đang mở Evince PDF Viewer!' };
       }
 
       default:
@@ -1070,6 +1387,46 @@ exit 1
         const shortcut = path.join(desktopDir, 'VSCode.desktop');
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng VSCode khỏi Desktop.' };
+      }
+      case 'sober': {
+        const shortcut = path.join(desktopDir, 'Sober.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng Sober khỏi Desktop.' };
+      }
+      case 'gimp': {
+        const shortcut = path.join(desktopDir, 'GIMP.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng GIMP khỏi Desktop.' };
+      }
+      case 'libreoffice': {
+        const shortcut = path.join(desktopDir, 'LibreOffice.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng LibreOffice khỏi Desktop.' };
+      }
+      case 'inkscape': {
+        const shortcut = path.join(desktopDir, 'Inkscape.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng Inkscape khỏi Desktop.' };
+      }
+      case 'audacity': {
+        const shortcut = path.join(desktopDir, 'Audacity.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng Audacity khỏi Desktop.' };
+      }
+      case 'qbittorrent': {
+        const shortcut = path.join(desktopDir, 'qBittorrent.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng qBittorrent khỏi Desktop.' };
+      }
+      case 'filezilla': {
+        const shortcut = path.join(desktopDir, 'FileZilla.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng FileZilla khỏi Desktop.' };
+      }
+      case 'evince': {
+        const shortcut = path.join(desktopDir, 'Evince.desktop');
+        if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+        return { success: true, message: 'Đã gỡ biểu tượng Evince khỏi Desktop.' };
       }
       default:
         return { success: false, message: `Không tìm thấy ứng dụng ${appId}` };

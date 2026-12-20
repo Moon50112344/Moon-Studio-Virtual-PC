@@ -181,6 +181,7 @@ export function buildWineLauncherScript(): string {
 # MOON_WINE_LAUNCHER_V7: Run .lnk/.exe directly via Wine with accurate error reporting (no web redirect)
 # MOON_WINE_LAUNCHER_V8: Detect deprecated RobloxPlayerLauncher.exe (S3 403 Forbidden) and guide to RobloxPlayerInstaller.exe / Studio
 # MOON_WINE_LAUNCHER_V9: Disable core dumps, load per-VM proxy env, and preflight Roblox CDN reachability/TLS before launch
+# MOON_WINE_LAUNCHER_V10: Auto-failover VM proxy for Roblox CDN on TLS/network error without asking to disable proxyon
 ulimit -c 0 2>/dev/null || true
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
@@ -322,9 +323,24 @@ _check_roblox_cdn() {
   _ERR="$(curl -fsS --max-time 6 -o /dev/null "$_URL" 2>&1)"
   _CRC=$?
   if [ "$_CRC" -ne 0 ]; then
+    _VM_SEG=""
+    case "$HOME" in
+      */data/homes/*) _VM_SEG="$(basename "$HOME")" ;;
+    esac
+    _API_PORT="\${PORT:-3000}"
+    if [ -n "$_VM_SEG" ]; then
+      curl -fsS --max-time 28 -X POST "http://127.0.0.1:\${_API_PORT}/api/v1/vms/\${_VM_SEG}/network/ensure-roblox" >/dev/null 2>&1 || true
+      if [ -f "\${HOME}/.moon-net.env" ]; then
+        . "\${HOME}/.moon-net.env"
+      fi
+      _ERR="$(curl -fsS --max-time 7 -o /dev/null "$_URL" 2>&1)"
+      _CRC=$?
+    fi
+  fi
+  if [ "$_CRC" -ne 0 ]; then
     _PROXY_INFO="\${MOON_VM_PROXY_URL:-\${HTTPS_PROXY:-\${https_proxy:-direct}}}"
     _DETAIL="$(printf '%s' "$_ERR" | head -c 220 | tr '\\n' ' ')"
-    _MSG="$(printf 'Không thể kết nối tới clientsettingscdn.roblox.com (%s, mã lỗi curl: %s).\\n\\nĐường mạng đang dùng: %s\\nChi tiết: %s\\n\\nNguyên nhân thường gặp:\\n- Proxy miễn phí (ProxyScrape) đang chọn bị chết, chặn Roblox CDN, hoặc lỗi chứng chỉ SSL (self-signed/MITM).\\n- Hoặc cầu nối proxy cục bộ đã dừng sau khi khởi động lại server.\\n\\nCách khắc phục:\\n- Bấm "Đổi IP / Cổng" trên bảng điều khiển Moon Studio để chuyển sang proxy sạch mới (đã kiểm tra TLS).\\n- Hoặc nếu không cần proxy, cấu hình proxyon=false ở backend.' "$_VARIANT" "$_CRC" "$_PROXY_INFO" "$_DETAIL")"
+    _MSG="$(printf 'Không thể kết nối tới clientsettingscdn.roblox.com (%s, mã lỗi curl: %s) sau khi đã tự động xoay proxy sạch.\\n\\nĐường mạng đang dùng: %s\\nChi tiết: %s\\n\\nVui lòng bấm "Đổi IP / Cổng" hoặc "Đồng bộ ProxyScrape" trên Moon Studio rồi mở lại.' "$_VARIANT" "$_CRC" "$_PROXY_INFO" "$_DETAIL")"
     _show_err "Roblox — Lỗi mạng / Proxy" "$_MSG"
     return 1
   fi

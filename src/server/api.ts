@@ -936,6 +936,44 @@ apiRouter.post('/vms/:id/network/verify', async (req: Request, res: Response) =>
 });
 
 /**
+ * Ensure VM has a Roblox CDN-reachable proxy with valid DigiCert/Amazon TLS (auto-failover, proxyon stays true)
+ * Callable by VM owner OR local loopback (127.0.0.1 / ::1) from /usr/local/bin/wine-launcher
+ */
+apiRouter.post('/vms/:id/network/ensure-roblox', async (req: Request, res: Response) => {
+  const rawRemote = req.socket?.remoteAddress || '';
+  const isLoopback =
+    rawRemote === '127.0.0.1' || rawRemote === '::1' || rawRemote === '::ffff:127.0.0.1';
+  const vm = isLoopback ? vmManager.getVm(req.params.id) : requireOwnedVm(req, res, req.params.id);
+  if (!vm) {
+    if (isLoopback) {
+      return res.status(404).json({ success: false, error: 'VM not found' });
+    }
+    return;
+  }
+  try {
+    const clientIp = extractClientIp(req);
+    const result = await ipPoolService.ensureRobloxReachableProxyForVm(vm.id, clientIp, 5);
+    if (result.failoverOccurred && result.assignment) {
+      vm.networkAssignment = result.assignment;
+      vm.updatedAt = new Date().toISOString();
+      vncDesktopService.syncVmNetworkEnvFile(vm.id);
+    } else if (result.reachable) {
+      vncDesktopService.syncVmNetworkEnvFile(vm.id);
+    }
+    return res.json({
+      success: result.reachable,
+      reachable: result.reachable,
+      failoverOccurred: result.failoverOccurred,
+      bridgePort: result.bridgePort,
+      ...(result.error ? { error: serverLogger.maskSensitiveText(result.error) } : {}),
+    });
+  } catch (err: unknown) {
+    const msg = serverLogger.maskSensitiveText(err instanceof Error ? err.message : String(err));
+    return res.status(500).json({ success: false, reachable: false, error: msg });
+  }
+});
+
+/**
  * Non-Destructive Change IP for an existing VM (preserves disk, files, Wine prefix, and vmId)
  */
 apiRouter.post('/vms/:id/network/change', async (req: Request, res: Response) => {
@@ -1922,7 +1960,7 @@ apiRouter.post('/apps/:appId/install', async (req: Request, res: Response) => {
 /**
  * App Launch Endpoint
  */
-apiRouter.post('/apps/:appId/launch', (req: Request, res: Response) => {
+apiRouter.post('/apps/:appId/launch', async (req: Request, res: Response) => {
   try {
     const { appId } = req.params;
     const requestedVmId =
@@ -1933,7 +1971,7 @@ apiRouter.post('/apps/:appId/launch', (req: Request, res: Response) => {
         : '';
     const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
     if (!scope.resolved) return;
-    const result = appStoreService.launchApp(appId, scope.vmId);
+    const result = await appStoreService.launchApp(appId, scope.vmId);
     return res.json({ ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

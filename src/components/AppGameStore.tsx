@@ -37,25 +37,23 @@ export interface AppCatalogItem {
 
 function RobloxIcon({ className = "w-7 h-7" }: { className?: string }) {
   return (
-    <svg viewBox="0 0 512 512" className={className} fill="none" xmlns="http://www.w3.org/2000/svg">
-      <rect width="512" height="512" rx="110" fill="#111216" />
-      <g transform="rotate(-15 256 256)">
-        <rect x="136" y="136" width="240" height="240" rx="36" fill="#E2231A" />
-        <rect x="216" y="216" width="80" height="80" rx="12" fill="#111216" />
-      </g>
-    </svg>
+    <img
+      src="/assets/icons/roblox.png"
+      alt="Roblox"
+      className={`${className} object-contain rounded-lg select-none`}
+      draggable={false}
+    />
   );
 }
 
 function RobloxStudioIcon({ className = "w-7 h-7" }: { className?: string }) {
   return (
-    <svg viewBox="0 0 512 512" className={className} fill="none" xmlns="http://www.w3.org/2000/svg">
-      <rect width="512" height="512" rx="110" fill="#0d172a" />
-      <g transform="rotate(-15 256 256)">
-        <rect x="136" y="136" width="240" height="240" rx="36" fill="#00A2FF" />
-        <rect x="216" y="216" width="80" height="80" rx="12" fill="#0d172a" />
-      </g>
-    </svg>
+    <img
+      src="/assets/icons/roblox-studio.png"
+      alt="Roblox Studio"
+      className={`${className} object-contain rounded-lg select-none`}
+      draggable={false}
+    />
   );
 }
 
@@ -278,6 +276,22 @@ export function AppGameStore({ vmId }: { vmId?: string }) {
         return <VlcIcon className={className} />;
       case 'vscode':
         return <VsCodeIcon className={className} />;
+      case 'sober':
+        return <RobloxIcon className={className} />;
+      case 'gimp':
+        return <Sparkles className={`${className} text-amber-400`} />;
+      case 'libreoffice':
+        return <Layers className={`${className} text-sky-400`} />;
+      case 'inkscape':
+        return <Layers className={`${className} text-purple-400`} />;
+      case 'audacity':
+        return <Zap className={`${className} text-cyan-400`} />;
+      case 'qbittorrent':
+        return <Download className={`${className} text-indigo-400`} />;
+      case 'filezilla':
+        return <ExternalLink className={`${className} text-orange-400`} />;
+      case 'evince':
+        return <ShieldCheck className={`${className} text-emerald-400`} />;
       default:
         return <Gamepad2 className={`${className} text-[#2f8bff]`} />;
     }

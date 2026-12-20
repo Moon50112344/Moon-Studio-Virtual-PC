@@ -10,9 +10,17 @@ test('Dockerfile uses valid BuildKit heredoc COPY instructions without inline RU
   assert.match(content, /^# syntax=docker\/dockerfile:1/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/download-windows-iso\.sh$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/wine-launcher$/m);
+  assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/sober-roblox$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/applications\/wine-exe-runner\.desktop$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/mime\/packages\/moon-ms-shortcut\.xml$/m);
-  assert.match(content, /MOON_WINE_LAUNCHER_V9/);
+  assert.match(content, /MOON_WINE_LAUNCHER_V10/);
+  assert.match(content, /\/network\/ensure-roblox/);
+  assert.match(content, /public\/assets\/icons\/roblox\.png/);
+  assert.match(content, /public\/assets\/icons\/roblox-studio\.png/);
+  assert.match(content, /\bflatpak\b/);
+  assert.match(content, /\blibreoffice\b/);
+  assert.match(content, /\bgimp\b/);
+  assert.doesNotMatch(content, /proxyon=false/i);
   assert.match(content, /ulimit -c 0/);
   assert.match(content, /_check_roblox_cdn/);
   assert.match(content, /application-x-ms-shortcut\.svg/);
