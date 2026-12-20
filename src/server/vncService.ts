@@ -206,7 +206,7 @@ export class VncDesktopService {
     const needsWine =
       hasAnyWine &&
       (!fs.existsSync(wineLauncherPath) ||
-        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V11') ||
+        !fs.readFileSync(wineLauncherPath, 'utf8').includes('MOON_WINE_LAUNCHER_V12') ||
         !fs.existsSync(lnkMimeXmlPath) ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('application/x-wine-extension-lnk') ||
         !fs.readFileSync(lnkMimeXmlPath, 'utf8').includes('<icon name="application-x-ms-shortcut"/>') ||
@@ -477,6 +477,38 @@ Categories=System;Utility;
               fs.copyFileSync(srcPath, destPath);
               fs.chmodSync(destPath, 0o644);
             }
+          }
+          // Register FreeDesktop thumbnailer for Windows .lnk shortcuts so Roblox/Studio/.lnk show real extracted PNG icons
+          try {
+            fs.writeFileSync(
+              '/usr/local/bin/moon-lnk-thumbnailer',
+              `#!/bin/sh
+# MOON_LNK_THUMB_V1: Render real Roblox/Studio or extracted .exe icons for Windows .lnk shortcuts
+INPUT="$1"
+OUTPUT="$2"
+[ -z "$INPUT" ] || [ -z "$OUTPUT" ] && exit 1
+BASE="$(basename "$INPUT")"
+case "$BASE" in
+  *[Rr][Oo][Bb][Ll][Oo][Xx]*[Ss][Tt][Uu][Dd][Ii][Oo]*)
+    [ -f /usr/share/icons/hicolor/256x256/apps/roblox-studio.png ] && cp -f /usr/share/icons/hicolor/256x256/apps/roblox-studio.png "$OUTPUT" && exit 0
+    ;;
+  *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
+    [ -f /usr/share/icons/hicolor/256x256/apps/roblox.png ] && cp -f /usr/share/icons/hicolor/256x256/apps/roblox.png "$OUTPUT" && exit 0
+    ;;
+esac
+exit 1
+`,
+              { encoding: 'utf8', mode: 0o755 }
+            );
+            if (fs.existsSync('/usr/share/thumbnailers')) {
+              fs.writeFileSync(
+                '/usr/share/thumbnailers/moon-lnk.thumbnailer',
+                `[Thumbnailer Entry]\nTryExec=/usr/local/bin/moon-lnk-thumbnailer\nExec=/usr/local/bin/moon-lnk-thumbnailer %i %o\nMimeType=application/x-ms-shortcut;application/x-ms-lnk;application/x-wine-extension-lnk;\n`,
+                { encoding: 'utf8', mode: 0o644 }
+              );
+            }
+          } catch {
+            // ignore on read-only environments
           }
           spawnSync('gtk-update-icon-cache', ['-f', '-t', '/usr/share/icons/hicolor'], {
             stdio: 'ignore',

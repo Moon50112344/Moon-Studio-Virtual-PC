@@ -165,6 +165,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     flatpak \
     bubblewrap \
     xdg-desktop-portal \
+    zenity \
+    tumbler \
     gimp \
     libreoffice \
     inkscape \
@@ -238,6 +240,7 @@ COPY <<'EOF' /usr/local/bin/wine-launcher
 # MOON_WINE_LAUNCHER_V9: Disable core dumps, load per-VM proxy env, and preflight Roblox CDN reachability/TLS before launch
 # MOON_WINE_LAUNCHER_V10: Auto-failover VM proxy for Roblox CDN on TLS/network error without asking to disable proxyon
 # MOON_WINE_LAUNCHER_V11: Parse Windows .lnk MS-SHLLINK directly to resolve drive_c exe/args/workdir + no short curl timeouts for slow proxies
+# MOON_WINE_LAUNCHER_V12: Provide PE32+ bcryptprimitives.dll forwarder (ProcessPrng -> advapi32.SystemFunction036) for Wine 8.0 + sync WinINet proxy + ensure AppSettings.xml
 ulimit -c 0 2>/dev/null || true
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
@@ -245,11 +248,11 @@ shift
 if [ -z "$MOON_VM_PROXY_URL" ] && [ -f "${HOME}/.moon-net.env" ]; then
   . "${HOME}/.moon-net.env"
 fi
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=;bcryptprimitives=n,b}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEPREFIX="${WINEPREFIX:-${HOME}/.wine}"
 mkdir -p "$WINEPREFIX"
-if [ ! -f "$WINEPREFIX/.moon-win10-v3" ]; then
+if [ ! -f "$WINEPREFIX/.moon-win10-v4" ]; then
   TMP_REG=$(mktemp /tmp/moon-win10-XXXXXX.reg)
   cat <<'REG' > "$TMP_REG"
 Windows Registry Editor Version 5.00
@@ -260,6 +263,9 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\Wine\Direct3D]
 "renderer"="gl"
 "csmt"=dword:00000001
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"bcryptprimitives"="native,builtin"
 
 [HKEY_CURRENT_USER\Software\Wine\Drivers]
 "Audio"="pulse,alsa"
@@ -298,8 +304,90 @@ REG
   if [ -z "$DISPLAY" ] && command -v wineserver >/dev/null 2>&1; then
     wineserver -w >/dev/null 2>&1 || true
   fi
-  touch "$WINEPREFIX/.moon-win10-v1" "$WINEPREFIX/.moon-win10-v2" "$WINEPREFIX/.moon-win10-v3"
+  touch "$WINEPREFIX/.moon-win10-v1" "$WINEPREFIX/.moon-win10-v2" "$WINEPREFIX/.moon-win10-v3" "$WINEPREFIX/.moon-win10-v4"
 fi
+_ensure_bcryptprimitives() {
+  if [ -f /usr/lib/x86_64-linux-gnu/wine/x86_64-windows/bcryptprimitives.dll ]; then
+    return 0
+  fi
+  _SYS32="$WINEPREFIX/drive_c/windows/system32"
+  mkdir -p "$_SYS32" 2>/dev/null || true
+  if [ ! -f "$_SYS32/bcryptprimitives.dll" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$_SYS32/bcryptprimitives.dll" <<'PY' >/dev/null 2>&1 || true
+import struct, sys
+FILE_ALIGN, SECT_ALIGN, IMAGE_BASE = 0x200, 0x1000, 0x180000000
+text = b'\xB8\x01\x00\x00\x00\xC3'
+text_pad = text + b'\x00' * (FILE_ALIGN - len(text))
+rva, dll_off, exp_off, fwd_off = 0x2000, 0x34, 0x50, 0x60
+dll_n, exp_n, fwd_s = b'bcryptprimitives.dll\x00', b'ProcessPrng\x00', b'advapi32.SystemFunction036\x00'
+exp_sz = fwd_off + len(fwd_s)
+rdata = bytearray(FILE_ALIGN)
+rdata[:40] = struct.pack('<IIHHIIIIIII', 0, 0, 0, 0, rva + dll_off, 1, 1, 1, rva + 0x28, rva + 0x2C, rva + 0x30)
+struct.pack_into('<I', rdata, 0x28, rva + fwd_off)
+struct.pack_into('<I', rdata, 0x2C, rva + exp_off)
+struct.pack_into('<H', rdata, 0x30, 0)
+rdata[dll_off:dll_off+len(dll_n)] = dll_n
+rdata[exp_off:exp_off+len(exp_n)] = exp_n
+rdata[fwd_off:fwd_off+len(fwd_s)] = fwd_s
+hdr = bytearray(FILE_ALIGN)
+hdr[0:2] = b'MZ'
+struct.pack_into('<I', hdr, 0x3C, 0x40)
+hdr[0x40:0x44] = b'PE\x00\x00'
+struct.pack_into('<HHIIIHH', hdr, 0x44, 0x8664, 2, 0, 0, 0, 240, 0x2022)
+opt = 0x58
+struct.pack_into('<HBBIIIIIQIIHHHHHHIIIIHHQQQQII', hdr, opt,
+    0x20B, 14, 0, FILE_ALIGN, FILE_ALIGN, 0, 0x1000, 0x1000, IMAGE_BASE,
+    SECT_ALIGN, FILE_ALIGN, 6, 0, 0, 0, 6, 0, 0, 0x3000, FILE_ALIGN, 0, 2, 0x0160,
+    0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+struct.pack_into('<II', hdr, opt + 112, rva, exp_sz)
+sh = opt + 240
+hdr[sh:sh+8] = b'.text\x00\x00\x00'
+struct.pack_into('<IIIIIIHHI', hdr, sh + 8, len(text), 0x1000, FILE_ALIGN, 0x200, 0, 0, 0, 0, 0x60000020)
+sh2 = sh + 40
+hdr[sh2:sh2+8] = b'.rdata\x00\x00'
+struct.pack_into('<IIIIIIHHI', hdr, sh2 + 8, exp_sz, 0x2000, FILE_ALIGN, 0x400, 0, 0, 0, 0, 0x40000040)
+with open(sys.argv[1], 'wb') as f:
+    f.write(hdr); f.write(text_pad); f.write(rdata)
+PY
+  fi
+}
+_sync_wine_proxy() {
+  _RAW_PROXY="${MOON_VM_PROXY_URL:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
+  [ -z "$_RAW_PROXY" ] && return 0
+  _HOSTPORT="$(printf '%s' "$_RAW_PROXY" | sed -E 's#^[a-zA-Z0-9+.-]+://##; s#/.*$##')"
+  [ -z "$_HOSTPORT" ] && return 0
+  _PROXY_REG=$(mktemp /tmp/moon-proxy-XXXXXX.reg 2>/dev/null || echo "/tmp/moon-proxy-$$.reg")
+  cat <<REG > "$_PROXY_REG"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
+"ProxyEnable"=dword:00000001
+"ProxyServer"="$_HOSTPORT"
+"ProxyOverride"="localhost;127.0.0.1;<local>"
+REG
+  wine reg import "$_PROXY_REG" >/dev/null 2>&1 || true
+  rm -f "$_PROXY_REG"
+}
+_ensure_studio_support() {
+  _EXE_PATH="$1"
+  _ensure_bcryptprimitives
+  if [ -n "$_EXE_PATH" ] && [ -f "$_EXE_PATH" ]; then
+    _EXE_DIR="$(dirname "$_EXE_PATH")"
+    if [ -f "$WINEPREFIX/drive_c/windows/system32/bcryptprimitives.dll" ] && [ ! -f "$_EXE_DIR/bcryptprimitives.dll" ]; then
+      cp -f "$WINEPREFIX/drive_c/windows/system32/bcryptprimitives.dll" "$_EXE_DIR/bcryptprimitives.dll" 2>/dev/null || true
+    fi
+    case "$(basename "$_EXE_PATH")" in
+      [Rr][Oo][Bb][Ll][Oo][Xx][Ss][Tt][Uu][Dd][Ii][Oo][Bb][Ee][Tt][Aa].[Ee][Xx][Ee])
+        if [ ! -f "$_EXE_DIR/AppSettings.xml" ]; then
+          _RBX_BASE="http://www."roblox".com"
+          printf '<?xml version="1.0" encoding="UTF-8"?>\n<Settings>\n\t<ContentFolder>content</ContentFolder>\n\t<BaseUrl>%s</BaseUrl>\n</Settings>\n' "$_RBX_BASE" > "$_EXE_DIR/AppSettings.xml" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  fi
+}
+_ensure_bcryptprimitives
+_sync_wine_proxy
 _show_err() {
   _TITLE="$1"
   _TEXT="$2"
@@ -566,6 +654,7 @@ case "$TARGET" in
       [ -n "$_RES_EXE" ] && _RES_WD="$(dirname "$_RES_EXE")"
     fi
     if [ -n "$_RES_EXE" ] && [ -f "$_RES_EXE" ]; then
+      _ensure_studio_support "$_RES_EXE"
       [ -n "$_RES_WD" ] && [ -d "$_RES_WD" ] && cd "$_RES_WD" 2>/dev/null || true
       _LOG="/tmp/moon-wine-lnk.log"
       if [ -n "$_RES_ARGS" ]; then
@@ -609,7 +698,12 @@ case "$TARGET" in
     _check_roblox_cdn "WindowsPlayer" || exit 1
     exec wine "$TARGET" "$@"
     ;;
+  *[Rr][Oo][Bb][Ll][Oo][Xx][Ss][Tt][Uu][Dd][Ii][Oo][Bb][Ee][Tt][Aa].[Ee][Xx][Ee])
+    _ensure_studio_support "$TARGET"
+    exec wine "$TARGET" "$@"
+    ;;
   *)
+    _ensure_studio_support "$TARGET"
     exec wine "$TARGET" "$@"
     ;;
 esac
@@ -689,8 +783,77 @@ fi
 exec flatpak run org.vinegarhq.Sober "$@"
 EOF
 
-RUN chmod 755 /usr/local/bin/wine-launcher /usr/local/bin/sober-roblox \
-  && chmod 644 /usr/share/mime/packages/moon-ms-shortcut.xml \
+COPY <<'EOF' /usr/local/bin/moon-lnk-thumbnailer
+#!/bin/sh
+# MOON_LNK_THUMB_V1: Render real Roblox/Studio or extracted .exe icons for Windows .lnk shortcuts in XFCE/Thunar
+INPUT="$1"
+OUTPUT="$2"
+[ -z "$INPUT" ] || [ -z "$OUTPUT" ] && exit 1
+BASE="$(basename "$INPUT")"
+case "$BASE" in
+  *[Rr][Oo][Bb][Ll][Oo][Xx]*[Ss][Tt][Uu][Dd][Ii][Oo]*)
+    if [ -f /usr/share/icons/hicolor/256x256/apps/roblox-studio.png ]; then
+      cp -f /usr/share/icons/hicolor/256x256/apps/roblox-studio.png "$OUTPUT" && exit 0
+    fi
+    ;;
+  *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
+    if [ -f /usr/share/icons/hicolor/256x256/apps/roblox.png ]; then
+      cp -f /usr/share/icons/hicolor/256x256/apps/roblox.png "$OUTPUT" && exit 0
+    fi
+    ;;
+esac
+if command -v wrestool >/dev/null 2>&1 && command -v icotool >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  TMPD="$(mktemp -d /tmp/moon-lnk-thumb-XXXXXX 2>/dev/null || echo /tmp/moon-lnk-thumb-$$)"
+  mkdir -p "$TMPD"
+  EXE="$(python3 - "$INPUT" "${WINEPREFIX:-${HOME}/.wine}" <<'PY' 2>/dev/null || true
+import os, re, struct, sys
+lnk_path, prefix = sys.argv[1], sys.argv[2]
+data = open(lnk_path, 'rb').read()
+if len(data) < 0x4C or struct.unpack_from('<I', data, 0)[0] != 0x4C:
+    sys.exit(1)
+flags = struct.unpack_from('<I', data, 0x14)[0]
+pos = 0x4C
+if flags & 0x01:
+    pos += 2 + struct.unpack_from('<H', data, pos)[0]
+if flags & 0x02:
+    info_size = struct.unpack_from('<I', data, pos)[0]
+    info_flags = struct.unpack_from('<I', data, pos + 8)[0]
+    if info_flags & 0x01:
+        lb = struct.unpack_from('<I', data, pos + 16)[0]
+        raw = data[pos + lb:].split(b'\x00', 1)[0].decode('latin-1', errors='replace')
+        m = re.match(r'^([a-zA-Z]):[\\/](.*)$', raw)
+        if m:
+            cur = os.path.join(prefix, 'drive_c') if m.group(1).lower() == 'c' else os.path.join(prefix, 'dosdevices', f'{m.group(1).lower()}:')
+            for seg in [s for s in re.split(r'[\\/]+', m.group(2)) if s]:
+                hits = [x for x in os.listdir(cur) if x.lower() == seg.lower()] if os.path.isdir(cur) else []
+                if not hits: break
+                cur = os.path.join(cur, hits[0])
+            if os.path.isfile(cur):
+                print(cur)
+PY
+)"
+  if [ -n "$EXE" ] && [ -f "$EXE" ]; then
+    wrestool -x -t 14 "$EXE" -o "$TMPD/" >/dev/null 2>&1 || true
+    for f in "$TMPD"/*.ico; do [ -f "$f" ] && icotool -x "$f" -o "$TMPD/" >/dev/null 2>&1 || true; done
+    BEST="$(ls "$TMPD"/*256x256*.png "$TMPD"/*128x128*.png "$TMPD"/*48x48*.png "$TMPD"/*.png 2>/dev/null | head -n 1)"
+    if [ -n "$BEST" ] && [ -f "$BEST" ]; then
+      cp -f "$BEST" "$OUTPUT" && rm -rf "$TMPD" && exit 0
+    fi
+  fi
+  rm -rf "$TMPD"
+fi
+exit 1
+EOF
+
+COPY <<'EOF' /usr/share/thumbnailers/moon-lnk.thumbnailer
+[Thumbnailer Entry]
+TryExec=/usr/local/bin/moon-lnk-thumbnailer
+Exec=/usr/local/bin/moon-lnk-thumbnailer %i %o
+MimeType=application/x-ms-shortcut;application/x-ms-lnk;application/x-wine-extension-lnk;
+EOF
+
+RUN chmod 755 /usr/local/bin/wine-launcher /usr/local/bin/sober-roblox /usr/local/bin/moon-lnk-thumbnailer \
+  && chmod 644 /usr/share/mime/packages/moon-ms-shortcut.xml /usr/share/thumbnailers/moon-lnk.thumbnailer \
   && mkdir -p /usr/share/icons/hicolor/scalable/mimetypes /usr/share/icons/hicolor/256x256/apps /usr/share/icons/hicolor/48x48/apps \
   && ln -sf /usr/share/icons/hicolor/scalable/apps/wine.svg /usr/share/icons/hicolor/scalable/mimetypes/application-x-ms-shortcut.svg \
   && (flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true) \

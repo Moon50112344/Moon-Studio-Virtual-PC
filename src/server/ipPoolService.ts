@@ -2854,7 +2854,7 @@ export class IpPoolService {
   public async ensureRobloxReachableProxyForVm(
     vmId: string,
     clientPublicIp = '127.0.0.1',
-    maxAttempts = 5
+    maxAttempts = 8
   ): Promise<{
     reachable: boolean;
     failoverOccurred: boolean;
@@ -2867,6 +2867,7 @@ export class IpPoolService {
     }
     const targetUrl = 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64';
     let failoverOccurred = false;
+    let syncedSslProxies = false;
     let lastError: string | undefined;
     let latestAssignment: VmNetworkAssignment | null = null;
 
@@ -2883,6 +2884,17 @@ export class IpPoolService {
           };
         }
         lastError = probe.error || `HTTP ${probe.statusCode}`;
+        const activeRec = Array.from(this.records.values()).find((r) => r.vmId === vmId);
+        if (activeRec) {
+          await this.withAllocationLock(async () => {
+            const target = this.records.get(activeRec.id);
+            if (target && target.vmId === vmId) {
+              target.verificationError = `Roblox CDN TLS check failed: ${lastError}`;
+              target.lastVerifiedAt = new Date().toISOString();
+              this.saveRegistry();
+            }
+          });
+        }
         serverLogger.warn(
           'IPPool',
           `Proxy bridge :${bridge.listenPort} for VM ${vmId} failed Roblox CDN TLS check (${lastError}); auto-failing over (${attempt + 1}/${maxAttempts})`,
@@ -2892,11 +2904,31 @@ export class IpPoolService {
         lastError = 'No active proxy bridge for VM';
       }
 
+      if (!syncedSslProxies && attempt >= 2) {
+        syncedSslProxies = true;
+        try {
+          await this.syncProxyScrapeProxies({ ssl: 'yes', limit: 24, reverifyExisting: false });
+        } catch {
+          // best effort refresh of SSL-capable proxies
+        }
+      }
+
       try {
         const rotated = await this.failoverVmProxy(vmId, clientPublicIp);
         latestAssignment = rotated.assignment;
         failoverOccurred = true;
       } catch (err) {
+        if (!syncedSslProxies) {
+          syncedSslProxies = true;
+          try {
+            const syncRes = await this.syncProxyScrapeProxies({ ssl: 'yes', limit: 24, reverifyExisting: false });
+            if (syncRes.verifiedAddedCount > 0) {
+              continue;
+            }
+          } catch {
+            // fall through to final error
+          }
+        }
         lastError = err instanceof Error ? err.message : String(err);
         break;
       }

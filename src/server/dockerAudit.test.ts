@@ -13,7 +13,10 @@ test('Dockerfile uses valid BuildKit heredoc COPY instructions without inline RU
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/sober-roblox$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/applications\/wine-exe-runner\.desktop$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/mime\/packages\/moon-ms-shortcut\.xml$/m);
-  assert.match(content, /MOON_WINE_LAUNCHER_V11/);
+  assert.match(content, /MOON_WINE_LAUNCHER_V12/);
+  assert.match(content, /bcryptprimitives\.dll/);
+  assert.match(content, /ProcessPrng/);
+  assert.match(content, /ProxyServer/);
   assert.match(content, /_resolve_lnk/);
   assert.match(content, /MOON_SOBER_V2/);
   assert.match(content, /--max-time 0/);
@@ -21,6 +24,10 @@ test('Dockerfile uses valid BuildKit heredoc COPY instructions without inline RU
   assert.match(content, /\/network\/ensure-roblox/);
   assert.match(content, /public\/assets\/icons\/roblox\.png/);
   assert.match(content, /public\/assets\/icons\/roblox-studio\.png/);
+  assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/moon-lnk-thumbnailer$/m);
+  assert.match(content, /^COPY <<'EOF' \/usr\/share\/thumbnailers\/moon-lnk\.thumbnailer$/m);
+  assert.match(content, /\btumbler\b/);
+  assert.match(content, /\bzenity\b/);
   assert.match(content, /\bflatpak\b/);
   assert.match(content, /\blibreoffice\b/);
   assert.match(content, /\bgimp\b/);
