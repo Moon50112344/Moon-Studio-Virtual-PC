@@ -130,6 +130,9 @@ test('AppStoreService includes Sober and full desktop suite using official extra
   const serviceSource = fs.readFileSync(path.resolve(process.cwd(), 'src/server/appStoreService.ts'), 'utf8');
   const uiSource = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AppGameStore.tsx'), 'utf8');
   assert.doesNotMatch(serviceSource, /proxyon=false/i);
+  assert.doesNotMatch(serviceSource, /--max-time (45|60)/);
+  assert.match(serviceSource, /MOON_SOBER_V2/);
+  assert.match(serviceSource, /downloadFileNoTimeout/);
   assert.doesNotMatch(uiSource, /proxyon=false/i);
   assert.doesNotMatch(serviceSource, /<svg[\s\S]{0,200}(#E2231A|#00A2FF)/i);
   assert.doesNotMatch(uiSource, /<svg[\s\S]{0,200}(#E2231A|#00A2FF)/i);

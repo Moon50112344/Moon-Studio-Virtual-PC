@@ -182,6 +182,7 @@ export function buildWineLauncherScript(): string {
 # MOON_WINE_LAUNCHER_V8: Detect deprecated RobloxPlayerLauncher.exe (S3 403 Forbidden) and guide to RobloxPlayerInstaller.exe / Studio
 # MOON_WINE_LAUNCHER_V9: Disable core dumps, load per-VM proxy env, and preflight Roblox CDN reachability/TLS before launch
 # MOON_WINE_LAUNCHER_V10: Auto-failover VM proxy for Roblox CDN on TLS/network error without asking to disable proxyon
+# MOON_WINE_LAUNCHER_V11: Parse Windows .lnk MS-SHLLINK directly to resolve drive_c exe/args/workdir + no short curl timeouts for slow proxies
 ulimit -c 0 2>/dev/null || true
 TARGET="$1"
 [ -z "$TARGET" ] && exit 1
@@ -308,6 +309,195 @@ _show_err() {
   fi
 }
 
+_resolve_lnk() {
+  _LNK="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$_LNK" "$WINEPREFIX" <<'PY'
+import os, re, struct, sys
+
+lnk_path, prefix = sys.argv[1], sys.argv[2]
+drive_c = os.path.join(prefix, 'drive_c')
+try:
+    with open(lnk_path, 'rb') as f:
+        data = f.read()
+except Exception:
+    sys.exit(1)
+
+if len(data) < 0x4C or struct.unpack_from('<I', data, 0)[0] != 0x4C:
+    sys.exit(1)
+
+flags = struct.unpack_from('<I', data, 0x14)[0]
+is_unicode = bool(flags & 0x80)
+pos = 0x4C
+
+def read_cstr(buf, off):
+    end = buf.find(b'\\x00', off)
+    if end == -1:
+        end = len(buf)
+    return buf[off:end].decode('latin-1', errors='replace')
+
+def read_wstr(buf, off):
+    out = bytearray()
+    i = off
+    while i + 1 < len(buf):
+        ch = buf[i:i+2]
+        if ch == b'\\x00\\x00':
+            break
+        out.extend(ch)
+        i += 2
+    return out.decode('utf-16le', errors='replace')
+
+def read_sdata(buf, off):
+    if off + 2 > len(buf):
+        return '', off
+    cnt = struct.unpack_from('<H', buf, off)[0]
+    off += 2
+    if is_unicode:
+        byte_len = cnt * 2
+        s = buf[off:off+byte_len].decode('utf-16le', errors='replace')
+    else:
+        byte_len = cnt
+        s = buf[off:off+byte_len].decode('latin-1', errors='replace')
+    return s, off + byte_len
+
+if flags & 0x01:  # HasLinkTargetIDList
+    if pos + 2 > len(data):
+        sys.exit(1)
+    id_len = struct.unpack_from('<H', data, pos)[0]
+    pos += 2 + id_len
+
+local_path = ''
+if flags & 0x02:  # HasLinkInfo
+    if pos + 4 <= len(data):
+        info_size = struct.unpack_from('<I', data, pos)[0]
+        info_end = min(len(data), pos + info_size)
+        if info_size >= 0x1C and pos + 0x1C <= len(data):
+            hdr_size = struct.unpack_from('<I', data, pos + 4)[0]
+            info_flags = struct.unpack_from('<I', data, pos + 8)[0]
+            if info_flags & 0x01:  # VolumeIDAndLocalBasePath
+                lb_off = struct.unpack_from('<I', data, pos + 16)[0]
+                cs_off = struct.unpack_from('<I', data, pos + 24)[0]
+                base = ''
+                suffix = ''
+                if hdr_size >= 0x24 and pos + 0x24 <= len(data):
+                    lb_off_u = struct.unpack_from('<I', data, pos + 28)[0]
+                    cs_off_u = struct.unpack_from('<I', data, pos + 32)[0]
+                    if lb_off_u:
+                        base = read_wstr(data, pos + lb_off_u)
+                    if cs_off_u:
+                        suffix = read_wstr(data, pos + cs_off_u)
+                if not base and lb_off:
+                    base = read_cstr(data, pos + lb_off)
+                if not suffix and cs_off:
+                    suffix = read_cstr(data, pos + cs_off)
+                local_path = base + suffix
+        pos = info_end
+
+if flags & 0x04:  # HasName
+    _, pos = read_sdata(data, pos)
+rel_path = ''
+if flags & 0x08:  # HasRelativePath
+    rel_path, pos = read_sdata(data, pos)
+work_dir = ''
+if flags & 0x10:  # HasWorkingDir
+    work_dir, pos = read_sdata(data, pos)
+args = ''
+if flags & 0x20:  # HasArguments
+    args, pos = read_sdata(data, pos)
+if flags & 0x40:  # HasIconLocation
+    _, pos = read_sdata(data, pos)
+
+env_path = ''
+while pos + 8 <= len(data):
+    bsize = struct.unpack_from('<I', data, pos)[0]
+    if bsize < 4:
+        break
+    bsig = struct.unpack_from('<I', data, pos + 4)[0]
+    if bsig == 0xA0000001 and bsize >= 0x314 and pos + 0x314 <= len(data):
+        u_raw = data[pos + 8 + 260:pos + 8 + 260 + 520]
+        env_path = u_raw.split(b'\\x00\\x00', 1)[0].decode('utf-16le', errors='replace')
+        if not env_path:
+            a_raw = data[pos + 8:pos + 8 + 260]
+            env_path = a_raw.split(b'\\x00', 1)[0].decode('latin-1', errors='replace')
+        break
+    pos += bsize
+
+candidate = local_path or env_path or rel_path
+if not candidate:
+    sys.exit(1)
+
+def expand_win_path(p):
+    p = p.strip().strip('"')
+    user = os.environ.get('USER') or os.path.basename(os.environ.get('HOME', 'root')) or 'root'
+    repls = {
+        'LOCALAPPDATA': f'C:\\\\users\\\\{user}\\\\AppData\\\\Local',
+        'APPDATA': f'C:\\\\users\\\\{user}\\\\AppData\\\\Roaming',
+        'USERPROFILE': f'C:\\\\users\\\\{user}',
+        'PROGRAMFILES': 'C:\\\\Program Files',
+        'PROGRAMFILES(X86)': 'C:\\\\Program Files (x86)',
+        'WINDIR': 'C:\\\\windows',
+        'SYSTEMROOT': 'C:\\\\windows',
+    }
+    def sub(m):
+        return repls.get(m.group(1).upper(), m.group(0))
+    return re.sub(r'%([^%]+)%', sub, p)
+
+def resolve_ci(win_p):
+    win_p = expand_win_path(win_p)
+    if win_p.startswith('/'):
+        return win_p if os.path.exists(win_p) else ''
+    m = re.match(r'^([a-zA-Z]):[\\\\/](.*)$', win_p)
+    if not m:
+        return ''
+    drive, rest = m.group(1).lower(), m.group(2)
+    base = drive_c if drive == 'c' else os.path.join(prefix, 'dosdevices', f'{drive}:')
+    if not os.path.isdir(base):
+        return ''
+    cur = base
+    for seg in [s for s in re.split(r'[\\\\/]+', rest) if s]:
+        exact = os.path.join(cur, seg)
+        if os.path.exists(exact):
+            cur = exact
+            continue
+        low = seg.lower()
+        found = None
+        try:
+            for item in os.listdir(cur):
+                if item.lower() == low:
+                    found = os.path.join(cur, item)
+                    break
+        except Exception:
+            return ''
+        if not found:
+            return ''
+        cur = found
+    return cur
+
+resolved_exe = resolve_ci(candidate)
+if not resolved_exe and env_path and env_path != candidate:
+    resolved_exe = resolve_ci(env_path)
+if not resolved_exe and rel_path:
+    joined = os.path.normpath(os.path.join(os.path.dirname(lnk_path), rel_path.replace('\\\\', '/')))
+    if os.path.exists(joined):
+        resolved_exe = joined
+if not resolved_exe or not os.path.isfile(resolved_exe):
+    sys.exit(1)
+
+resolved_wd = resolve_ci(work_dir) if work_dir else ''
+if not resolved_wd or not os.path.isdir(resolved_wd):
+    resolved_wd = os.path.dirname(resolved_exe)
+
+print(resolved_exe)
+print(resolved_wd)
+print(args)
+PY
+}
+
+_find_roblox_exe() {
+  _NAME="$1"
+  find "$WINEPREFIX/drive_c" -maxdepth 7 -type f -iname "$_NAME" -printf '%T@ %p\\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-
+}
+
 _check_roblox_cdn() {
   _VARIANT="$1"
   _URL="https://clientsettingscdn.roblox.com/v2/client-version/\${_VARIANT}"
@@ -320,7 +510,8 @@ _check_roblox_cdn() {
   if ! command -v curl >/dev/null 2>&1; then
     return 0
   fi
-  _ERR="$(curl -fsS --max-time 6 -o /dev/null "$_URL" 2>&1)"
+  # No --max-time cutoff: slow free proxies can take a long time to respond without being dead.
+  _ERR="$(curl -fsS --connect-timeout 30 --max-time 0 --retry 2 --retry-delay 2 -o /dev/null "$_URL" 2>&1)"
   _CRC=$?
   if [ "$_CRC" -ne 0 ]; then
     _VM_SEG=""
@@ -329,11 +520,11 @@ _check_roblox_cdn() {
     esac
     _API_PORT="\${PORT:-3000}"
     if [ -n "$_VM_SEG" ]; then
-      curl -fsS --max-time 28 -X POST "http://127.0.0.1:\${_API_PORT}/api/v1/vms/\${_VM_SEG}/network/ensure-roblox" >/dev/null 2>&1 || true
+      curl -fsS --connect-timeout 20 --max-time 0 -X POST "http://127.0.0.1:\${_API_PORT}/api/v1/vms/\${_VM_SEG}/network/ensure-roblox" >/dev/null 2>&1 || true
       if [ -f "\${HOME}/.moon-net.env" ]; then
         . "\${HOME}/.moon-net.env"
       fi
-      _ERR="$(curl -fsS --max-time 7 -o /dev/null "$_URL" 2>&1)"
+      _ERR="$(curl -fsS --connect-timeout 30 --max-time 0 --retry 2 --retry-delay 2 -o /dev/null "$_URL" 2>&1)"
       _CRC=$?
     fi
   fi
@@ -358,17 +549,42 @@ case "$TARGET" in
     ;;
   *.lnk|*.LNK)
     _BASE="$(basename "$TARGET")"
-    case "$_BASE" in
-      *[Rr][Oo][Bb][Ll][Oo][Xx]*[Ss][Tt][Uu][Dd][Ii][Oo]*)
-        _check_roblox_cdn "WindowsStudio64" || exit 1
-        ;;
-      *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
-        _check_roblox_cdn "WindowsPlayer" || exit 1
-        ;;
-    esac
-    _LOG="/tmp/moon-wine-lnk.log"
-    "$WINE_BIN" start /unix "$TARGET" "$@" >"$_LOG" 2>&1
-    _RC=$?
+    _RES_EXE=""
+    _RES_WD=""
+    _RES_ARGS=""
+    _PARSED="$(_resolve_lnk "$TARGET" 2>/dev/null || true)"
+    if [ -n "$_PARSED" ]; then
+      _RES_EXE="$(printf '%s\\n' "$_PARSED" | sed -n '1p')"
+      _RES_WD="$(printf '%s\\n' "$_PARSED" | sed -n '2p')"
+      _RES_ARGS="$(printf '%s\\n' "$_PARSED" | sed -n '3p')"
+    fi
+    if [ -z "$_RES_EXE" ] || [ ! -f "$_RES_EXE" ]; then
+      case "$_BASE" in
+        *[Rr][Oo][Bb][Ll][Oo][Xx]*[Ss][Tt][Uu][Dd][Ii][Oo]*)
+          _RES_EXE="$(_find_roblox_exe "RobloxStudioBeta.exe")"
+          ;;
+        *[Rr][Oo][Bb][Ll][Oo][Xx]*[Pp][Ll][Aa][Yy][Ee][Rr]*)
+          _RES_EXE="$(_find_roblox_exe "RobloxPlayerBeta.exe")"
+          ;;
+      esac
+      [ -n "$_RES_EXE" ] && _RES_WD="$(dirname "$_RES_EXE")"
+    fi
+    if [ -n "$_RES_EXE" ] && [ -f "$_RES_EXE" ]; then
+      [ -n "$_RES_WD" ] && [ -d "$_RES_WD" ] && cd "$_RES_WD" 2>/dev/null || true
+      _LOG="/tmp/moon-wine-lnk.log"
+      # Run resolved target directly via Wine (far more reliable than wine start /unix for Roblox .lnk!)
+      if [ -n "$_RES_ARGS" ]; then
+        # shellcheck disable=SC2086
+        "$WINE_BIN" "$_RES_EXE" $_RES_ARGS "$@" >"$_LOG" 2>&1
+      else
+        "$WINE_BIN" "$_RES_EXE" "$@" >"$_LOG" 2>&1
+      fi
+      _RC=$?
+    else
+      _LOG="/tmp/moon-wine-lnk.log"
+      "$WINE_BIN" start /unix "$TARGET" "$@" >"$_LOG" 2>&1
+      _RC=$?
+    fi
     if [ "$_RC" -ne 0 ] || grep -qiE "wine is not supported|hyperion|byfron|HttpQueryInfo.*Forbidden|s3\\.amazonaws\\.com/setup\\.roblox" "$_LOG" 2>/dev/null; then
       _SNIP="$(head -c 260 "$_LOG" 2>/dev/null | tr '\\n' ' ')"
       if grep -qiE "HttpQueryInfo.*Forbidden|s3\\.amazonaws\\.com/setup\\.roblox" "$_LOG" 2>/dev/null; then
@@ -381,7 +597,7 @@ case "$TARGET" in
             _show_err "Roblox Player trên Wine" "$_MSG"
             ;;
           *)
-            _MSG="$(printf 'Không thể mở shortcut "%s" bằng Wine (mã thoát: %s).\\n\\nChi tiết: %s' "$_BASE" "$_RC" "$_SNIP")"
+            _MSG="$(printf 'Không thể mở shortcut "%s" bằng Wine (mã thoát: %s).\\n\\nĐích: %s\\nChi tiết: %s' "$_BASE" "$_RC" "\${_RES_EXE:-start /unix}" "$_SNIP")"
             _show_err "Wine Shortcut" "$_MSG"
             ;;
         esac

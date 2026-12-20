@@ -130,7 +130,7 @@ export function openSocks5Tunnel(
   upstream: UpstreamGatewayConfig,
   targetHost: string,
   targetPort: number,
-  timeoutMs = 6000
+  timeoutMs = 30000
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const proxyPort = upstream.port || 1080;
@@ -260,7 +260,7 @@ export function openHttpConnectTunnel(
   upstream: UpstreamGatewayConfig,
   targetHost: string,
   targetPort: number,
-  timeoutMs = 6000
+  timeoutMs = 30000
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const proxyPort = upstream.port || (upstream.protocol === 'https' ? 443 : 8080);
@@ -645,7 +645,7 @@ export class VmProxyBridgeManager {
       const targetPort = Number(parsed.port || 80);
 
       if (upstream.protocol === 'socks5') {
-        openSocks5Tunnel(upstream, parsed.hostname, targetPort, 8000)
+        openSocks5Tunnel(upstream, parsed.hostname, targetPort, 30000)
           .then((tunnelSock) => {
             const tunnelAgent = new http.Agent({ keepAlive: false });
             (tunnelAgent as http.Agent & { createConnection: () => net.Socket }).createConnection = () => tunnelSock;
@@ -724,8 +724,8 @@ export class VmProxyBridgeManager {
     try {
       const upstreamSock =
         upstream.protocol === 'socks5'
-          ? await openSocks5Tunnel(upstream, targetHost, targetPort, 8000)
-          : await openHttpConnectTunnel(upstream, targetHost, targetPort, 8000);
+          ? await openSocks5Tunnel(upstream, targetHost, targetPort, 30000)
+          : await openHttpConnectTunnel(upstream, targetHost, targetPort, 30000);
 
       activeSockets.add(upstreamSock);
       upstreamSock.once('close', () => activeSockets.delete(upstreamSock));
@@ -800,7 +800,7 @@ export const vmProxyBridgeManager = new VmProxyBridgeManager();
 export async function probeHttpsUrlViaBridge(
   bridgePort: number,
   targetUrl: string,
-  timeoutMs = 5500
+  timeoutMs = 45000
 ): Promise<{ ok: boolean; statusCode: number; error?: string }> {
   const parsed = new URL(targetUrl);
   const targetPort = Number(parsed.port || 443);
@@ -809,14 +809,14 @@ export async function probeHttpsUrlViaBridge(
       { ipAddress: '127.0.0.1', port: bridgePort, protocol: 'http' },
       parsed.hostname,
       targetPort,
-      timeoutMs
+      timeoutMs > 0 ? timeoutMs : 30000
     );
     return await new Promise((resolve) => {
       let settled = false;
       const done = (res: { ok: boolean; statusCode: number; error?: string }) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         try {
           tlsSock.destroy();
         } catch {
@@ -829,9 +829,12 @@ export async function probeHttpsUrlViaBridge(
         servername: parsed.hostname,
         rejectUnauthorized: true,
       });
-      const timer = setTimeout(() => {
-        done({ ok: false, statusCode: 0, error: `Timeout reaching ${parsed.hostname} via bridge :${bridgePort}` });
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              done({ ok: false, statusCode: 0, error: `Timeout reaching ${parsed.hostname} via bridge :${bridgePort}` });
+            }, timeoutMs)
+          : null;
       tlsSock.once('error', (err) => {
         done({ ok: false, statusCode: 0, error: err.message });
       });

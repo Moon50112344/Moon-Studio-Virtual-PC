@@ -13,7 +13,11 @@ test('Dockerfile uses valid BuildKit heredoc COPY instructions without inline RU
   assert.match(content, /^COPY <<'EOF' \/usr\/local\/bin\/sober-roblox$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/applications\/wine-exe-runner\.desktop$/m);
   assert.match(content, /^COPY <<'EOF' \/usr\/share\/mime\/packages\/moon-ms-shortcut\.xml$/m);
-  assert.match(content, /MOON_WINE_LAUNCHER_V10/);
+  assert.match(content, /MOON_WINE_LAUNCHER_V11/);
+  assert.match(content, /_resolve_lnk/);
+  assert.match(content, /MOON_SOBER_V2/);
+  assert.match(content, /--max-time 0/);
+  assert.doesNotMatch(content, /--max-time (6|7|28)\b/);
   assert.match(content, /\/network\/ensure-roblox/);
   assert.match(content, /public\/assets\/icons\/roblox\.png/);
   assert.match(content, /public\/assets\/icons\/roblox-studio\.png/);

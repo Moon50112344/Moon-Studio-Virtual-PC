@@ -268,7 +268,11 @@ exit 1
   public ensureSoberLauncher(): string {
     const launcherPath = '/usr/local/bin/sober-roblox';
     const content = `#!/bin/sh
-# MOON_SOBER_V1: Launch official org.vinegarhq.Sober via Flatpak (requires Linux kernel >= 5.11 + GPU GLES3/Vulkan)
+# MOON_SOBER_V2: Launch official org.vinegarhq.Sober via Flatpak with VM proxy support and zero curl/flatpak timeout
+if [ -z "$MOON_VM_PROXY_URL" ] && [ -f "\${HOME}/.moon-net.env" ]; then
+  . "\${HOME}/.moon-net.env"
+fi
+
 _show_err() {
   _TITLE="$1"
   _TEXT="$2"
@@ -296,10 +300,17 @@ fi
 
 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
 if ! flatpak info org.vinegarhq.Sober >/dev/null 2>&1; then
-  flatpak install --noninteractive -y flathub org.vinegarhq.Sober || {
+  if command -v zenity >/dev/null 2>&1 && [ -n "$DISPLAY" ]; then
+    (flatpak install --noninteractive -y flathub org.vinegarhq.Sober 2>&1) | zenity --progress --pulsate --auto-close --no-cancel --title="Sober (Roblox Android)" --text="Đang cài org.vinegarhq.Sober từ Flathub qua mạng/proxy (không giới hạn timeout, vui lòng chờ)..." 2>/dev/null
+    _FRC=$?
+  else
+    flatpak install --noninteractive -y flathub org.vinegarhq.Sober
+    _FRC=$?
+  fi
+  if [ "$_FRC" -ne 0 ] && ! flatpak info org.vinegarhq.Sober >/dev/null 2>&1; then
     _show_err "Sober (Roblox Android)" "Không thể cài org.vinegarhq.Sober từ Flathub trên môi trường này (kernel: $KERNEL). Kiểm tra quyền user namespaces / /dev/dri / kết nối mạng."
     exit 1
-  }
+  fi
 fi
 exec flatpak run org.vinegarhq.Sober "$@"
 `;
@@ -309,6 +320,48 @@ exec flatpak run org.vinegarhq.Sober "$@"
       // ignore
     }
     return launcherPath;
+  }
+
+  private downloadFileNoTimeout(url: string, destPath: string, vmId?: string): Promise<void> {
+    const vmProxyEnv = vmId ? vmProxyBridgeManager.getBridgeEnv(vmId) : {};
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        'curl',
+        [
+          '-fL',
+          '-sS',
+          '-C',
+          '-',
+          '--connect-timeout',
+          '30',
+          '--max-time',
+          '0',
+          '--retry',
+          '3',
+          '--retry-delay',
+          '3',
+          '-o',
+          destPath,
+          url,
+        ],
+        {
+          env: {
+            ...process.env,
+            ...vmProxyEnv,
+          },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        }
+      );
+      let errBuf = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (errBuf.length < 400) errBuf += chunk.toString('utf8');
+      });
+      child.once('error', reject);
+      child.once('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(errBuf.trim() || `curl exited with code ${code}`));
+      });
+    });
   }
 
   private ensureOfficialPngIcon(options: {
@@ -822,11 +875,8 @@ exec flatpak run org.vinegarhq.Sober "$@"
         // Step 1: Download current official RobloxPlayerInstaller.exe if not present
         if (!fs.existsSync(exePath) || fs.statSync(exePath).size < 1000000) {
           try {
-            serverLogger.info('AppStore', 'Downloading official RobloxPlayerInstaller.exe from setup.rbxcdn.com...');
-            execSync(
-              `curl -fL -sS --max-time 60 -o "${exePath}" "https://setup.rbxcdn.com/RobloxPlayerInstaller.exe"`,
-              { timeout: 65000 }
-            );
+            serverLogger.info('AppStore', 'Downloading official RobloxPlayerInstaller.exe from setup.rbxcdn.com (no timeout)...');
+            await this.downloadFileNoTimeout('https://setup.rbxcdn.com/RobloxPlayerInstaller.exe', exePath, vmId);
             fs.chmodSync(exePath, 0o755);
             if (!vmId) {
               execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
@@ -899,11 +949,8 @@ exec flatpak run org.vinegarhq.Sober "$@"
 
         if (!fs.existsSync(exePath) || fs.statSync(exePath).size < 1000000) {
           try {
-            serverLogger.info('AppStore', 'Downloading official RobloxStudioInstaller.exe from setup.rbxcdn.com...');
-            execSync(
-              `curl -fL -sS --max-time 60 -o "${exePath}" "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"`,
-              { timeout: 65000 }
-            );
+            serverLogger.info('AppStore', 'Downloading official RobloxStudioInstaller.exe from setup.rbxcdn.com (no timeout)...');
+            await this.downloadFileNoTimeout('https://setup.rbxcdn.com/RobloxStudioInstaller.exe', exePath, vmId);
             fs.chmodSync(exePath, 0o755);
             if (!vmId) {
               execSync(`chown Administrator:Administrator "${exePath}" 2>/dev/null || true`);
@@ -1034,7 +1081,7 @@ exec flatpak run org.vinegarhq.Sober "$@"
         let downloadWarning = '';
         if (!fs.existsSync(steamExe) || fs.statSync(steamExe).size < 100000) {
           try {
-            execSync(`curl -fL -sS --max-time 45 -o "${steamExe}" "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"`, { timeout: 50000 });
+            await this.downloadFileNoTimeout('https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe', steamExe, vmId);
             fs.chmodSync(steamExe, 0o755);
             if (!vmId) {
               execSync(`chown Administrator:Administrator "${steamExe}" 2>/dev/null || true`);

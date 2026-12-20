@@ -75,6 +75,11 @@ test('buildWineLauncherScript includes MOON_WINE_LAUNCHER_V3..V10, .lnk support,
   assert.match(script, /MOON_WINE_LAUNCHER_V8/);
   assert.match(script, /MOON_WINE_LAUNCHER_V9/);
   assert.match(script, /MOON_WINE_LAUNCHER_V10/);
+  assert.match(script, /MOON_WINE_LAUNCHER_V11/);
+  assert.match(script, /_resolve_lnk/);
+  assert.match(script, /_find_roblox_exe/);
+  assert.match(script, /--max-time 0/);
+  assert.doesNotMatch(script, /--max-time (6|7|28)\b/);
   assert.match(script, /\/network\/ensure-roblox/);
   assert.match(script, /ulimit -c 0/);
   assert.match(script, /\.moon-net\.env/);

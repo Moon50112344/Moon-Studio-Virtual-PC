@@ -2873,7 +2873,7 @@ export class IpPoolService {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const bridge = vmProxyBridgeManager.getBridge(vmId);
       if (bridge) {
-        const probe = await probeHttpsUrlViaBridge(bridge.listenPort, targetUrl, 4500);
+        const probe = await probeHttpsUrlViaBridge(bridge.listenPort, targetUrl, 45000);
         if (probe.ok) {
           return {
             reachable: true,
@@ -2904,7 +2904,7 @@ export class IpPoolService {
 
     const finalBridge = vmProxyBridgeManager.getBridge(vmId);
     if (finalBridge) {
-      const finalProbe = await probeHttpsUrlViaBridge(finalBridge.listenPort, targetUrl, 4500);
+      const finalProbe = await probeHttpsUrlViaBridge(finalBridge.listenPort, targetUrl, 45000);
       if (finalProbe.ok) {
         return {
           reachable: true,
