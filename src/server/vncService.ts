@@ -1746,11 +1746,16 @@ ${allWorkspacesXml}
       vmAudioService.ensureXdgPulseSymlink(slot.vmId, audioEnv.PULSE_RUNTIME_PATH);
       this.syncVmNetworkEnvFile(slot.vmId, slot.homeDir);
       const vmProxyEnv = vmProxyBridgeManager.getBridgeEnv(slot.vmId);
+      const rawPath = process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+      const pathParts = rawPath.split(':').filter(Boolean);
+      if (!pathParts.includes('/usr/games')) pathParts.push('/usr/games');
       const env: NodeJS.ProcessEnv = buildWineEnvVars(
         {
           ...process.env,
           ...audioEnv,
           ...vmProxyEnv,
+          PATH: pathParts.join(':'),
+          LIBGL_ALWAYS_SOFTWARE: process.env.LIBGL_ALWAYS_SOFTWARE || '1',
           DISPLAY: slot.display,
           HOME: slot.homeDir,
           USER: process.env.USER || 'root',

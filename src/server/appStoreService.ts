@@ -362,6 +362,51 @@ export class AppStoreService {
 
   constructor() {
     this.ensureDirs();
+    this.repairExistingDesktopShortcuts();
+  }
+
+  public resolveExecutablePath(candidates: string[]): string | null {
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      if (candidate.startsWith('/')) {
+        if (fs.existsSync(candidate)) return candidate;
+      } else {
+        for (const dir of ['/usr/games', '/usr/local/bin', '/usr/bin', '/bin']) {
+          const full = path.join(dir, candidate);
+          if (fs.existsSync(full)) return full;
+        }
+      }
+    }
+    return null;
+  }
+
+  public repairExistingDesktopShortcuts(): void {
+    try {
+      const desktopDirs = [this.desktopDir];
+      const homesRoot = path.resolve(process.cwd(), 'data', 'homes');
+      if (fs.existsSync(homesRoot)) {
+        for (const entry of fs.readdirSync(homesRoot)) {
+          const d = path.join(homesRoot, entry, 'Desktop');
+          if (fs.existsSync(d)) desktopDirs.push(d);
+        }
+      }
+      const allSpecs = Object.values(EXTRA_DEBIAN_GAMES);
+      for (const dir of desktopDirs) {
+        for (const spec of allSpecs) {
+          const fp = path.join(dir, spec.desktopFileName);
+          if (!fs.existsSync(fp)) continue;
+          const absBin = this.resolveExecutablePath([...spec.binaryPaths, spec.execCommand]);
+          if (!absBin) continue;
+          const raw = fs.readFileSync(fp, 'utf8');
+          const next = raw.replace(/^Exec=.+$/m, `Exec=${absBin}`);
+          if (next !== raw) {
+            fs.writeFileSync(fp, next, { encoding: 'utf8', mode: 0o755 });
+          }
+        }
+      }
+    } catch {
+      // ignore non-fatal repair errors
+    }
   }
 
   private getPathsForVm(vmId?: string): {
@@ -433,30 +478,92 @@ export class AppStoreService {
     return ':10';
   }
 
-  private launchCommandOnDisplay(cmd: string, display: string, vmId?: string): void {
+  private buildLaunchEnv(display: string, baseDir: string, vmId?: string): NodeJS.ProcessEnv {
+    const audioEnv = vmId ? vmAudioService.getAudioEnv(vmId, baseDir) : {};
+    const vmProxyEnv = vmId ? vmProxyBridgeManager.getBridgeEnv(vmId) : {};
+    const rawPath = process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+    const pathParts = rawPath.split(':').filter(Boolean);
+    for (const reqDir of ['/usr/games', '/usr/local/bin', '/usr/bin', '/bin']) {
+      if (!pathParts.includes(reqDir)) pathParts.push(reqDir);
+    }
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...audioEnv,
+      ...vmProxyEnv,
+      PATH: pathParts.join(':'),
+      DISPLAY: display,
+      HOME: baseDir,
+      LIBGL_ALWAYS_SOFTWARE: process.env.LIBGL_ALWAYS_SOFTWARE || '1',
+      XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/tmp/runtime-${vmId || 'moon'}`,
+    };
+    const xauthPath = path.join(baseDir, '.Xauthority');
+    if (fs.existsSync(xauthPath)) {
+      env.XAUTHORITY = xauthPath;
+    }
+    return env;
+  }
+
+  private async launchCommandOnDisplay(
+    cmd: string,
+    display: string,
+    vmId?: string
+  ): Promise<{ ok: boolean; error?: string }> {
     try {
-      if (vmId) {
-        const baseDir = fileTransferService.getBaseHomeForVm(vmId);
-        const audioEnv = vmAudioService.getAudioEnv(vmId, baseDir);
-        const vmProxyEnv = vmProxyBridgeManager.getBridgeEnv(vmId);
-        const child = spawn('/bin/sh', ['-c', cmd], {
-          env: {
-            ...process.env,
-            ...audioEnv,
-            ...vmProxyEnv,
-            DISPLAY: display,
-            HOME: baseDir,
-          },
-          detached: true,
-          stdio: 'ignore',
-        });
-        child.unref();
-        return;
+      const baseDir = vmId ? fileTransferService.getBaseHomeForVm(vmId) : this.baseDir;
+      const env = this.buildLaunchEnv(display, baseDir, vmId);
+      try {
+        if (env.XDG_RUNTIME_DIR && !fs.existsSync(env.XDG_RUNTIME_DIR)) {
+          fs.mkdirSync(env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
+        }
+      } catch {
+        // ignore
       }
+
+      if (vmId) {
+        return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+          let stderr = '';
+          let settled = false;
+          const finish = (res: { ok: boolean; error?: string }) => {
+            if (settled) return;
+            settled = true;
+            resolve(res);
+          };
+          const child = spawn('/bin/sh', ['-c', cmd], {
+            env,
+            detached: true,
+            stdio: ['ignore', 'ignore', 'pipe'],
+          });
+          child.stderr?.on('data', (chunk: Buffer) => {
+            stderr = `${stderr}${chunk.toString('utf8')}`.slice(-400);
+          });
+          child.once('error', (err) => {
+            finish({ ok: false, error: err.message });
+          });
+          child.once('exit', (code) => {
+            if (code !== null && code !== 0) {
+              finish({ ok: false, error: stderr.trim() || `Tiến trình thoát ngay với mã lỗi ${code}` });
+            } else {
+              finish({ ok: true });
+            }
+          });
+          const timer = setTimeout(() => {
+            try {
+              child.stderr?.destroy();
+              child.unref();
+            } catch {
+              // ignore
+            }
+            finish({ ok: true });
+          }, 300);
+          timer.unref?.();
+        });
+      }
+
       const escaped = cmd.replace(/"/g, '\\"');
-      exec(`DISPLAY=${display} su - Administrator -c "${escaped}" &`);
-    } catch {
-      // ignore
+      exec(`PATH="${env.PATH}" DISPLAY=${display} LIBGL_ALWAYS_SOFTWARE=1 su - Administrator -c "${escaped}" &`);
+      return { ok: true };
+    } catch (err: unknown) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -1747,84 +1854,69 @@ exec flatpak run org.vinegarhq.Sober "$@"
       }
 
       case 'minecraft': {
-        try {
-          if (!fs.existsSync('/usr/games/minetest')) {
-            execSync('DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minetest minetest-data 2>/dev/null || true', { timeout: 60000 });
-          }
-        } catch {
-          // ignore
-        }
-
-        const shortcut = this.createDesktopShortcut({
-          fileName: 'Minetest.desktop',
-          name: 'Minecraft / Minetest 3D',
-          comment: 'Trò chơi thế giới mở voxel sandbox 3D kinh điển',
-          execCommand: 'minetest',
-          icon: 'minetest',
-          categories: 'Game;',
-          vmId,
-        });
-
-        return {
-          success: true,
-          appId: 'minecraft',
-          message: 'Đã cài đặt Minecraft / Minetest 3D thành công! Biểu tượng đã được ghim lên màn hình Desktop.',
-          desktopFile: shortcut,
-        };
+        return this.installDebianGamePackage(
+          {
+            id: 'minecraft',
+            packages: ['minetest', 'minetest-data'],
+            binaryPaths: ['/usr/games/minetest', '/usr/bin/minetest'],
+            desktopFileName: 'Minetest.desktop',
+            desktopName: 'Minecraft / Minetest 3D',
+            comment: 'Trò chơi thế giới mở voxel sandbox 3D kinh điển',
+            execCommand: 'minetest',
+            icon: 'minetest',
+            categories: 'Game;',
+          },
+          vmId
+        );
       }
 
       case 'supertuxkart': {
-        try {
-          if (!fs.existsSync('/usr/games/supertuxkart')) {
-            execSync('DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq supertuxkart 2>/dev/null || true', { timeout: 90000 });
-          }
-        } catch {
-          // ignore
-        }
-
-        const shortcut = this.createDesktopShortcut({
-          fileName: 'SuperTuxKart.desktop',
-          name: 'SuperTuxKart 3D',
-          comment: 'Game đua xe 3D hấp dẫn',
-          execCommand: 'supertuxkart',
-          icon: 'supertuxkart',
-          categories: 'Game;',
-          vmId,
-        });
-
-        return {
-          success: true,
-          appId: 'supertuxkart',
-          message: 'Đã cài đặt SuperTuxKart 3D thành công! Biểu tượng đã sẵn sàng trên màn hình Desktop.',
-          desktopFile: shortcut,
-        };
+        return this.installDebianGamePackage(
+          {
+            id: 'supertuxkart',
+            packages: ['supertuxkart'],
+            binaryPaths: ['/usr/games/supertuxkart', '/usr/bin/supertuxkart'],
+            desktopFileName: 'SuperTuxKart.desktop',
+            desktopName: 'SuperTuxKart 3D',
+            comment: 'Game đua xe 3D hấp dẫn',
+            execCommand: 'supertuxkart',
+            icon: 'supertuxkart',
+            categories: 'Game;',
+          },
+          vmId
+        );
       }
 
       case 'doom': {
-        try {
-          if (!fs.existsSync('/usr/games/prboom-plus') && !fs.existsSync('/usr/games/freedoom')) {
-            execSync('DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq prboom-plus freedoom 2>/dev/null || true', { timeout: 60000 });
-          }
-        } catch {
-          // ignore
+        const doomRes = await this.installDebianGamePackage(
+          {
+            id: 'doom',
+            packages: ['prboom-plus', 'freedoom'],
+            binaryPaths: ['/usr/games/prboom-plus', '/usr/bin/prboom-plus'],
+            desktopFileName: 'DOOM.desktop',
+            desktopName: 'DOOM Classic 3D',
+            comment: 'Game bắn súng FPS 3D huyền thoại',
+            execCommand: fs.existsSync('/usr/share/games/doom/freedoom2.wad')
+              ? '/usr/games/prboom-plus -iwad /usr/share/games/doom/freedoom2.wad'
+              : 'prboom-plus',
+            icon: 'prboom-plus',
+            categories: 'Game;',
+          },
+          vmId
+        );
+        if (doomRes.success && doomRes.desktopFile && fs.existsSync('/usr/share/games/doom/freedoom2.wad')) {
+          const bin = this.resolveExecutablePath(['/usr/games/prboom-plus', '/usr/bin/prboom-plus']) || 'prboom-plus';
+          this.createDesktopShortcut({
+            fileName: 'DOOM.desktop',
+            name: 'DOOM Classic 3D',
+            comment: 'Game bắn súng FPS 3D huyền thoại',
+            execCommand: `${bin} -iwad /usr/share/games/doom/freedoom2.wad`,
+            icon: 'prboom-plus',
+            categories: 'Game;',
+            vmId,
+          });
         }
-
-        const shortcut = this.createDesktopShortcut({
-          fileName: 'DOOM.desktop',
-          name: 'DOOM Classic 3D',
-          comment: 'Game bắn súng FPS 3D huyền thoại',
-          execCommand: 'prboom-plus -iwad /usr/share/games/doom/freedoom2.wad 2>/dev/null || prboom-plus',
-          icon: 'prboom-plus',
-          categories: 'Game;',
-          vmId,
-        });
-
-        return {
-          success: true,
-          appId: 'doom',
-          message: 'Đã cài đặt DOOM Classic 3D thành công! Biểu tượng đã được tạo trên màn hình Desktop.',
-          desktopFile: shortcut,
-        };
+        return doomRes;
       }
 
       case 'steam': {
@@ -1862,7 +1954,7 @@ exec flatpak run org.vinegarhq.Sober "$@"
 
         const hasInstaller = fs.existsSync(steamExe) && fs.statSync(steamExe).size >= 100000;
         if (hasInstaller) {
-          this.launchCommandOnDisplay(`WINEPREFIX='${winePrefix}' ${wineCmd}`, display, vmId);
+          void this.launchCommandOnDisplay(`WINEPREFIX='${winePrefix}' ${wineCmd}`, display, vmId);
         }
 
         return {
@@ -1876,65 +1968,47 @@ exec flatpak run org.vinegarhq.Sober "$@"
       }
 
       case 'telegram': {
-        try {
-          if (!fs.existsSync('/usr/bin/telegram-desktop')) {
-            execSync('DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq telegram-desktop 2>/dev/null || true', { timeout: 60000 });
-          }
-        } catch {
-          // ignore
-        }
-
-        const shortcut = this.createDesktopShortcut({
-          fileName: 'Telegram.desktop',
-          name: 'Telegram Desktop',
-          comment: 'Ứng dụng chat và gọi bảo mật Telegram',
-          execCommand: 'telegram-desktop',
-          icon: 'telegram',
-          categories: 'Network;',
-          vmId,
-        });
-
-        return {
-          success: true,
-          appId: 'telegram',
-          message: 'Đã cài đặt Telegram Desktop thành công! Biểu tượng đã xuất hiện trên Desktop.',
-          desktopFile: shortcut,
-        };
+        return this.installDebianGamePackage(
+          {
+            id: 'telegram',
+            packages: ['telegram-desktop'],
+            binaryPaths: ['/usr/bin/telegram-desktop'],
+            desktopFileName: 'Telegram.desktop',
+            desktopName: 'Telegram Desktop',
+            comment: 'Ứng dụng chat và gọi bảo mật Telegram',
+            execCommand: 'telegram-desktop',
+            icon: 'telegram',
+            categories: 'Network;',
+          },
+          vmId
+        );
       }
 
       case 'vlc': {
-        try {
-          if (!fs.existsSync('/usr/bin/vlc')) {
-            execSync('DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vlc 2>/dev/null || true', { timeout: 60000 });
-          }
-        } catch {
-          // ignore
-        }
-
-        const shortcut = this.createDesktopShortcut({
-          fileName: 'VLC.desktop',
-          name: 'VLC Media Player',
-          comment: 'Trình phát video và âm thanh đa năng',
-          execCommand: 'vlc',
-          icon: 'vlc',
-          categories: 'AudioVideo;',
-          vmId,
-        });
-
-        return {
-          success: true,
-          appId: 'vlc',
-          message: 'Đã cài đặt VLC Media Player thành công! Biểu tượng đã được tạo trên màn hình Desktop.',
-          desktopFile: shortcut,
-        };
+        return this.installDebianGamePackage(
+          {
+            id: 'vlc',
+            packages: ['vlc'],
+            binaryPaths: ['/usr/bin/vlc'],
+            desktopFileName: 'VLC.desktop',
+            desktopName: 'VLC Media Player',
+            comment: 'Trình phát video và âm thanh đa năng',
+            execCommand: 'vlc',
+            icon: 'vlc',
+            categories: 'AudioVideo;',
+          },
+          vmId
+        );
       }
 
       case 'vscode': {
+        const codeBin = this.resolveExecutablePath(['/usr/bin/code', '/usr/bin/codium']);
+        const execCmd = codeBin || '/usr/local/bin/chromium-desktop https://vscode.dev';
         const shortcut = this.createDesktopShortcut({
           fileName: 'VSCode.desktop',
           name: 'Visual Studio Code',
           comment: 'Trình soạn thảo mã nguồn chuyên nghiệp',
-          execCommand: 'which code || which codium || xdg-open https://vscode.dev',
+          execCommand: execCmd,
           icon: 'code',
           categories: 'Development;',
           vmId,
@@ -1943,38 +2017,124 @@ exec flatpak run org.vinegarhq.Sober "$@"
         return {
           success: true,
           appId: 'vscode',
-          message: 'Đã cài đặt Visual Studio Code thành công! Biểu tượng đã được ghim trên Desktop.',
+          message: codeBin
+            ? 'Đã tạo lối tắt Visual Studio Code trên Desktop.'
+            : 'Chưa có gói code/codium cục bộ — đã tạo lối tắt mở VS Code Web (vscode.dev) trên Desktop.',
           desktopFile: shortcut,
         };
       }
 
       case 'gimp': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'GIMP.desktop', name: 'GIMP Image Editor', comment: 'Chỉnh sửa ảnh chuyên nghiệp', execCommand: 'gimp', icon: 'gimp', categories: 'Graphics;', vmId });
-        return { success: true, appId: 'gimp', message: 'Đã tạo lối tắt GIMP Image Editor trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'gimp',
+            packages: ['gimp'],
+            binaryPaths: ['/usr/bin/gimp'],
+            desktopFileName: 'GIMP.desktop',
+            desktopName: 'GIMP Image Editor',
+            comment: 'Chỉnh sửa ảnh chuyên nghiệp',
+            execCommand: 'gimp',
+            icon: 'gimp',
+            categories: 'Graphics;',
+          },
+          vmId
+        );
       }
       case 'libreoffice': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'LibreOffice.desktop', name: 'LibreOffice', comment: 'Bộ ứng dụng văn phòng', execCommand: 'libreoffice', icon: 'libreoffice-startcenter', categories: 'Office;', vmId });
-        return { success: true, appId: 'libreoffice', message: 'Đã tạo lối tắt LibreOffice trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'libreoffice',
+            packages: ['libreoffice'],
+            binaryPaths: ['/usr/bin/libreoffice'],
+            desktopFileName: 'LibreOffice.desktop',
+            desktopName: 'LibreOffice',
+            comment: 'Bộ ứng dụng văn phòng',
+            execCommand: 'libreoffice',
+            icon: 'libreoffice-startcenter',
+            categories: 'Office;',
+          },
+          vmId
+        );
       }
       case 'inkscape': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'Inkscape.desktop', name: 'Inkscape', comment: 'Thiết kế vector SVG', execCommand: 'inkscape', icon: 'org.inkscape.Inkscape', categories: 'Graphics;', vmId });
-        return { success: true, appId: 'inkscape', message: 'Đã tạo lối tắt Inkscape trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'inkscape',
+            packages: ['inkscape'],
+            binaryPaths: ['/usr/bin/inkscape'],
+            desktopFileName: 'Inkscape.desktop',
+            desktopName: 'Inkscape',
+            comment: 'Thiết kế vector SVG',
+            execCommand: 'inkscape',
+            icon: 'org.inkscape.Inkscape',
+            categories: 'Graphics;',
+          },
+          vmId
+        );
       }
       case 'audacity': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'Audacity.desktop', name: 'Audacity', comment: 'Thu âm & biên tập âm thanh', execCommand: 'audacity', icon: 'audacity', categories: 'AudioVideo;', vmId });
-        return { success: true, appId: 'audacity', message: 'Đã tạo lối tắt Audacity trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'audacity',
+            packages: ['audacity'],
+            binaryPaths: ['/usr/bin/audacity'],
+            desktopFileName: 'Audacity.desktop',
+            desktopName: 'Audacity',
+            comment: 'Thu âm & biên tập âm thanh',
+            execCommand: 'audacity',
+            icon: 'audacity',
+            categories: 'AudioVideo;',
+          },
+          vmId
+        );
       }
       case 'qbittorrent': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'qBittorrent.desktop', name: 'qBittorrent', comment: 'Trình tải torrent', execCommand: 'qbittorrent', icon: 'qbittorrent', categories: 'Network;', vmId });
-        return { success: true, appId: 'qbittorrent', message: 'Đã tạo lối tắt qBittorrent trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'qbittorrent',
+            packages: ['qbittorrent'],
+            binaryPaths: ['/usr/bin/qbittorrent'],
+            desktopFileName: 'qBittorrent.desktop',
+            desktopName: 'qBittorrent',
+            comment: 'Trình tải torrent',
+            execCommand: 'qbittorrent',
+            icon: 'qbittorrent',
+            categories: 'Network;',
+          },
+          vmId
+        );
       }
       case 'filezilla': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'FileZilla.desktop', name: 'FileZilla', comment: 'Quản lý truyền tệp FTP/SFTP', execCommand: 'filezilla', icon: 'filezilla', categories: 'Network;', vmId });
-        return { success: true, appId: 'filezilla', message: 'Đã tạo lối tắt FileZilla trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'filezilla',
+            packages: ['filezilla'],
+            binaryPaths: ['/usr/bin/filezilla'],
+            desktopFileName: 'FileZilla.desktop',
+            desktopName: 'FileZilla',
+            comment: 'Quản lý truyền tệp FTP/SFTP',
+            execCommand: 'filezilla',
+            icon: 'filezilla',
+            categories: 'Network;',
+          },
+          vmId
+        );
       }
       case 'evince': {
-        const shortcut = this.createDesktopShortcut({ fileName: 'Evince.desktop', name: 'Evince PDF Viewer', comment: 'Đọc PDF nhẹ & mượt', execCommand: 'evince', icon: 'org.gnome.Evince', categories: 'Office;', vmId });
-        return { success: true, appId: 'evince', message: 'Đã tạo lối tắt Evince PDF Viewer trên Desktop.', desktopFile: shortcut };
+        return this.installDebianGamePackage(
+          {
+            id: 'evince',
+            packages: ['evince'],
+            binaryPaths: ['/usr/bin/evince'],
+            desktopFileName: 'Evince.desktop',
+            desktopName: 'Evince PDF Viewer',
+            comment: 'Đọc PDF nhẹ & mượt',
+            execCommand: 'evince',
+            icon: 'org.gnome.Evince',
+            categories: 'Office;',
+          },
+          vmId
+        );
       }
 
       default: {
@@ -2036,8 +2196,8 @@ exec flatpak run org.vinegarhq.Sober "$@"
       }
     }
 
-    const installedNow = spec.binaryPaths.some((binPath) => fs.existsSync(binPath));
-    if (!installedNow) {
+    const resolvedBinary = this.resolveExecutablePath([...spec.binaryPaths, spec.execCommand]);
+    if (!resolvedBinary) {
       return {
         success: false,
         appId: spec.id,
@@ -2050,7 +2210,7 @@ exec flatpak run org.vinegarhq.Sober "$@"
       fileName: spec.desktopFileName,
       name: spec.desktopName,
       comment: spec.comment,
-      execCommand: spec.execCommand,
+      execCommand: resolvedBinary,
       icon: spec.icon,
       categories: spec.categories || 'Game;',
       vmId,
@@ -2117,20 +2277,23 @@ exec flatpak run org.vinegarhq.Sober "$@"
           await ipPoolService.ensureRobloxReachableProxyForVm(vmId).catch(() => null);
         }
         this.ensureRobloxLauncher();
-        this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
+        const res = await this.launchCommandOnDisplay('/usr/local/bin/roblox', display, vmId);
         return {
-          success: true,
-          message:
-            'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10 (tự động kiểm tra & xoay proxy sạch tới Roblox CDN). Lưu ý: Roblox Player cần Windows 10/11 gốc hoặc Sober (org.vinegarhq.Sober) trên Linux kernel >= 5.11 + GPU.',
+          success: res.ok,
+          message: res.ok
+            ? 'Đang chạy trực tiếp Roblox .exe qua Wine Windows 10 (tự động kiểm tra & xoay proxy sạch tới Roblox CDN). Lưu ý: Roblox Player cần Windows 10/11 gốc hoặc Sober (org.vinegarhq.Sober) trên Linux kernel >= 5.11 + GPU.'
+            : `Không thể mở Roblox: ${res.error}`,
         };
       }
 
       case 'sober': {
         this.ensureSoberLauncher();
-        this.launchCommandOnDisplay('/usr/local/bin/sober-roblox', display, vmId);
+        const res = await this.launchCommandOnDisplay('/usr/local/bin/sober-roblox', display, vmId);
         return {
-          success: true,
-          message: 'Đang mở Sober (org.vinegarhq.Sober) qua Flatpak.',
+          success: res.ok,
+          message: res.ok
+            ? 'Đang mở Sober (org.vinegarhq.Sober) qua Flatpak.'
+            : `Không thể mở Sober: ${res.error}`,
         };
       }
 
@@ -2139,35 +2302,12 @@ exec flatpak run org.vinegarhq.Sober "$@"
           await ipPoolService.ensureRobloxReachableProxyForVm(vmId).catch(() => null);
         }
         this.ensureRobloxStudioLauncher();
-        this.launchCommandOnDisplay('/usr/local/bin/roblox-studio', display, vmId);
+        const res = await this.launchCommandOnDisplay('/usr/local/bin/roblox-studio', display, vmId);
         return {
-          success: true,
-          message:
-            'Đang mở Roblox Studio qua Wine Windows 10 (OpenGL renderer=gl, không gắn Hyperion, đã tự kiểm tra proxy sạch tới Roblox CDN).',
-        };
-      }
-
-      case 'minecraft': {
-        this.launchCommandOnDisplay('minetest', display, vmId);
-        return {
-          success: true,
-          message: 'Đang khởi chạy Minecraft / Minetest 3D trên Desktop!',
-        };
-      }
-
-      case 'supertuxkart': {
-        this.launchCommandOnDisplay('supertuxkart', display, vmId);
-        return {
-          success: true,
-          message: 'Đang khởi chạy SuperTuxKart 3D trên Desktop!',
-        };
-      }
-
-      case 'doom': {
-        this.launchCommandOnDisplay('prboom-plus -iwad /usr/share/games/doom/freedoom2.wad 2>/dev/null || prboom-plus', display, vmId);
-        return {
-          success: true,
-          message: 'Đang khởi chạy DOOM Classic 3D trên Desktop!',
+          success: res.ok,
+          message: res.ok
+            ? 'Đang mở Roblox Studio qua Wine Windows 10 (OpenGL renderer=gl, không gắn Hyperion, đã tự kiểm tra proxy sạch tới Roblox CDN).'
+            : `Không thể mở Roblox Studio: ${res.error}`,
         };
       }
 
@@ -2176,76 +2316,84 @@ exec flatpak run org.vinegarhq.Sober "$@"
         const winePrefix = resolveWinePrefixForVm(vmId, baseDir);
         fileTransferService.ensureWineWin10Prefix(winePrefix, baseDir, display);
         const steamExe = path.join(downloadsDir, 'SteamSetup.exe');
+        if (!fs.existsSync(steamExe)) {
+          return { success: false, message: 'Chưa cài đặt Steam (thiếu SteamSetup.exe). Vui lòng bấm "Cài đặt" trước!' };
+        }
         const wineCfg = resolveWineExecutionConfig();
         const cmd = fs.existsSync('/usr/local/bin/wine-launcher')
           ? `WINEPREFIX='${winePrefix}' /usr/local/bin/wine-launcher '${steamExe}'`
           : `WINEPREFIX='${winePrefix}' WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder.exe=' ${wineCfg.binary || 'wine64'} '${steamExe}'`;
-        this.launchCommandOnDisplay(cmd, display, vmId);
+        const res = await this.launchCommandOnDisplay(cmd, display, vmId);
         return {
-          success: true,
-          message: 'Đang mở Steam trên Desktop!',
-        };
-      }
-
-      case 'telegram': {
-        this.launchCommandOnDisplay('telegram-desktop', display, vmId);
-        return {
-          success: true,
-          message: 'Đang mở Telegram Desktop!',
-        };
-      }
-
-      case 'vlc': {
-        this.launchCommandOnDisplay('vlc', display, vmId);
-        return {
-          success: true,
-          message: 'Đang mở VLC Media Player trên Desktop!',
+          success: res.ok,
+          message: res.ok ? 'Đang mở Steam trên Desktop!' : `Không thể mở Steam: ${res.error}`,
         };
       }
 
       case 'vscode': {
-        this.launchCommandOnDisplay('code || codium || xdg-open https://vscode.dev', display, vmId);
+        const codeBin = this.resolveExecutablePath(['/usr/bin/code', '/usr/bin/codium']);
+        const cmd = codeBin || '/usr/local/bin/chromium-desktop https://vscode.dev';
+        const res = await this.launchCommandOnDisplay(cmd, display, vmId);
         return {
-          success: true,
-          message: 'Đang mở Visual Studio Code trên Desktop!',
+          success: res.ok,
+          message: res.ok
+            ? codeBin
+              ? 'Đang mở Visual Studio Code trên Desktop!'
+              : 'Đang mở VS Code Web (vscode.dev) trên Chromium!'
+            : `Không thể mở Visual Studio Code: ${res.error}`,
         };
-      }
-      case 'gimp': {
-        this.launchCommandOnDisplay('gimp', display, vmId);
-        return { success: true, message: 'Đang mở GIMP Image Editor!' };
-      }
-      case 'libreoffice': {
-        this.launchCommandOnDisplay('libreoffice', display, vmId);
-        return { success: true, message: 'Đang mở LibreOffice!' };
-      }
-      case 'inkscape': {
-        this.launchCommandOnDisplay('inkscape', display, vmId);
-        return { success: true, message: 'Đang mở Inkscape!' };
-      }
-      case 'audacity': {
-        this.launchCommandOnDisplay('audacity', display, vmId);
-        return { success: true, message: 'Đang mở Audacity!' };
-      }
-      case 'qbittorrent': {
-        this.launchCommandOnDisplay('qbittorrent', display, vmId);
-        return { success: true, message: 'Đang mở qBittorrent!' };
-      }
-      case 'filezilla': {
-        this.launchCommandOnDisplay('filezilla', display, vmId);
-        return { success: true, message: 'Đang mở FileZilla!' };
-      }
-      case 'evince': {
-        this.launchCommandOnDisplay('evince', display, vmId);
-        return { success: true, message: 'Đang mở Evince PDF Viewer!' };
       }
 
       default: {
-        const extra = EXTRA_DEBIAN_GAMES[appId];
-        if (extra) {
-          this.launchCommandOnDisplay(extra.execCommand, display, vmId);
-          return { success: true, message: `Đang mở ${extra.desktopName} trên Desktop!` };
+        const knownNative: Record<string, { name: string; bins: string[]; args?: string }> = {
+          minecraft: { name: 'Minecraft / Minetest 3D', bins: ['/usr/games/minetest', '/usr/bin/minetest'] },
+          supertuxkart: { name: 'SuperTuxKart 3D', bins: ['/usr/games/supertuxkart', '/usr/bin/supertuxkart'] },
+          doom: {
+            name: 'DOOM Classic 3D',
+            bins: ['/usr/games/prboom-plus', '/usr/bin/prboom-plus'],
+            args: fs.existsSync('/usr/share/games/doom/freedoom2.wad')
+              ? '-iwad /usr/share/games/doom/freedoom2.wad'
+              : '',
+          },
+          telegram: { name: 'Telegram Desktop', bins: ['/usr/bin/telegram-desktop'] },
+          vlc: { name: 'VLC Media Player', bins: ['/usr/bin/vlc'] },
+          gimp: { name: 'GIMP Image Editor', bins: ['/usr/bin/gimp'] },
+          libreoffice: { name: 'LibreOffice', bins: ['/usr/bin/libreoffice'] },
+          inkscape: { name: 'Inkscape', bins: ['/usr/bin/inkscape'] },
+          audacity: { name: 'Audacity', bins: ['/usr/bin/audacity'] },
+          qbittorrent: { name: 'qBittorrent', bins: ['/usr/bin/qbittorrent'] },
+          filezilla: { name: 'FileZilla', bins: ['/usr/bin/filezilla'] },
+          evince: { name: 'Evince PDF Viewer', bins: ['/usr/bin/evince'] },
+        };
+
+        const spec = EXTRA_DEBIAN_GAMES[appId]
+          ? {
+              name: EXTRA_DEBIAN_GAMES[appId].desktopName,
+              bins: [...EXTRA_DEBIAN_GAMES[appId].binaryPaths, EXTRA_DEBIAN_GAMES[appId].execCommand],
+              args: '',
+            }
+          : knownNative[appId];
+
+        if (!spec) {
+          return { success: false, message: `Không thể mở ứng dụng ${appId}` };
         }
-        return { success: false, message: `Không thể mở ứng dụng ${appId}` };
+
+        const absBin = this.resolveExecutablePath(spec.bins);
+        if (!absBin) {
+          return {
+            success: false,
+            message: `${spec.name} chưa được cài đặt trên máy chủ (thiếu tệp thực thi). Vui lòng bấm "Cài đặt" trước khi khởi chạy!`,
+          };
+        }
+
+        const cmd = spec.args ? `'${absBin}' ${spec.args}` : `'${absBin}'`;
+        const res = await this.launchCommandOnDisplay(cmd, display, vmId);
+        return {
+          success: res.ok,
+          message: res.ok
+            ? `Đang mở ${spec.name} trên Desktop (${display})!`
+            : `Không thể khởi chạy ${spec.name}: ${res.error}`,
+        };
       }
     }
   }

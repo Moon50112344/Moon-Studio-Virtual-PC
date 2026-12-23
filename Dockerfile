@@ -92,7 +92,8 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 ENV PORT=3000 \
     KVM=N \
-    ACCEL=tcg
+    ACCEL=tcg \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"
 
 RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
     ca-certificates \
@@ -169,17 +170,6 @@ RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-reco
     tumbler \
     gimp \
     libreoffice \
-    inkscape \
-    audacity \
-    qbittorrent \
-    filezilla \
-    evince \
-    vlc \
-    telegram-desktop \
-    minetest \
-    supertuxkart \
-    prboom-plus \
-    freedoom \
     papirus-icon-theme \
     adwaita-icon-theme \
     fonts-noto-core \

@@ -190,3 +190,27 @@ test('AppStoreService includes 12 additional Debian 12 native games and safe .de
   assert.equal(verifyLinuxShadowPassword('Administrator', ''), false);
 });
 
+test('AppStoreService resolves /usr/games binaries, fails honestly when uninstalled, and Dockerfile does not pre-install games', async () => {
+  if (fs.existsSync('/usr/games/2048-qt')) {
+    assert.equal(appStoreService.resolveExecutablePath(['2048-qt']), '/usr/games/2048-qt');
+  }
+
+  if (!fs.existsSync('/usr/games/supertux2') && !fs.existsSync('/usr/bin/supertux2')) {
+    const launchRes = await appStoreService.launchApp('supertux', 'vm-test-missing');
+    assert.equal(launchRes.success, false);
+    assert.match(launchRes.message, /Cài đặt/);
+  }
+
+  const dockerfile = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /PATH="[^"]*\/usr\/games[^"]*"/);
+  for (const pkg of ['minetest', 'supertuxkart', 'prboom-plus', 'freedoom', 'inkscape', 'audacity', 'qbittorrent', 'filezilla', 'evince', 'vlc', 'telegram-desktop']) {
+    assert.doesNotMatch(dockerfile, new RegExp(`^\\s*${pkg}\\s*\\\\$`, 'm'), `Dockerfile must not auto-install ${pkg}`);
+  }
+
+  const serviceSource = fs.readFileSync(path.resolve(process.cwd(), 'src/server/appStoreService.ts'), 'utf8');
+  assert.match(serviceSource, /LIBGL_ALWAYS_SOFTWARE/);
+  const installStart = serviceSource.indexOf('public async installApp(');
+  const installEnd = serviceSource.indexOf('private async installDebianGamePackage(', installStart);
+  const installBody = serviceSource.slice(installStart, installEnd);
+  assert.doesNotMatch(installBody, /apt-get[\s\S]{0,200}2>\/dev\/null\s*\|\|\s*true/);
+});
