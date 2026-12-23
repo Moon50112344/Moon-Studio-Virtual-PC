@@ -1936,6 +1936,72 @@ apiRouter.get('/apps', (req: Request, res: Response) => {
 });
 
 /**
+ * Custom .deb Packages Listing Endpoint (per VM)
+ */
+apiRouter.get('/apps/deb/list', (req: Request, res: Response) => {
+  try {
+    const requestedVmId = typeof req.query.vmId === 'string' ? req.query.vmId.trim() : '';
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const packages = fileTransferService.listCustomDebPackages(scope.vmId);
+    return res.json({ success: true, packages });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Custom .deb Install from Direct URL Endpoint
+ */
+apiRouter.post('/apps/deb/install-url', async (req: Request, res: Response) => {
+  try {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const requestedVmId =
+      typeof req.query.vmId === 'string'
+        ? req.query.vmId.trim()
+        : typeof req.body?.vmId === 'string'
+        ? req.body.vmId.trim()
+        : '';
+    if (!url) {
+      return res.status(400).json({ success: false, error: 'Vui lòng cung cấp URL tải tệp .deb.' });
+    }
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined);
+    if (!scope.resolved) return;
+    const result = await appStoreService.installDebFromUrl(url, scope.vmId);
+    return res.status(result.success ? 200 : 400).json({ ...result });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * Custom .deb Uninstall Endpoint (Owner-only)
+ */
+apiRouter.post('/apps/deb/uninstall', (req: Request, res: Response) => {
+  try {
+    const packageName = typeof req.body?.packageName === 'string' ? req.body.packageName.trim() : '';
+    const requestedVmId =
+      typeof req.query.vmId === 'string'
+        ? req.query.vmId.trim()
+        : typeof req.body?.vmId === 'string'
+        ? req.body.vmId.trim()
+        : '';
+    if (!packageName) {
+      return res.status(400).json({ success: false, error: 'Thiếu tên gói packageName.' });
+    }
+    const scope = resolveScopedVmId(req, res, requestedVmId || undefined, { requireOwner: true });
+    if (!scope.resolved) return;
+    const result = fileTransferService.uninstallCustomDebPackage(packageName, scope.vmId);
+    return res.status(result.success ? 200 : 400).json({ ...result });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
  * App Installation Endpoint (explicit user trigger required)
  */
 apiRouter.post('/apps/:appId/install', async (req: Request, res: Response) => {

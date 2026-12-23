@@ -2,11 +2,163 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { exec, execSync, spawn } from 'node:child_process';
 import { serverLogger } from './logger';
-import { fileTransferService } from './fileTransfer';
+import { fileTransferService, validateDebDownloadUrl } from './fileTransfer';
 import { vmAudioService } from './audioService';
 import { resolveWineExecutionConfig, resolveWinePrefixForVm } from './wineRuntime';
 import { vmProxyBridgeManager } from './vmProxyBridge';
 import { ipPoolService } from './ipPoolService';
+import {
+  buildResilientAptInstallCommand,
+  detectBrokenDpkgPackagesFromHost,
+  resolveAptSourceOverrideArgs,
+} from './aptHelper';
+
+interface DebianGameSpec {
+  id: string;
+  packages: string[];
+  binaryPaths: string[];
+  desktopFileName: string;
+  desktopName: string;
+  comment: string;
+  execCommand: string;
+  icon: string;
+  categories?: string;
+}
+
+const EXTRA_DEBIAN_GAMES: Record<string, DebianGameSpec> = {
+  supertux: {
+    id: 'supertux',
+    packages: ['supertux'],
+    binaryPaths: ['/usr/games/supertux2', '/usr/bin/supertux2'],
+    desktopFileName: 'SuperTux.desktop',
+    desktopName: 'SuperTux',
+    comment: 'Game đi cảnh 2D kiểu Mario cổ điển',
+    execCommand: 'supertux2',
+    icon: 'supertux2',
+    categories: 'Game;ArcadeGame;',
+  },
+  teeworlds: {
+    id: 'teeworlds',
+    packages: ['teeworlds'],
+    binaryPaths: ['/usr/games/teeworlds', '/usr/bin/teeworlds'],
+    desktopFileName: 'Teeworlds.desktop',
+    desktopName: 'Teeworlds',
+    comment: 'Game bắn súng 2D nhiều người chơi siêu nhẹ',
+    execCommand: 'teeworlds',
+    icon: 'teeworlds',
+    categories: 'Game;ActionGame;',
+  },
+  openttd: {
+    id: 'openttd',
+    packages: ['openttd'],
+    binaryPaths: ['/usr/games/openttd', '/usr/bin/openttd'],
+    desktopFileName: 'OpenTTD.desktop',
+    desktopName: 'OpenTTD',
+    comment: 'Game mô phỏng xây dựng đế chế vận tải',
+    execCommand: 'openttd',
+    icon: 'openttd',
+    categories: 'Game;Simulation;',
+  },
+  hedgewars: {
+    id: 'hedgewars',
+    packages: ['hedgewars'],
+    binaryPaths: ['/usr/games/hedgewars', '/usr/bin/hedgewars'],
+    desktopFileName: 'Hedgewars.desktop',
+    desktopName: 'Hedgewars',
+    comment: 'Game bắn súng tọa độ kiểu Worms/Gunbound',
+    execCommand: 'hedgewars',
+    icon: 'hedgewars',
+    categories: 'Game;StrategyGame;',
+  },
+  wesnoth: {
+    id: 'wesnoth',
+    packages: ['wesnoth'],
+    binaryPaths: ['/usr/games/wesnoth', '/usr/bin/wesnoth'],
+    desktopFileName: 'Wesnoth.desktop',
+    desktopName: 'Battle for Wesnoth',
+    comment: 'Game chiến thuật theo lượt giả tưởng kinh điển',
+    execCommand: 'wesnoth',
+    icon: 'wesnoth-icon',
+    categories: 'Game;StrategyGame;',
+  },
+  neverball: {
+    id: 'neverball',
+    packages: ['neverball'],
+    binaryPaths: ['/usr/games/neverball', '/usr/bin/neverball'],
+    desktopFileName: 'Neverball.desktop',
+    desktopName: 'Neverball 3D',
+    comment: 'Game lăn bi vượt chướng ngại vật 3D',
+    execCommand: 'neverball',
+    icon: 'neverball',
+    categories: 'Game;ArcadeGame;',
+  },
+  extremetuxracer: {
+    id: 'extremetuxracer',
+    packages: ['extremetuxracer'],
+    binaryPaths: ['/usr/games/etr', '/usr/bin/etr'],
+    desktopFileName: 'ExtremeTuxRacer.desktop',
+    desktopName: 'Extreme Tux Racer 3D',
+    comment: 'Game đua trượt tuyết 3D tốc độ cao',
+    execCommand: 'etr',
+    icon: 'etr',
+    categories: 'Game;ArcadeGame;',
+  },
+  retroarch: {
+    id: 'retroarch',
+    packages: ['retroarch'],
+    binaryPaths: ['/usr/bin/retroarch', '/usr/games/retroarch'],
+    desktopFileName: 'RetroArch.desktop',
+    desktopName: 'RetroArch Emulator',
+    comment: 'Trình giả lập game cổ điển đa hệ (NES/SNES/GBA/PS1)',
+    execCommand: 'retroarch',
+    icon: 'retroarch',
+    categories: 'Game;Emulator;',
+  },
+  warzone2100: {
+    id: 'warzone2100',
+    packages: ['warzone2100'],
+    binaryPaths: ['/usr/games/warzone2100', '/usr/bin/warzone2100'],
+    desktopFileName: 'Warzone2100.desktop',
+    desktopName: 'Warzone 2100',
+    comment: 'Game chiến thuật thời gian thực 3D (RTS)',
+    execCommand: 'warzone2100',
+    icon: 'warzone2100',
+    categories: 'Game;StrategyGame;',
+  },
+  'frozen-bubble': {
+    id: 'frozen-bubble',
+    packages: ['frozen-bubble'],
+    binaryPaths: ['/usr/games/frozen-bubble', '/usr/bin/frozen-bubble'],
+    desktopFileName: 'FrozenBubble.desktop',
+    desktopName: 'Frozen Bubble',
+    comment: 'Game bắn bong bóng giải trí kinh điển',
+    execCommand: 'frozen-bubble',
+    icon: 'frozen-bubble',
+    categories: 'Game;ArcadeGame;',
+  },
+  'gnome-mines': {
+    id: 'gnome-mines',
+    packages: ['gnome-mines'],
+    binaryPaths: ['/usr/games/gnome-mines', '/usr/bin/gnome-mines'],
+    desktopFileName: 'Minesweeper.desktop',
+    desktopName: 'Minesweeper',
+    comment: 'Game dò mìn kinh điển nhẹ mượt',
+    execCommand: 'gnome-mines',
+    icon: 'org.gnome.Mines',
+    categories: 'Game;LogicGame;',
+  },
+  'chromium-bsu': {
+    id: 'chromium-bsu',
+    packages: ['chromium-bsu'],
+    binaryPaths: ['/usr/games/chromium-bsu', '/usr/bin/chromium-bsu'],
+    desktopFileName: 'ChromiumBSU.desktop',
+    desktopName: 'Chromium B.S.U.',
+    comment: 'Game bắn máy bay arcade tốc độ cao',
+    execCommand: 'chromium-bsu',
+    icon: 'chromium-bsu',
+    categories: 'Game;ActionGame;',
+  },
+};
 
 export interface AppCatalogItem {
   id: string;
@@ -559,8 +711,14 @@ exec flatpak run org.vinegarhq.Sober "$@"
         const shortcut = path.join(desktopDir, 'Evince.desktop');
         return fs.existsSync(shortcut) || (!vmId && fs.existsSync('/usr/bin/evince'));
       }
-      default:
+      default: {
+        const extra = EXTRA_DEBIAN_GAMES[appId];
+        if (extra) {
+          const shortcut = path.join(desktopDir, extra.desktopFileName);
+          return fs.existsSync(shortcut) || (!vmId && extra.binaryPaths.some((p) => fs.existsSync(p)));
+        }
         return false;
+      }
     }
   }
 
@@ -829,6 +987,186 @@ exec flatpak run org.vinegarhq.Sober "$@"
         badgeColor: 'emerald',
         type: 'native',
         desktopFile: path.join(desktopDir, 'Evince.desktop'),
+      },
+      {
+        id: 'supertux',
+        name: 'SuperTux',
+        category: 'game',
+        categoryLabel: 'Đi cảnh 2D',
+        description: 'Game đi cảnh phiêu lưu kiểu Mario cực vui và nhẹ, chạy mượt trên Linux/RDP không cần Wine hay card rời.',
+        shortDesc: 'Đi cảnh 2D kiểu Mario',
+        version: '0.6.3',
+        size: '145 MB',
+        publisher: 'SuperTux Team',
+        badge: 'MƯỢT RDP',
+        badgeColor: 'emerald',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'SuperTux.desktop'),
+      },
+      {
+        id: 'teeworlds',
+        name: 'Teeworlds',
+        category: 'game',
+        categoryLabel: 'Bắn súng 2D Online',
+        description: 'Game bắn súng 2D hành động nhịp độ nhanh hỗ trợ chơi nhiều người (PvP/CTF), cực nhẹ và phản hồi mượt.',
+        shortDesc: 'Bắn súng 2D nhiều người chơi',
+        version: '0.7.5',
+        size: '12 MB',
+        publisher: 'Teeworlds Team',
+        badge: 'SIÊU NHẸ',
+        badgeColor: 'cyan',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Teeworlds.desktop'),
+      },
+      {
+        id: 'hedgewars',
+        name: 'Hedgewars',
+        category: 'game',
+        categoryLabel: 'Bắn súng tọa độ',
+        description: 'Game bắn súng tọa độ theo lượt kiểu Worms / Gunbound với hàng chục vũ khí hài hước và bản đồ phá hủy được.',
+        shortDesc: 'Chiến thuật kiểu Worms / Gunbound',
+        version: '1.0.2',
+        size: '150 MB',
+        publisher: 'Hedgewars Team',
+        badge: 'VUI NHỘN',
+        badgeColor: 'amber',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Hedgewars.desktop'),
+      },
+      {
+        id: 'openttd',
+        name: 'OpenTTD',
+        category: 'game',
+        categoryLabel: 'Mô phỏng & Xây dựng',
+        description: 'Bản mã nguồn mở của huyền thoại Transport Tycoon Deluxe — xây dựng mạng lưới đường sắt, xe tải, tàu thủy và máy bay.',
+        shortDesc: 'Xây dựng đế chế vận tải',
+        version: '13.0',
+        size: '45 MB',
+        publisher: 'OpenTTD Team',
+        badge: 'KINH ĐIỂN',
+        badgeColor: 'blue',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'OpenTTD.desktop'),
+      },
+      {
+        id: 'wesnoth',
+        name: 'Battle for Wesnoth',
+        category: 'game',
+        categoryLabel: 'Chiến thuật theo lượt',
+        description: 'Game chiến thuật lục giác giả tưởng nổi tiếng với nhiều chiến dịch dài hơi, chơi mượt cả khi RDP mạng chậm.',
+        shortDesc: 'Chiến thuật giả tưởng theo lượt',
+        version: '1.16.9',
+        size: '420 MB',
+        publisher: 'Wesnoth Project',
+        badge: 'CHIẾN THUẬT',
+        badgeColor: 'purple',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Wesnoth.desktop'),
+      },
+      {
+        id: 'warzone2100',
+        name: 'Warzone 2100',
+        category: 'game',
+        categoryLabel: 'Chiến thuật RTS 3D',
+        description: 'Game chiến thuật thời gian thực 3D (RTS) với cây công nghệ rộng lớn, tự thiết kế đơn vị xe tăng và pháo binh.',
+        shortDesc: 'Chiến thuật RTS 3D hậu tận thế',
+        version: '4.3.3',
+        size: '350 MB',
+        publisher: 'Warzone 2100 Project',
+        badge: 'RTS 3D',
+        badgeColor: 'orange',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Warzone2100.desktop'),
+      },
+      {
+        id: 'retroarch',
+        name: 'RetroArch Emulator',
+        category: 'game',
+        categoryLabel: 'Giả lập Retro',
+        description: 'Trình giả lập tất-cả-trong-một chạy game NES, SNES, Game Boy Advance, Sega Genesis, PlayStation 1...',
+        shortDesc: 'Giả lập NES / SNES / GBA / PS1',
+        version: '1.14.0',
+        size: '65 MB',
+        publisher: 'Libretro',
+        badge: 'GIẢ LẬP',
+        badgeColor: 'indigo',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'RetroArch.desktop'),
+      },
+      {
+        id: 'neverball',
+        name: 'Neverball 3D',
+        category: 'game',
+        categoryLabel: 'Arcade 3D',
+        description: 'Game điều khiển quả bóng lăn qua mê cung 3D thu thập đồng xu trong thời gian giới hạn, kèm cả Neverputt mini-golf.',
+        shortDesc: 'Lăn bi 3D vượt mê cung',
+        version: '1.6.0',
+        size: '72 MB',
+        publisher: 'Neverball Team',
+        badge: '3D NHẸ',
+        badgeColor: 'cyan',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Neverball.desktop'),
+      },
+      {
+        id: 'extremetuxracer',
+        name: 'Extreme Tux Racer 3D',
+        category: 'game',
+        categoryLabel: 'Đua xe / Trượt tuyết 3D',
+        description: 'Đua trượt tuyết xuống dốc 3D vui nhộn ăn cá hồi trên núi băng, chạy mượt trên Linux XFCE.',
+        shortDesc: 'Đua trượt tuyết 3D ăn cá',
+        version: '0.8.2',
+        size: '55 MB',
+        publisher: 'ETR Team',
+        badge: 'ĐUA 3D',
+        badgeColor: 'blue',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'ExtremeTuxRacer.desktop'),
+      },
+      {
+        id: 'chromium-bsu',
+        name: 'Chromium B.S.U.',
+        category: 'game',
+        categoryLabel: 'Bắn máy bay Arcade',
+        description: 'Game bắn máy bay không gian cuộn dọc nhịp độ nhanh với hiệu ứng cháy nổ bắt mắt và dung lượng cực nhẹ.',
+        shortDesc: 'Bắn máy bay arcade tốc độ cao',
+        version: '0.9.16',
+        size: '4 MB',
+        publisher: 'Chromium B.S.U.',
+        badge: 'SIÊU NHẸ',
+        badgeColor: 'red',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'ChromiumBSU.desktop'),
+      },
+      {
+        id: 'frozen-bubble',
+        name: 'Frozen Bubble',
+        category: 'game',
+        categoryLabel: 'Giải đố Arcade',
+        description: 'Game bắn bóng màu kinh điển siêu nhẹ, phù hợp giải trí nhanh ngay trên Remote Desktop.',
+        shortDesc: 'Bắn bong bóng màu giải trí',
+        version: '2.212',
+        size: '28 MB',
+        publisher: 'Frozen Bubble Team',
+        badge: 'NHẸ',
+        badgeColor: 'cyan',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'FrozenBubble.desktop'),
+      },
+      {
+        id: 'gnome-mines',
+        name: 'Minesweeper',
+        category: 'game',
+        categoryLabel: 'Trí tuệ / Dò mìn',
+        description: 'Game dò mìn cổ điển siêu nhẹ, mở tức thì và chạy hoàn hảo trên mọi màn hình RDP.',
+        shortDesc: 'Dò mìn kinh điển mở tức thì',
+        version: '40.1',
+        size: '2 MB',
+        publisher: 'GNOME Project',
+        badge: 'SIÊU NHẸ',
+        badgeColor: 'emerald',
+        type: 'native',
+        desktopFile: path.join(desktopDir, 'Minesweeper.desktop'),
       },
     ];
 
@@ -1223,8 +1561,129 @@ exec flatpak run org.vinegarhq.Sober "$@"
         return { success: true, appId: 'evince', message: 'Đã tạo lối tắt Evince PDF Viewer trên Desktop.', desktopFile: shortcut };
       }
 
-      default:
+      default: {
+        const extra = EXTRA_DEBIAN_GAMES[appId];
+        if (extra) {
+          return this.installDebianGamePackage(extra, vmId);
+        }
         throw new Error(`Ứng dụng "${appId}" không tồn tại trong danh mục.`);
+      }
+    }
+  }
+
+  private async installDebianGamePackage(
+    spec: DebianGameSpec,
+    vmId?: string
+  ): Promise<{ success: boolean; appId: string; message: string; desktopFile?: string; output?: string }> {
+    const alreadyPresent = spec.binaryPaths.some((binPath) => fs.existsSync(binPath));
+    let installOutput = '';
+    if (!alreadyPresent) {
+      const brokenPackages = detectBrokenDpkgPackagesFromHost();
+      const aptSourceArgs = resolveAptSourceOverrideArgs();
+      const cmd = buildResilientAptInstallCommand(spec.packages, {
+        brokenPackages,
+        aptSourceArgs,
+      });
+      try {
+        installOutput = await new Promise<string>((resolve, reject) => {
+          const child = spawn('/bin/sh', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'] });
+          let combined = '';
+          child.stdout?.on('data', (d: Buffer) => {
+            combined = `${combined}${d.toString('utf8')}`.slice(-2000);
+          });
+          child.stderr?.on('data', (d: Buffer) => {
+            combined = `${combined}${d.toString('utf8')}`.slice(-2000);
+          });
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error('Quá thời gian cài đặt apt-get (300s).'));
+          }, 300000);
+          child.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve(combined);
+            else reject(new Error(combined.trim().slice(-400) || `apt-get exited with code ${code}`));
+          });
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        serverLogger.warn('AppStore', `Failed to install ${spec.id}: ${msg}`);
+        return {
+          success: false,
+          appId: spec.id,
+          message: `Không thể cài đặt ${spec.desktopName}: ${msg}`,
+          output: msg,
+        };
+      }
+    }
+
+    const installedNow = spec.binaryPaths.some((binPath) => fs.existsSync(binPath));
+    if (!installedNow) {
+      return {
+        success: false,
+        appId: spec.id,
+        message: `Đã chạy apt-get nhưng chưa tìm thấy tệp thực thi của ${spec.desktopName} trên máy chủ.`,
+        output: installOutput,
+      };
+    }
+
+    const shortcut = this.createDesktopShortcut({
+      fileName: spec.desktopFileName,
+      name: spec.desktopName,
+      comment: spec.comment,
+      execCommand: spec.execCommand,
+      icon: spec.icon,
+      categories: spec.categories || 'Game;',
+      vmId,
+    });
+
+    return {
+      success: true,
+      appId: spec.id,
+      message: `Đã cài đặt ${spec.desktopName} thành công! Biểu tượng đã được ghim lên Desktop.`,
+      desktopFile: shortcut,
+      output: installOutput.slice(-400),
+    };
+  }
+
+  /**
+   * Downloads and installs a custom .deb package from a validated http/https URL
+   */
+  public async installDebFromUrl(
+    rawUrl: string,
+    vmId?: string
+  ): Promise<{ success: boolean; message: string; output?: string; desktopShortcutPath?: string | null; fileName?: string }> {
+    const check = validateDebDownloadUrl(rawUrl);
+    if (!check.valid || !check.url || !check.fileName) {
+      return { success: false, message: check.reason || 'URL không hợp lệ.' };
+    }
+    this.ensureDirs(vmId);
+    const { downloadsDir } = this.getPathsForVm(vmId);
+    const destPath = path.join(downloadsDir, check.fileName);
+    try {
+      serverLogger.info('AppStore', `Downloading custom .deb from ${check.url} -> ${destPath}`);
+      await this.downloadFileNoTimeout(check.url, destPath, vmId);
+      const execResult = await fileTransferService.executeFile(destPath, vmId);
+      return {
+        success: execResult.success,
+        message: execResult.success
+          ? `Đã tải và cài đặt gói ${check.fileName} thành công!`
+          : execResult.output || `Không thể cài đặt ${check.fileName}.`,
+        output: execResult.output,
+        desktopShortcutPath: execResult.desktopShortcutPath || null,
+        fileName: check.fileName,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        message: `Không thể tải tệp .deb từ URL: ${msg}`,
+        output: msg,
+        fileName: check.fileName,
+      };
     }
   }
 
@@ -1364,8 +1823,14 @@ exec flatpak run org.vinegarhq.Sober "$@"
         return { success: true, message: 'Đang mở Evince PDF Viewer!' };
       }
 
-      default:
+      default: {
+        const extra = EXTRA_DEBIAN_GAMES[appId];
+        if (extra) {
+          this.launchCommandOnDisplay(extra.execCommand, display, vmId);
+          return { success: true, message: `Đang mở ${extra.desktopName} trên Desktop!` };
+        }
         return { success: false, message: `Không thể mở ứng dụng ${appId}` };
+      }
     }
   }
 
@@ -1475,8 +1940,15 @@ exec flatpak run org.vinegarhq.Sober "$@"
         if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
         return { success: true, message: 'Đã gỡ biểu tượng Evince khỏi Desktop.' };
       }
-      default:
+      default: {
+        const extra = EXTRA_DEBIAN_GAMES[appId];
+        if (extra) {
+          const shortcut = path.join(desktopDir, extra.desktopFileName);
+          if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+          return { success: true, message: `Đã gỡ biểu tượng ${extra.desktopName} khỏi Desktop.` };
+        }
         return { success: false, message: `Không tìm thấy ứng dụng ${appId}` };
+      }
     }
   }
 }

@@ -377,6 +377,23 @@ export class VmManager {
       serverLogger.info('VMManager', `Loaded existing VM: ${vm.id} (${vm.osId} - ${vm.status})`);
       const sensitiveIps = new Set(serverLogger.getSensitiveHostIps());
       for (const existingVm of this.vms.values()) {
+        // Prevent multi-VM XRDP login collisions: every non-primary Debian 12 VM must have its own unique OS username
+        if (existingVm.osId === 'debian-12' && existingVm.id !== this.primaryVmId) {
+          const collidesWithPrimary = existingVm.username === 'Administrator';
+          const collidesWithOther = Array.from(this.vms.values()).some(
+            (other) => other.id !== existingVm.id && other.osId === 'debian-12' && other.username === existingVm.username
+          );
+          if (collidesWithPrimary || collidesWithOther) {
+            const oldUser = existingVm.username;
+            const uniqueUser = `moon_${existingVm.id.replace(/[^a-z0-9]/gi, '').slice(-8).toLowerCase()}`;
+            existingVm.username = uniqueUser;
+            serverLogger.info(
+              'VMManager',
+              `Migrated Debian 12 VM ${existingVm.id} username from '${oldUser}' to '${uniqueUser}' to prevent XRDP password collisions.`,
+              existingVm.id
+            );
+          }
+        }
         if (proxyon === 'false') {
           ipPoolService.stopBridgeForVm(existingVm.id);
           if (existingVm.networkAssignment?.ipRecordId) {
@@ -602,10 +619,16 @@ export class VmManager {
     const diskGb = options.diskGb || osDef.minDiskGb;
     const isApiManaged = Boolean(options.generateUniqueCredentials);
     const isPolicyManaged = Boolean(options.useDefaultCredentialPolicy) && !isApiManaged;
-    const defaultUsername = (isApiManaged && options.osId === 'debian-12')
-      ? `moon_${vmId.replace(/[^a-z0-9]/gi, '').slice(-8).toLowerCase()}`
+    const isSecondaryDebian = options.osId === 'debian-12' && vmId !== this.primaryVmId;
+    const uniqueDebianUsername = `moon_${vmId.replace(/[^a-z0-9]/gi, '').slice(-8).toLowerCase()}`;
+    const defaultUsername = (isApiManaged || isSecondaryDebian) && options.osId === 'debian-12'
+      ? uniqueDebianUsername
       : osDef.defaultUsername;
-    const username = options.username || defaultUsername;
+    const requestedUser = options.username?.trim();
+    const username =
+      requestedUser && !(isSecondaryDebian && requestedUser === 'Administrator')
+        ? requestedUser
+        : defaultUsername;
 
     const ownerUser = options.ownerIp || '127.0.0.1';
     const networkAssignment = await ipPoolService.allocateIpForVm({
@@ -1845,9 +1868,9 @@ export class VmManager {
         ? tunnel.refusedProviders
         : tunnel.lastError
         ? [tunnel.lastError]
-        : ['bore.pub:7835 unreachable or refused'];
+        : ['bore.pub:7835 & Pinggy (:443) unreachable or refused'];
       const relayNotice =
-        `Nhà cung cấp TCP Relay từ chối hoặc bị tường lửa chặn (${refusedList[0]}). VM dùng ${endpointScopeLabel}; bạn có thể mở noVNC Web Console, dùng "IP Configuration" để gán Dedicated IP hoặc Cloud Web Shell bên dưới.`;
+        `Nhà cung cấp TCP Relay từ chối hoặc bị tường lửa chặn (${refusedList[0]}). Lưu ý: IP proxy outbound (${endpointScopeLabel}) KHÔNG mở cổng RDP inbound — hãy mở noVNC Web Console, Cloud Web Shell, hoặc bấm "Tải lại IP (Reload IP)" để thử cấp lại cổng chuyển tiếp TCP qua Pinggy (miễn phí, không cần token).`;
       serverLogger.info(
         'VMManager',
         `IP reload completed on ${endpointScopeLabel} for ${vm.name}: ${oldEndpoint} -> ${newEndpoint} (${tunnel.lastError || 'relay blocked'})`,
@@ -1878,6 +1901,10 @@ export class VmManager {
     let verified = false;
     if (vm.osId === 'debian-12') {
       verified = await tunnelManager.verifyExternalEndpoint(vm.id);
+      if (!verified) {
+        await new Promise((r) => setTimeout(r, 1200));
+        verified = await tunnelManager.verifyExternalEndpoint(vm.id);
+      }
       if (!verified) {
         throw new Error(`New public RDP endpoint ${newEndpoint} failed end-to-end X.224 handshake check.`);
       }
@@ -2359,9 +2386,9 @@ export class VmManager {
       : isProxyLocked
       ? `IP Mode: Direct Host Egress — Hệ thống đang khóa chuyển đổi IP (proxyon=false). Lưu lượng Internet từ máy ảo đi trực tiếp qua Host (${maskedHost || 'masked'}).`
       : isTunnelActive
-      ? `Đã kích hoạt Public TCP Relay (${tunnel.providerId || 'bore.pub'}) qua ${endpoint}. Bạn có thể kết nối trực tiếp từ Windows App (mstsc) bằng địa chỉ này!`
+      ? `Đã kích hoạt chuyển tiếp TCP công khai (${tunnel.providerId || 'Pinggy TCP Relay'}) qua ${endpoint} — không cần token, dùng trực tiếp trên Windows App / mstsc!`
       : vm.networkAssignment?.routingNotice ||
-        `VM đang chạy trên Private Subnet cô lập (${vm.networkAssignment?.privateIp || '10.200.0.2'}). Mở "IP Configuration" để gán Dedicated IP hoặc dùng noVNC Web Console bên dưới.`;
+        `VM đang chạy trên Private Subnet cô lập (${vm.networkAssignment?.privateIp || '10.200.0.2'}). Bấm "Tải lại IP (Reload IP)" để tạo cổng chuyển tiếp TCP qua Pinggy miễn phí hoặc dùng noVNC Web Console bên dưới.`;
 
     return {
       proxyon,

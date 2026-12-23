@@ -6,6 +6,64 @@ import { serverLogger } from './logger';
 import { vmAudioService } from './audioService';
 import { buildWineEnvVars, resolveWineExecutionConfig, resolveWinePrefixForVm } from './wineRuntime';
 import { rdpServiceManager } from './rdpService';
+import { resolveAptSourceOverrideArgs } from './aptHelper';
+
+export interface CustomDebPackageRecord {
+  packageName: string;
+  version: string;
+  description: string;
+  fileName: string;
+  desktopShortcutPath: string | null;
+  installedAt: string;
+}
+
+const DEBIAN_PACKAGE_NAME_RE = /^[a-z0-9][a-z0-9+.-]{0,127}$/;
+
+/**
+ * Validates that a direct .deb download URL is strictly http/https and not pointing at
+ * loopback, link-local, metadata, or RFC1918 private network addresses (SSRF protection).
+ */
+export function validateDebDownloadUrl(rawUrl: string): { valid: boolean; url?: string; fileName?: string; reason?: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return { valid: false, reason: 'Vui lòng nhập đường dẫn tải tệp .deb (URL).' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: 'URL không hợp lệ.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { valid: false, reason: 'Chỉ hỗ trợ URL giao thức http:// hoặc https://.' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return { valid: false, reason: 'Thiếu tên miền trong URL.' };
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    /^fe80:/i.test(host)
+  ) {
+    return { valid: false, reason: 'Không cho phép tải từ địa chỉ nội bộ hoặc loopback.' };
+  }
+  const baseName = path.basename(parsed.pathname || '').replace(/[^a-zA-Z0-9._+-]/g, '_');
+  const safeFileName = baseName.toLowerCase().endsWith('.deb')
+    ? baseName
+    : `${baseName || 'package'}-${Date.now().toString(36)}.deb`;
+  return { valid: true, url: parsed.toString(), fileName: safeFileName };
+}
 
 export interface UploadedFileInfo {
   fileName: string;
@@ -796,20 +854,116 @@ export class FileTransferService {
       });
     }
 
-    // 2. Debian Package (.deb)
+    // 2. Debian Package (.deb) — validate archive, install with dependency recovery, copy Desktop shortcut & track record
     if (ext === '.deb') {
       try {
-        const stdout = execFileSync(
-          'apt-get',
-          ['install', '-y', '--no-install-recommends', filePath],
-          { encoding: 'utf8', timeout: 60000, env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' } }
+        const metaRaw = execFileSync('dpkg-deb', ['-f', filePath, 'Package', 'Version', 'Description'], {
+          encoding: 'utf8',
+          timeout: 15000,
+        });
+        const pkgNameMatch = metaRaw.match(/^Package:\s*(.+)$/m);
+        const verMatch = metaRaw.match(/^Version:\s*(.+)$/m);
+        const descMatch = metaRaw.match(/^Description:\s*(.+)$/m);
+        const packageName = (pkgNameMatch?.[1] || '').trim().toLowerCase();
+        const version = (verMatch?.[1] || 'unknown').trim();
+        const description = (descMatch?.[1] || '').trim();
+        if (!packageName || !DEBIAN_PACKAGE_NAME_RE.test(packageName)) {
+          return {
+            success: false,
+            output: `Tệp ${fileName} không phải gói Debian (.deb) hợp lệ (không đọc được tên gói Package).`,
+            appName: iconMeta.appTitle,
+            appIconUrl: iconMeta.iconApiUrl,
+          };
+        }
+
+        const aptSourceArgs = resolveAptSourceOverrideArgs();
+        const aptEnv = {
+          ...process.env,
+          DEBIAN_FRONTEND: 'noninteractive',
+          NEEDRESTART_MODE: 'a',
+        };
+        let installStdout = '';
+        try {
+          installStdout = execFileSync(
+            'apt-get',
+            [...aptSourceArgs, 'install', '-y', '--no-install-recommends', filePath],
+            { encoding: 'utf8', timeout: 300000, env: aptEnv }
+          );
+        } catch (firstErr) {
+          // Recover interrupted dpkg or missing dependencies once using apt-get -f install
+          try {
+            execFileSync('dpkg', ['--configure', '-a'], { encoding: 'utf8', timeout: 60000, env: aptEnv });
+          } catch {
+            // ignore
+          }
+          try {
+            execFileSync('apt-get', [...aptSourceArgs, 'update', '-qq'], {
+              encoding: 'utf8',
+              timeout: 120000,
+              env: aptEnv,
+            });
+          } catch {
+            // ignore
+          }
+          try {
+            execFileSync('dpkg', ['-i', '--force-confold', filePath], {
+              encoding: 'utf8',
+              timeout: 180000,
+              env: aptEnv,
+            });
+          } catch {
+            // continue to -f install
+          }
+          try {
+            installStdout = execFileSync(
+              'apt-get',
+              [...aptSourceArgs, 'install', '-f', '-y', '--no-install-recommends'],
+              { encoding: 'utf8', timeout: 300000, env: aptEnv }
+            );
+          } catch {
+            throw firstErr;
+          }
+        }
+
+        // Copy first .desktop entry shipped by the package onto the VM Desktop for immediate launching
+        let copiedDesktopPath: string | null = null;
+        try {
+          const pkgFiles = execFileSync('dpkg', ['-L', packageName], { encoding: 'utf8', timeout: 10000 });
+          const desktopCandidate = pkgFiles
+            .split('\n')
+            .map((line) => line.trim())
+            .find((line) => line.startsWith('/usr/share/applications/') && line.endsWith('.desktop') && fs.existsSync(line));
+          if (desktopCandidate) {
+            const targetDesktopDir = path.join(baseHome, 'Desktop');
+            fs.mkdirSync(targetDesktopDir, { recursive: true });
+            const destShortcut = path.join(targetDesktopDir, path.basename(desktopCandidate));
+            fs.copyFileSync(desktopCandidate, destShortcut);
+            fs.chmodSync(destShortcut, 0o755);
+            copiedDesktopPath = destShortcut;
+          }
+        } catch {
+          // ignore shortcut copy failure
+        }
+
+        this.recordCustomDebPackage(
+          {
+            packageName,
+            version,
+            description,
+            fileName,
+            desktopShortcutPath: copiedDesktopPath,
+            installedAt: new Date().toISOString(),
+          },
+          vmId
         );
+
         return {
           success: true,
-          output: `Gói phần mềm ${fileName} đã được cài đặt thành công vào hệ thống!\n\n${stdout.slice(-500)}`,
+          output: `Gói phần mềm ${packageName} (${version}) đã được cài đặt thành công vào hệ thống!${copiedDesktopPath ? `\nĐã ghim biểu tượng ra Desktop: ${copiedDesktopPath}` : ''}\n\n${installStdout.slice(-500)}`,
           command: `apt-get install -y --no-install-recommends ${filePath}`,
-          appName: iconMeta.appTitle,
+          appName: packageName,
           appIconUrl: iconMeta.iconApiUrl,
+          desktopShortcutPath: copiedDesktopPath,
         };
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -924,6 +1078,67 @@ export class FileTransferService {
       return true;
     }
     return false;
+  }
+
+  private getCustomDebManifestPath(vmId?: string): string {
+    const baseHome = this.getBaseHomeForVm(vmId);
+    return path.join(baseHome, '.moon-custom-debs.json');
+  }
+
+  public recordCustomDebPackage(record: CustomDebPackageRecord, vmId?: string): void {
+    const manifestPath = this.getCustomDebManifestPath(vmId);
+    try {
+      const existing = this.listCustomDebPackages(vmId).filter((item) => item.packageName !== record.packageName);
+      existing.unshift(record);
+      fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+      fs.writeFileSync(manifestPath, JSON.stringify(existing, null, 2), 'utf8');
+    } catch (err) {
+      serverLogger.warn('FileTransfer', `Could not save custom .deb manifest: ${err}`);
+    }
+  }
+
+  public listCustomDebPackages(vmId?: string): CustomDebPackageRecord[] {
+    const manifestPath = this.getCustomDebManifestPath(vmId);
+    if (!fs.existsSync(manifestPath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public uninstallCustomDebPackage(packageName: string, vmId?: string): { success: boolean; message: string } {
+    const normalized = String(packageName || '').trim().toLowerCase();
+    if (!normalized || !DEBIAN_PACKAGE_NAME_RE.test(normalized)) {
+      return { success: false, message: 'Tên gói Debian (.deb) không hợp lệ.' };
+    }
+    const existingList = this.listCustomDebPackages(vmId);
+    const match = existingList.find((item) => item.packageName === normalized);
+    try {
+      execFileSync('apt-get', ['remove', '-y', normalized], {
+        encoding: 'utf8',
+        timeout: 120000,
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { success: false, message: `Không thể gỡ gói ${normalized}: ${msg}` };
+    }
+    if (match?.desktopShortcutPath && this.isInsideAllowedBase(match.desktopShortcutPath, vmId) && fs.existsSync(match.desktopShortcutPath)) {
+      try {
+        fs.unlinkSync(match.desktopShortcutPath);
+      } catch {
+        // ignore
+      }
+    }
+    const remaining = existingList.filter((item) => item.packageName !== normalized);
+    try {
+      fs.writeFileSync(this.getCustomDebManifestPath(vmId), JSON.stringify(remaining, null, 2), 'utf8');
+    } catch {
+      // ignore
+    }
+    return { success: true, message: `Đã gỡ cài đặt gói ${normalized} khỏi hệ thống.` };
   }
 }
 

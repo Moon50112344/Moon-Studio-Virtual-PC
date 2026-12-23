@@ -406,7 +406,7 @@ export function FileUploadManager({ vmId }: { vmId?: string }) {
       )}
 
       {/* File Dropzone for Mode 1 & Mode 2 */}
-      {activeTab !== 'explorer' && (
+      {(activeTab === 'folder' || activeTab === 'install') && (
         <div className="space-y-4">
           <div
             onDragOver={(e) => {

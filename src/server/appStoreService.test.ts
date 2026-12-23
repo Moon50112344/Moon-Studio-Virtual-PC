@@ -139,3 +139,38 @@ test('AppStoreService includes Sober and full desktop suite using official extra
   assert.match(uiSource, /\/assets\/icons\/roblox\.png/);
   assert.match(uiSource, /\/assets\/icons\/roblox-studio\.png/);
 });
+
+test('AppStoreService includes 12 additional Debian 12 native games and safe .deb URL validation', async () => {
+  const { validateDebDownloadUrl } = await import('./fileTransfer');
+  const { verifyLinuxShadowPassword } = await import('./rdpService');
+
+  const catalog = appStoreService.getCatalog();
+  const extraIds = [
+    'supertux',
+    'teeworlds',
+    'hedgewars',
+    'openttd',
+    'wesnoth',
+    'warzone2100',
+    'retroarch',
+    'neverball',
+    'extremetuxracer',
+    'chromium-bsu',
+    'frozen-bubble',
+    'gnome-mines',
+  ];
+  for (const id of extraIds) {
+    assert.ok(catalog.some((item) => item.id === id && item.category === 'game'), `${id} must exist as game`);
+  }
+
+  assert.equal(validateDebDownloadUrl('https://example.com/releases/mygame_amd64.deb').valid, true);
+  assert.equal(validateDebDownloadUrl('http://127.0.0.1:8080/evil.deb').valid, false);
+  assert.equal(validateDebDownloadUrl('http://localhost/evil.deb').valid, false);
+  assert.equal(validateDebDownloadUrl('http://169.254.169.254/latest/meta-data').valid, false);
+  assert.equal(validateDebDownloadUrl('http://10.0.0.5/internal.deb').valid, false);
+  assert.equal(validateDebDownloadUrl('file:///etc/passwd').valid, false);
+
+  assert.equal(verifyLinuxShadowPassword('invalid;user', 'pass'), false);
+  assert.equal(verifyLinuxShadowPassword('Administrator', ''), false);
+});
+

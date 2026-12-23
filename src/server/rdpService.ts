@@ -1,4 +1,4 @@
-import { execSync, spawn } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { serverLogger } from './logger';
 import { rdpHealthChecker, RdpHealthResult } from './rdpHealth';
@@ -122,6 +122,42 @@ const WINE_I386_PACKAGES = [
   'gstreamer1.0-plugins-base:i386',
   'gstreamer1.0-plugins-good:i386',
 ];
+
+/**
+ * Verifies that a Linux account's /etc/shadow hash matches the given plaintext password
+ * without passing secrets via shell strings or logs.
+ */
+export function verifyLinuxShadowPassword(username: string, password: string): boolean | null {
+  if (!/^[a-zA-Z0-9._-]{1,32}$/.test(username) || !password) {
+    return false;
+  }
+  try {
+    const shadow = fs.readFileSync('/etc/shadow', 'utf8');
+    const line = shadow.split('\n').find((entry) => entry.startsWith(`${username}:`));
+    if (!line) return false;
+    const hash = line.split(':')[1] || '';
+    if (!hash || hash === '!' || hash === '*' || hash.startsWith('!')) {
+      return false;
+    }
+    const probe = spawnSync(
+      'python3',
+      [
+        '-c',
+        'import crypt, sys; h, p = sys.argv[1], sys.argv[2]; print("OK" if crypt.crypt(p, h) == h else "FAIL")',
+        hash,
+        password,
+      ],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    if (probe.status !== 0) return null;
+    const out = (probe.stdout || '').trim();
+    if (out === 'OK') return true;
+    if (out === 'FAIL') return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export class RdpServiceManager {
   private isRunning = false;
@@ -289,13 +325,13 @@ export class RdpServiceManager {
       // ignore
     }
 
-    // 1. Ensure user exists on OS
+    // 1. Ensure user exists on OS (safe execFileSync, no shell interpolation)
     try {
-      execSync(`id "${username}"`, { stdio: 'ignore' });
+      execFileSync('id', [username], { stdio: 'ignore' });
     } catch {
       serverLogger.info('RDPService', `Creating user account ${username}...`);
       try {
-        execSync(`useradd -m -s /bin/bash "${username}"`, { stdio: 'pipe' });
+        execFileSync('useradd', ['-m', '-s', '/bin/bash', username], { stdio: 'pipe' });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         serverLogger.warn('RDPService', `User creation notice: ${msg}`);
@@ -305,20 +341,54 @@ export class RdpServiceManager {
       }
     }
 
-    // 2. Set password securely via chpasswd stdin without logging
+    // 1.5 Ensure account is unlocked and never expires (prevents PAM account denial in xrdp-sesman)
+    try {
+      execFileSync('usermod', ['-U', username], { stdio: 'ignore' });
+    } catch {
+      // ignore if user has no password yet
+    }
+    try {
+      execFileSync('chage', ['-E', '-1', '-M', '-1', username], { stdio: 'ignore' });
+    } catch {
+      // ignore
+    }
+
+    // 2. Set password securely via chpasswd stdin without logging, then verify /etc/shadow match
     if (!skipPasswordReset) {
       try {
-        const proc = spawn('chpasswd');
-        proc.stdin.write(`${username}:${password}\n`);
-        proc.stdin.end();
-        await new Promise<void>((resolve, reject) => {
-          proc.on('close', (code) => {
-            if (code === 0) resolve();
-            else reject(new Error(`chpasswd exited with code ${code}`));
+        const applyChpasswd = () =>
+          new Promise<void>((resolve, reject) => {
+            const proc = spawn('chpasswd');
+            let stderr = '';
+            proc.stderr?.on('data', (d: Buffer) => {
+              stderr += d.toString('utf8').slice(0, 300);
+            });
+            proc.stdin.write(`${username}:${password}\n`);
+            proc.stdin.end();
+            proc.on('close', (code) => {
+              if (code === 0) resolve();
+              else reject(new Error(stderr.trim() || `chpasswd exited with code ${code}`));
+            });
+            proc.on('error', reject);
           });
-          proc.on('error', reject);
-        });
-        serverLogger.info('RDPService', `Credentials synchronized for account ${username}`);
+
+        await applyChpasswd();
+        try {
+          execFileSync('usermod', ['-U', username], { stdio: 'ignore' });
+        } catch {
+          // ignore
+        }
+
+        const verified = verifyLinuxShadowPassword(username, password);
+        if (verified === false) {
+          serverLogger.warn('RDPService', `Shadow hash mismatch after first chpasswd for ${username}; retrying once...`);
+          await applyChpasswd();
+          const retryVerified = verifyLinuxShadowPassword(username, password);
+          if (retryVerified === false) {
+            throw new Error(`Password hash verification failed in /etc/shadow for ${username}`);
+          }
+        }
+        serverLogger.info('RDPService', `Credentials synchronized and verified for account ${username}`);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         serverLogger.error('RDPService', `Failed to synchronize password: ${msg}`);
@@ -439,6 +509,20 @@ export class RdpServiceManager {
           content = content.replace('[Xorg]', win7Section + '[Xorg]');
         }
         fs.writeFileSync(xrdpIniPath, content, 'utf8');
+      }
+      const sesmanIniPath = '/etc/xrdp/sesman.ini';
+      if (fs.existsSync(sesmanIniPath)) {
+        const sesmanContent = fs.readFileSync(sesmanIniPath, 'utf8');
+        let updatedSesman = sesmanContent;
+        if (/^AlwaysGroupCheck=.*/m.test(updatedSesman)) {
+          updatedSesman = updatedSesman.replace(/^AlwaysGroupCheck=.*/m, 'AlwaysGroupCheck=false');
+        }
+        if (/^MaxSessions=.*/m.test(updatedSesman)) {
+          updatedSesman = updatedSesman.replace(/^MaxSessions=.*/m, 'MaxSessions=50');
+        }
+        if (updatedSesman !== sesmanContent) {
+          fs.writeFileSync(sesmanIniPath, updatedSesman, 'utf8');
+        }
       }
       try {
         await vncBridgeManager.ensureBridge(5991);

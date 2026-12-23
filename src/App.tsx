@@ -1194,16 +1194,24 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
                       <span className="text-amber-200/90 text-[11px] sm:text-xs">
-                        <strong>Không thể kết nối bằng Window App / mstsc?</strong> Tường lửa hạ tầng Cloud chặn cổng TCP 3389 trực tiếp từ bên ngoài.
+                        <strong>Không thể kết nối trực tiếp tới {data.ipAddress}:{data.port || 3389}?</strong> IP này là proxy outbound / tường lửa Cloud chặn cổng TCP inbound. Bấm nút bên cạnh để tự động chuyển tiếp qua <strong>Pinggy TCP Relay</strong> (miễn phí, không cần token, qua cổng 443) sang địa chỉ <code>IP:PORT</code> mới kết nối được bằng Windows App / mstsc!
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        onClick={() => void handleReloadIp()}
+                        disabled={isReloadingIp}
+                        className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isReloadingIp ? 'Đang chuyển tiếp...' : 'Tạo cổng Pinggy TCP'}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setIsTroubleshootModalOpen(true)}
                         className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[11px] font-semibold transition-colors cursor-pointer"
                       >
-                        Tại sao & Cách kết nối
+                        Tại sao &amp; Cách kết nối
                       </button>
                       <button
                         type="button"
@@ -1219,7 +1227,7 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                       <span className="text-emerald-200/90 text-[11px] sm:text-xs">
-                        <strong>Đã kích hoạt Public TCP Relay:</strong> Bạn có thể sao chép địa chỉ <strong>{data.ipAddress}:{data.port || 3389}</strong> và kết nối trực tiếp trên Windows App (mstsc)!
+                        <strong>Đã kích hoạt chuyển tiếp TCP công khai ({data.ipProvider || 'Pinggy TCP Relay'}):</strong> Sao chép <strong>{data.ipAddress}:{data.port || 3389}</strong> và kết nối trực tiếp trên Windows App / mstsc (miễn phí, không cần token)!
                       </span>
                     </div>
                     <div className="flex items-center gap-2">

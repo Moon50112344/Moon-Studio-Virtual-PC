@@ -291,3 +291,35 @@ test('TunnelInstance fails over to backup relay provider when primary provider r
   }
 });
 
+test('parseAllTunnelProviders includes zero-token Pinggy port 443 TCP relays and parsePinggyAllocatedEndpoint extracts host:port cleanly', async () => {
+  const { parseAllTunnelProviders, parsePinggyAllocatedEndpoint } = await import('./tunnel');
+  const origDisable = process.env.DISABLE_PINGGY_TUNNEL;
+  delete process.env.DISABLE_PINGGY_TUNNEL;
+
+  try {
+    const all = parseAllTunnelProviders();
+    assert.ok(all.some((p) => p.id === 'bore.pub:7835' && p.kind === 'bore'));
+    assert.ok(all.some((p) => p.id === 'free.pinggy.io:443' && p.kind === 'ssh-pinggy' && p.username === 'tcp'));
+    assert.ok(all.some((p) => p.id === 'a.pinggy.io:443' && p.kind === 'ssh-pinggy' && p.username === 'tcp'));
+
+    const parsed1 = parsePinggyAllocatedEndpoint('\x1B[32mtcp://qmujc-1-2-3-4.run.pinggy-free.link:39239\x1B[0m\n');
+    assert.deepEqual(parsed1, { host: 'qmujc-1-2-3-4.run.pinggy-free.link', port: 39239 });
+
+    const parsed2 = parsePinggyAllocatedEndpoint('Forwarding TCP connections from example.a.free.pinggy.link:22348');
+    assert.deepEqual(parsed2, { host: 'example.a.free.pinggy.link', port: 22348 });
+
+    assert.equal(parsePinggyAllocatedEndpoint('no tunnel endpoint here'), null);
+
+    // Ensure non-primary VM (e.g. port 3390) never inherits primary defaultTunnel (3389)
+    const mgr = new TunnelManager(3389);
+    const otherStatus = mgr.getStatus('vm-secondary-3390');
+    assert.equal(otherStatus.active, false);
+    assert.equal(otherStatus.publicPort, null);
+  } finally {
+    if (origDisable === undefined) {
+      delete process.env.DISABLE_PINGGY_TUNNEL;
+    } else {
+      process.env.DISABLE_PINGGY_TUNNEL = origDisable;
+    }
+  }
+});

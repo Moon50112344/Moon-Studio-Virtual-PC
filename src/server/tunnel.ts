@@ -2,6 +2,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import dns from 'node:dns';
 import net from 'node:net';
 import fs from 'node:fs';
+import { Client as SshClient } from 'ssh2';
 import { serverLogger } from './logger';
 import { rdpHealthChecker, RdpHealthResult } from './rdpHealth';
 
@@ -12,6 +13,8 @@ export interface RelayProviderConfig {
   port: number;
   publicHost?: string;
   isBackup: boolean;
+  kind?: 'bore' | 'ssh-pinggy';
+  username?: string;
 }
 
 export interface TunnelStatus {
@@ -19,6 +22,9 @@ export interface TunnelStatus {
   publicHost: string;
   publicPort: number | null;
   publicEndpoint: string;
+  publicDomain?: string;
+  tunnelMode?: 'bore' | 'ssh-pinggy';
+  expiresAt?: string;
   isVerified: boolean;
   status: 'STARTING' | 'CONNECTED' | 'VERIFIED' | 'DISCONNECTED' | 'ERROR';
   lastError?: string;
@@ -87,13 +93,70 @@ export function parseRelayProvidersFromEnv(): RelayProviderConfig[] {
   return providers;
 }
 
+export function parsePinggyProviders(): RelayProviderConfig[] {
+  if (process.env.DISABLE_PINGGY_TUNNEL === 'true') {
+    return [];
+  }
+  return [
+    {
+      id: 'free.pinggy.io:443',
+      label: 'Pinggy TCP Relay (Miễn phí, không cần token, Port 443)',
+      host: 'free.pinggy.io',
+      port: 443,
+      username: 'tcp',
+      kind: 'ssh-pinggy',
+      isBackup: true,
+    },
+    {
+      id: 'a.pinggy.io:443',
+      label: 'Pinggy Backup Relay (Miễn phí, không cần token, Port 443)',
+      host: 'a.pinggy.io',
+      port: 443,
+      username: 'tcp',
+      kind: 'ssh-pinggy',
+      isBackup: true,
+    },
+  ];
+}
+
+export function parseAllTunnelProviders(): RelayProviderConfig[] {
+  const boreProviders = parseRelayProvidersFromEnv().map((p) => ({
+    ...p,
+    kind: p.kind || ('bore' as const),
+  }));
+  const pinggyProviders = parsePinggyProviders();
+  const seen = new Set(boreProviders.map((p) => p.id));
+  const combined: RelayProviderConfig[] = [...boreProviders];
+  for (const p of pinggyProviders) {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      combined.push(p);
+    }
+  }
+  return combined;
+}
+
+export function parsePinggyAllocatedEndpoint(output: string): { host: string; port: number } | null {
+  const clean = output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
+  const match =
+    clean.match(/tcp:\/\/([a-zA-Z0-9.-]+):(\d{2,5})/i) ||
+    clean.match(/Forwarding TCP connections from ([a-zA-Z0-9.-]+):(\d{2,5})/i);
+  if (!match) return null;
+  const host = match[1].trim();
+  const port = Number(match[2]);
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port };
+}
+
 export class TunnelInstance {
   public child: ChildProcess | null = null;
+  public sshClient: SshClient | null = null;
   public readonly localPort: number;
   public readonly preferredPort?: number | null;
   public publicHost = '';
   public publicDomain = '';
   public publicPort: number | null = null;
+  public expiresAt?: string;
   public isVerified = false;
   public status: 'STARTING' | 'CONNECTED' | 'VERIFIED' | 'DISCONNECTED' | 'ERROR' = 'DISCONNECTED';
   public lastError?: string;
@@ -101,6 +164,7 @@ export class TunnelInstance {
   public activeProvider: RelayProviderConfig | null = null;
   public refusedProviders: string[] = [];
   private restartTimeout: NodeJS.Timeout | null = null;
+  private refreshTimeout: NodeJS.Timeout | null = null;
   private isShuttingDown = false;
   private hasLoggedBlockedNotice = false;
   private portAssignedCallbacks: Array<(port: number | null) => void> = [];
@@ -123,7 +187,7 @@ export class TunnelInstance {
     if (Array.isArray(TunnelInstance.customRelayProviders) && TunnelInstance.customRelayProviders.length > 0) {
       return TunnelInstance.customRelayProviders.map((p) => ({ ...p }));
     }
-    return parseRelayProvidersFromEnv();
+    return parseAllTunnelProviders();
   }
 
   public static resetRelayProbeCache(): void {
@@ -268,7 +332,7 @@ export class TunnelInstance {
     avoidProviderId?: string;
     resetCycle?: boolean;
   }): Promise<TunnelStatus> {
-    if (this.child && !this.child.killed && this.publicPort) {
+    if ((this.child && !this.child.killed || this.sshClient) && this.publicPort) {
       return this.getStatus();
     }
 
@@ -308,6 +372,11 @@ export class TunnelInstance {
 
     this.activeProvider = selectedProvider;
     this.hasLoggedBlockedNotice = false;
+
+    if (selectedProvider.kind === 'ssh-pinggy') {
+      await this.startSshPinggyTunnel(selectedProvider);
+      return this.getStatus();
+    }
 
     let borePath = fs.existsSync('/usr/local/bin/bore')
       ? '/usr/local/bin/bore'
@@ -433,6 +502,225 @@ export class TunnelInstance {
     return this.getStatus();
   }
 
+  private async startSshPinggyTunnel(provider: RelayProviderConfig): Promise<void> {
+    this.status = 'STARTING';
+    this.lastError = undefined;
+    this.expiresAt = undefined;
+
+    if (this.refreshTimeout) {
+      clearTimeout(this.refreshTimeout);
+      this.refreshTimeout = null;
+    }
+
+    serverLogger.info(
+      'TunnelInstance',
+      `Launching zero-token SSH reverse TCP tunnel via ${provider.host}:${provider.port} for local port ${this.localPort}...`
+    );
+
+    const conn = new SshClient();
+    this.sshClient = conn;
+    let allocated = false;
+    let handledExit = false;
+
+    const handleDisconnect = (reason?: string) => {
+      if (handledExit) return;
+      handledExit = true;
+      if (this.refreshTimeout) {
+        clearTimeout(this.refreshTimeout);
+        this.refreshTimeout = null;
+      }
+      if (this.sshClient === conn) {
+        this.sshClient = null;
+      }
+      try {
+        conn.removeAllListeners();
+        conn.end();
+      } catch {
+        // ignore
+      }
+
+      if (reason && !allocated) {
+        this.lastError = reason;
+      }
+      this.status = 'DISCONNECTED';
+      this.publicPort = null;
+      this.publicHost = '';
+      this.publicDomain = '';
+      this.expiresAt = undefined;
+      this.isVerified = false;
+
+      if (!this.isShuttingDown) {
+        if (!allocated) {
+          const cacheEntry = {
+            checkedAt: Date.now(),
+            reachable: false,
+            reason: reason || `SSH tunnel to ${provider.host}:${provider.port} failed before allocation.`,
+          };
+          TunnelInstance.providerProbeCache.set(provider.id, cacheEntry);
+          this.failedProviderIdsInCycle.add(provider.id);
+          const remaining = TunnelInstance.getRelayProviders().filter(
+            (p) => !this.failedProviderIdsInCycle.has(p.id)
+          );
+          if (remaining.length > 0) {
+            this.start({ forceProbe: true, preferBackup: true, resetCycle: false }).catch(() => {});
+            return;
+          }
+          this.resolvePortWaiters(null);
+        }
+        const retryMs = allocated ? 2000 : 120_000;
+        this.restartTimeout = setTimeout(() => {
+          this.start().catch(() => {});
+        }, retryMs);
+        this.restartTimeout.unref();
+      } else {
+        this.resolvePortWaiters(null);
+      }
+    };
+
+    const allocTimer = setTimeout(() => {
+      if (!allocated) {
+        handleDisconnect(`Timed out waiting for ${provider.host}:${provider.port} to allocate a public TCP port.`);
+      }
+    }, 15_000);
+    allocTimer.unref();
+
+    conn.on('tcp connection', (_info, accept, reject) => {
+      if (!Number.isInteger(this.localPort) || this.localPort <= 0 || this.localPort > 65535) {
+        try { reject(); } catch { /* ignore */ }
+        return;
+      }
+      let stream;
+      try {
+        stream = accept();
+      } catch {
+        return;
+      }
+      const localSock = net.connect({ host: '127.0.0.1', port: this.localPort });
+      const teardown = () => {
+        try { localSock.destroy(); } catch { /* ignore */ }
+        try { stream.destroy(); } catch { /* ignore */ }
+      };
+      localSock.on('error', teardown);
+      stream.on('error', teardown);
+      stream.on('close', () => {
+        try { localSock.destroy(); } catch { /* ignore */ }
+      });
+      localSock.on('close', () => {
+        try { stream.destroy(); } catch { /* ignore */ }
+      });
+      stream.pipe(localSock).pipe(stream);
+    });
+
+    conn.on('keyboard-interactive', (_name, _instr, _lang, _prompts, finish) => {
+      finish(['']);
+    });
+
+    conn.on('ready', () => {
+      if (this.isShuttingDown || this.sshClient !== conn) {
+        try { conn.end(); } catch { /* ignore */ }
+        return;
+      }
+      conn.forwardIn('0.0.0.0', 0, (err) => {
+        if (err && !allocated) {
+          clearTimeout(allocTimer);
+          handleDisconnect(`forwardIn failed on ${provider.host}: ${err.message}`);
+        }
+      });
+      conn.shell((err, stream) => {
+        if (err) {
+          if (!allocated) {
+            clearTimeout(allocTimer);
+            handleDisconnect(`shell failed on ${provider.host}: ${err.message}`);
+          }
+          return;
+        }
+        let banner = '';
+        stream.on('data', async (chunk: Buffer) => {
+          banner += chunk.toString('utf8');
+          if (allocated) return;
+          const parsed = parsePinggyAllocatedEndpoint(banner);
+          if (!parsed) return;
+          allocated = true;
+          clearTimeout(allocTimer);
+
+          let resolvedHost = parsed.host;
+          try {
+            const lookedUp = await dns.promises.lookup(parsed.host, { family: 4 });
+            if (lookedUp?.address) {
+              resolvedHost = lookedUp.address;
+            }
+          } catch {
+            // Keep hostname if DNS lookup fails
+          }
+
+          if (this.isShuttingDown || this.sshClient !== conn) {
+            try { conn.end(); } catch { /* ignore */ }
+            return;
+          }
+
+          this.publicHost = resolvedHost;
+          this.publicDomain = parsed.host;
+          this.publicPort = parsed.port;
+          this.status = 'CONNECTED';
+          this.isVerified = false;
+          this.lastError = undefined;
+          // Free Pinggy sessions expire after 60 minutes; auto-refresh at 55 minutes
+          this.expiresAt = new Date(Date.now() + 59 * 60 * 1000).toISOString();
+
+          serverLogger.info(
+            'TunnelInstance',
+            `Public zero-token TCP endpoint allocated via ${provider.host}: ${this.publicHost}:${this.publicPort} -> 127.0.0.1:${this.localPort}`
+          );
+
+          this.resolvePortWaiters(parsed.port);
+          this.verifyExternalEndpoint().catch(() => {});
+
+          if (this.refreshTimeout) clearTimeout(this.refreshTimeout);
+          this.refreshTimeout = setTimeout(() => {
+            if (!this.isShuttingDown && this.sshClient === conn) {
+              serverLogger.info(
+                'TunnelInstance',
+                `Refreshing anonymous ${provider.host} tunnel before 60-minute expiry for local port ${this.localPort}...`
+              );
+              this.reload().catch(() => {});
+            }
+          }, 55 * 60 * 1000);
+          this.refreshTimeout.unref();
+        });
+        stream.on('error', () => {
+          // ignore stream-level errors; conn events handle teardown
+        });
+      });
+    });
+
+    conn.on('error', (err) => {
+      clearTimeout(allocTimer);
+      handleDisconnect(`SSH relay ${provider.host}:${provider.port} error: ${err.message}`);
+    });
+
+    conn.on('close', () => {
+      clearTimeout(allocTimer);
+      handleDisconnect(`SSH relay ${provider.host}:${provider.port} closed.`);
+    });
+
+    try {
+      conn.connect({
+        host: provider.host,
+        port: provider.port,
+        username: provider.username || 'tcp',
+        password: '',
+        tryKeyboard: true,
+        readyTimeout: 10_000,
+        keepaliveInterval: 15_000,
+        keepaliveCountMax: 3,
+        hostVerifier: () => true,
+      });
+    } catch (err) {
+      clearTimeout(allocTimer);
+      handleDisconnect(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   public async reload(options?: { preferBackup?: boolean; avoidProviderId?: string }): Promise<TunnelStatus> {
     serverLogger.info('TunnelInstance', `Reloading tunnel check for local port ${this.localPort}...`);
     const previousProviderId = this.activeProvider?.id;
@@ -475,7 +763,7 @@ export class TunnelInstance {
       preferBackup: options?.preferBackup,
       avoidProviderId: options?.avoidProviderId || (options?.preferBackup ? previousProviderId : undefined),
     });
-    await this.waitForPort(6000);
+    await this.waitForPort(12000);
     return this.getStatus();
   }
 
@@ -612,8 +900,8 @@ export class TunnelInstance {
       return false;
     }
 
-    // 2. Verify public relay socket & end-to-end X.224 RDP handshake through bore tunnel
-    const socketOk = await this.testSocket(host, port, 4000);
+    // 2. Verify public relay socket & end-to-end X.224 RDP handshake through tunnel
+    const socketOk = await this.testSocket(host, port, 5500);
     if (!socketOk) {
       this.isVerified = false;
       if (this.publicPort === port) {
@@ -635,7 +923,7 @@ export class TunnelInstance {
     }
 
     try {
-      const result = await rdpHealthChecker.checkRdp(host, port, 4500);
+      const result = await rdpHealthChecker.checkRdp(host, port, 6500);
       this.rdpVerification = result;
       if (result.connected && result.rdpNegotiated && this.publicPort === port && this.publicHost === host) {
         this.isVerified = true;
@@ -698,6 +986,9 @@ export class TunnelInstance {
       publicHost: this.publicHost,
       publicPort: this.publicPort,
       publicEndpoint: endpoint,
+      publicDomain: this.publicDomain || undefined,
+      tunnelMode: this.activeProvider?.kind,
+      expiresAt: this.expiresAt,
       isVerified: this.isVerified,
       status: this.status,
       lastError: this.lastError,
@@ -714,6 +1005,20 @@ export class TunnelInstance {
     if (this.restartTimeout) {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
+    }
+    if (this.refreshTimeout) {
+      clearTimeout(this.refreshTimeout);
+      this.refreshTimeout = null;
+    }
+    if (this.sshClient) {
+      try {
+        this.sshClient.removeAllListeners();
+        this.sshClient.end();
+        this.sshClient.destroy();
+      } catch {
+        // ignore
+      }
+      this.sshClient = null;
     }
     if (this.child) {
       try {
@@ -759,13 +1064,23 @@ export class TunnelManager {
     }
 
     await instance.start({ preferBackup: options?.preferBackup });
-    await instance.waitForPort(8000);
+    await instance.waitForPort(12000);
     return instance.getStatus();
   }
 
   public getStatus(vmId?: string): TunnelStatus {
     if (vmId && this.vmTunnels.has(vmId)) {
       return this.vmTunnels.get(vmId)!.getStatus();
+    }
+    if (vmId && vmId !== 'vm-moon-win-01') {
+      return {
+        active: false,
+        publicHost: '',
+        publicPort: null,
+        publicEndpoint: 'Chưa cấu hình tunnel công khai (Direct TCP bị chặn bởi Cloud Firewall)',
+        isVerified: false,
+        status: 'DISCONNECTED',
+      };
     }
     return this.defaultTunnel.getStatus();
   }
