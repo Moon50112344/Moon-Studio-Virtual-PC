@@ -97,15 +97,20 @@ export function parsePinggyProviders(): RelayProviderConfig[] {
   if (process.env.DISABLE_PINGGY_TUNNEL === 'true') {
     return [];
   }
+  const hasCustomPrimary = Boolean(
+    process.env.PRIMARY_RELAY_HOST?.trim() && process.env.PRIMARY_RELAY_HOST.trim() !== 'bore.pub'
+  );
   return [
     {
       id: 'free.pinggy.io:443',
-      label: 'Pinggy TCP Relay (Miễn phí, không cần token, Port 443)',
+      label: hasCustomPrimary
+        ? 'Pinggy TCP Relay (Miễn phí, không cần token, Port 443)'
+        : 'Pinggy Primary TCP Relay (Chính thức, miễn phí, không cần token, Port 443)',
       host: 'free.pinggy.io',
       port: 443,
       username: 'tcp',
       kind: 'ssh-pinggy',
-      isBackup: true,
+      isBackup: hasCustomPrimary,
     },
     {
       id: 'a.pinggy.io:443',
@@ -120,14 +125,26 @@ export function parsePinggyProviders(): RelayProviderConfig[] {
 }
 
 export function parseAllTunnelProviders(): RelayProviderConfig[] {
-  const boreProviders = parseRelayProvidersFromEnv().map((p) => ({
-    ...p,
-    kind: p.kind || ('bore' as const),
-  }));
+  const hasCustomPrimary = Boolean(
+    process.env.PRIMARY_RELAY_HOST?.trim() && process.env.PRIMARY_RELAY_HOST.trim() !== 'bore.pub'
+  );
   const pinggyProviders = parsePinggyProviders();
-  const seen = new Set(boreProviders.map((p) => p.id));
-  const combined: RelayProviderConfig[] = [...boreProviders];
-  for (const p of pinggyProviders) {
+  const boreProviders: RelayProviderConfig[] = parseRelayProvidersFromEnv().map((p) => {
+    const demoteDefaultBore = !hasCustomPrimary && pinggyProviders.length > 0 && p.id === 'bore.pub:7835';
+    return {
+      ...p,
+      kind: p.kind || ('bore' as const),
+      isBackup: demoteDefaultBore ? true : p.isBackup,
+      label: demoteDefaultBore ? `Backup Relay (${p.host})` : p.label,
+    };
+  });
+
+  // Official primary order: Pinggy TCP (:443, zero-token) first, then Bore/env relays as backup
+  // unless the operator explicitly overrides PRIMARY_RELAY_HOST.
+  const orderedSource = hasCustomPrimary ? [...boreProviders, ...pinggyProviders] : [...pinggyProviders, ...boreProviders];
+  const seen = new Set<string>();
+  const combined: RelayProviderConfig[] = [];
+  for (const p of orderedSource) {
     if (!seen.has(p.id)) {
       seen.add(p.id);
       combined.push(p);
@@ -332,7 +349,7 @@ export class TunnelInstance {
     avoidProviderId?: string;
     resetCycle?: boolean;
   }): Promise<TunnelStatus> {
-    if ((this.child && !this.child.killed || this.sshClient) && this.publicPort) {
+    if ((this.child && !this.child.killed || this.sshClient) && (this.publicPort || this.status === 'STARTING')) {
       return this.getStatus();
     }
 
@@ -341,7 +358,7 @@ export class TunnelInstance {
     }
 
     this.isShuttingDown = false;
-    this.status = 'DISCONNECTED';
+    this.status = 'STARTING';
 
     const selectedProvider = await this.selectReachableProvider(options);
     if (!selectedProvider) {
@@ -1052,6 +1069,11 @@ export class TunnelManager {
     localPort: number,
     options?: { preferNewPort?: boolean; preferBackup?: boolean }
   ): Promise<TunnelStatus> {
+    if (vmId === 'vm-moon-win-01' && localPort === this.defaultTunnel.localPort && !this.vmTunnels.has(vmId)) {
+      await this.defaultTunnel.start({ preferBackup: options?.preferBackup });
+      await this.defaultTunnel.waitForPort(12000);
+      return this.defaultTunnel.getStatus();
+    }
     let instance = this.vmTunnels.get(vmId);
     if (!instance || instance.localPort !== localPort) {
       if (instance) {
@@ -1093,6 +1115,8 @@ export class TunnelManager {
     if (vmId && this.vmTunnels.has(vmId)) {
       const existing = this.vmTunnels.get(vmId)!;
       return await existing.reload(options);
+    } else if (vmId && vmId === 'vm-moon-win-01' && (!localPort || localPort === this.defaultTunnel.localPort)) {
+      return await this.defaultTunnel.reload(options);
     } else if (vmId && localPort) {
       const newInst = new TunnelInstance(localPort, null);
       this.vmTunnels.set(vmId, newInst);

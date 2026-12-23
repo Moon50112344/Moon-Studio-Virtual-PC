@@ -79,6 +79,8 @@ interface ConnectionInfo {
   osName?: string;
   isVerified?: boolean;
   directTcpBlocked?: boolean;
+  tunnelStatus?: string;
+  autoCreatingTunnel?: boolean;
   novncUrl?: string;
   ipQuota?: {
     allowed: boolean;
@@ -271,6 +273,8 @@ export default function App() {
           osName: json.osName || 'Debian 12',
           isVerified: json.isVerified,
           directTcpBlocked: json.directTcpBlocked,
+          tunnelStatus: json.tunnelStatus,
+          autoCreatingTunnel: Boolean(json.autoCreatingTunnel),
           novncUrl: json.novncUrl,
           ipQuota: json.ipQuota,
           ipProvider: json.ipProvider,
@@ -318,7 +322,8 @@ export default function App() {
     if (
       data &&
       data.hasMachine !== false &&
-      (data.ipAddress.includes('...') ||
+      (data.autoCreatingTunnel ||
+        data.ipAddress.includes('...') ||
         data.status === 'Queued' ||
         data.status === 'Preparing' ||
         data.status === 'Downloading Image' ||
@@ -1037,15 +1042,18 @@ export default function App() {
                     value={
                       data.status === 'Stopped'
                         ? 'Stopped (Nhấn Bật máy để cấp phát IP:Port)'
+                        : data.autoCreatingTunnel
+                        ? 'Đang tự động tạo cổng Pinggy TCP...'
                         : `${data.ipAddress}:${data.port || 3389}`
                     }
                     className="w-full sm:w-auto sm:flex-1 min-w-0 bg-[#070b14] border border-[#2f8bff]/50 rounded-lg px-4 py-3 text-base sm:text-lg font-mono font-bold text-[#42d6a0] tracking-wider focus:outline-none focus:border-[#42d6a0]"
                   />
                   <button
                     type="button"
+                    disabled={Boolean(data.autoCreatingTunnel)}
                     onClick={() => handleCopy('endpoint', `${data.ipAddress}:${data.port || 3389}`)}
                     aria-label="Sao chép Public IP:Port"
-                    className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white font-semibold text-xs transition-colors shadow-md shadow-[#2f8bff]/20 shrink-0 cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 px-4 py-3 rounded-lg bg-[#2f8bff] hover:bg-[#2573d9] text-white font-semibold text-xs transition-colors shadow-md shadow-[#2f8bff]/20 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {copiedField === 'endpoint' ? (
                       <>
@@ -1112,18 +1120,22 @@ export default function App() {
                   <div className="flex items-center gap-1.5 font-mono">
                     <span className="text-white/60">Lệnh kết nối:</span>
                     <span className="text-[#2f8bff] font-semibold bg-[#070b14] px-2 py-0.5 rounded border border-[#1e2a44]">
-                      mstsc /v:{data.ipAddress}:{data.port || 3389}
+                      {data.autoCreatingTunnel
+                        ? 'Đang tự cấp cổng Pinggy TCP...'
+                        : `mstsc /v:${data.ipAddress}:${data.port || 3389}`}
                     </span>
                   </div>
                 </div>
 
-                {/* Backup Plan: noVNC Web Console & Failover Provider */}
+                {/* Connection Mode / Primary Relay & noVNC Web Console */}
                 <div className="p-3 rounded-lg bg-[#070b14] border border-[#1e2a44] flex flex-wrap items-center justify-between gap-2.5 text-xs">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2 font-semibold text-white">
                       <span>
                         {isProxyLocked
                           ? 'Truy cập Desktop (noVNC Web Console)'
+                          : !data.directTcpBlocked && !data.isBackupProvider
+                          ? 'Cổng TCP chính thức (Primary Relay & noVNC)'
                           : 'Phương án dự phòng (noVNC & Backup IP)'}
                       </span>
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1e2a44] text-[#42d6a0]">
@@ -1133,7 +1145,9 @@ export default function App() {
                           ? 'Relay / Private Isolated'
                           : data.isBackupProvider
                           ? `Backup: ${data.ipProvider}`
-                          : data.ipProvider || 'bore.pub:7835'}
+                          : !data.directTcpBlocked
+                          ? `Chính thức: ${data.ipProvider || 'free.pinggy.io:443'}`
+                          : data.ipProvider || 'free.pinggy.io:443'}
                       </span>
                     </div>
                     <p className="text-[11px] text-[#8a99ad]">
@@ -1142,6 +1156,10 @@ export default function App() {
                         : ''}
                       {isProxyLocked ? (
                         <>Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS).</>
+                      ) : !data.directTcpBlocked && !data.isBackupProvider ? (
+                        <>
+                          Đang cấp phát chính thức qua <code className="font-mono text-white">{data.ipProvider || 'free.pinggy.io:443'}</code> (tự làm mới mỗi 55 phút) hoặc mở <code className="font-mono text-white">/novnc.html</code>:
+                        </>
                       ) : (
                         <>Mở trực tiếp qua <code className="font-mono text-white">/novnc.html</code> (HTTPS) hoặc đổi sang IP dự phòng:</>
                       )}
@@ -1161,7 +1179,7 @@ export default function App() {
                         disabled={isReloadingIp || actionLoading}
                         onClick={() => handleReloadIp(true)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#2f8bff]/15 hover:bg-[#2f8bff]/25 text-[#2f8bff] border border-[#2f8bff]/40 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                        title="Chủ động chuyển sang nhà cung cấp Relay dự phòng hoặc IP Egress thật"
+                        title="Chủ động chuyển sang nhà cung cấp Relay dự phòng khác"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isReloadingIp ? 'animate-spin' : ''}`} />
                         <span>Chuyển Backup IP</span>
@@ -1186,6 +1204,15 @@ export default function App() {
                       <RefreshCw className="w-4 h-4 text-[#2f8bff] shrink-0 animate-spin" />
                       <span className="text-[#c7dcf7] text-[11px] sm:text-xs">
                         <strong>Windows đang cài đặt trên QEMU:</strong> Trong khi trình cài đặt Windows chạy, dịch vụ RDP bên trong VM chưa mở (nên <code>mstsc /v:{data.ipAddress}:{data.port || 3389}</code> sẽ chưa kết nối được). Hãy điều khiển trực tiếp qua <strong>Màn hình tương tác QEMU Framebuffer</strong> ngay bên dưới!
+                      </span>
+                    </div>
+                  </div>
+                ) : data.autoCreatingTunnel ? (
+                  <div className="mt-2.5 p-3 rounded-lg bg-[#2f8bff]/10 border border-[#2f8bff]/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <RefreshCw className="w-4 h-4 text-[#2f8bff] shrink-0 animate-spin" />
+                      <span className="text-[#c7dcf7] text-[11px] sm:text-xs">
+                        <strong>Đang tự động tạo cổng TCP chính thức qua Pinggy (free.pinggy.io:443)...</strong> Thay vì hiển thị IP proxy nội bộ (<code>{data.ipAddress}:{data.port || 3389}</code>), hệ thống đang tự cấp phát địa chỉ <code>IP:PORT</code> kết nối trực tiếp cho Windows App / mstsc (miễn phí, không cần token).
                       </span>
                     </div>
                   </div>
@@ -1227,7 +1254,12 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                       <span className="text-emerald-200/90 text-[11px] sm:text-xs">
-                        <strong>Đã kích hoạt chuyển tiếp TCP công khai ({data.ipProvider || 'Pinggy TCP Relay'}):</strong> Sao chép <strong>{data.ipAddress}:{data.port || 3389}</strong> và kết nối trực tiếp trên Windows App / mstsc (miễn phí, không cần token)!
+                        <strong>
+                          {data.isBackupProvider
+                            ? `Đã chuyển sang Relay dự phòng (${data.ipProvider || 'Backup Relay'}):`
+                            : `Cổng TCP chính thức (${data.ipProvider || 'free.pinggy.io:443'}):`}
+                        </strong>{' '}
+                        Sao chép <strong>{data.ipAddress}:{data.port || 3389}</strong> và kết nối trực tiếp trên Windows App / mstsc (miễn phí, không cần token, tự làm mới phiên mỗi 55 phút)!
                       </span>
                     </div>
                     <div className="flex items-center gap-2">

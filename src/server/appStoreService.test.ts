@@ -158,6 +158,22 @@ test('AppStoreService includes 12 additional Debian 12 native games and safe .de
     'chromium-bsu',
     'frozen-bubble',
     'gnome-mines',
+    'freeciv',
+    'endless-sky',
+    'openarena',
+    'flare-game',
+    'xmoto',
+    'torcs',
+    'armagetronad',
+    'megaglest',
+    'bzflag',
+    'scorched3d',
+    'pingus',
+    'crawl-tiles',
+    'quadrapassel',
+    'gnome-mahjongg',
+    '2048-qt',
+    'aisleriot',
   ];
   for (const id of extraIds) {
     assert.ok(catalog.some((item) => item.id === id && item.category === 'game'), `${id} must exist as game`);

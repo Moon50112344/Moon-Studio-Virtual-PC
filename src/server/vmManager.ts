@@ -130,7 +130,43 @@ export class VmManager {
   private provisioningCallbacks: Map<string, VmProvisioningCallbacks> = new Map();
   private runtimePasswords: Map<string, string> = new Map();
   private autoResumeVmIds: Set<string> = new Set();
+  private autoTunnelLastAttempt: Map<string, number> = new Map();
   private cachedEgressIp: string | null = null;
+
+  private triggerAutoTunnel(vm: VmRecord): void {
+    if (ipPoolService.getProxyon() !== 'true') return;
+    if (vm.status === 'Stopped' || vm.status === 'Failed') return;
+    const current = tunnelManager.getStatus(vm.id);
+    if (current.active && current.publicPort && current.publicHost) return;
+    if (current.status === 'STARTING') return;
+
+    const now = Date.now();
+    const last = this.autoTunnelLastAttempt.get(vm.id) || 0;
+    if (now - last < 15_000) return;
+    this.autoTunnelLastAttempt.set(vm.id, now);
+
+    tunnelManager
+      .startTunnelForVm(vm.id, vm.localPort, {
+        preferNewPort: vm.id !== this.primaryVmId,
+      })
+      .then((tunnel) => {
+        if (tunnel.publicPort && tunnel.publicHost) {
+          const live = this.vms.get(vm.id);
+          if (live && live.status !== 'Stopped' && live.status !== 'Failed') {
+            const ep = `${tunnel.publicHost}:${tunnel.publicPort}`;
+            if (live.publicEndpoint !== ep || live.ipAddress !== tunnel.publicHost) {
+              live.ipAddress = tunnel.publicHost;
+              live.publicEndpoint = ep;
+              live.updatedAt = new Date().toISOString();
+              this.saveState();
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // retry on next monitor tick
+      });
+  }
 
   constructor() {
     const dataDir = path.resolve(process.cwd(), 'data');
@@ -474,6 +510,11 @@ export class VmManager {
         }
       }
       await tunnelManager.start();
+      for (const existingVm of this.vms.values()) {
+        if (existingVm.status !== 'Stopped' && existingVm.status !== 'Failed') {
+          this.triggerAutoTunnel(existingVm);
+        }
+      }
 
       // Resume secondary Ready VMs and Windows VMs interrupted by server restart cleanly
       for (const item of this.vms.values()) {
@@ -726,6 +767,10 @@ export class VmManager {
     vncDesktopService.syncVmNetworkEnvFile(vmId);
     this.vms.set(vmId, record);
     this.saveState();
+
+    // Immediately start Pinggy TCP relay in parallel with OS/XRDP setup
+    // so the VM gets a real reachable IP:PORT instead of showing proxy IP:localPort
+    this.triggerAutoTunnel(record);
 
     // Execute multi-stage provisioning asynchronously
     this.executeProvisioningPipeline(vmId).catch((err) => {
@@ -1735,7 +1780,7 @@ export class VmManager {
     options?: { preferBackup?: boolean; avoidProviderId?: string }
   ): Promise<{
     success: boolean;
-    mode: 'public_relay' | 'backup_relay' | 'local_egress_fallback';
+    mode: 'primary_relay' | 'public_relay' | 'backup_relay' | 'local_egress_fallback';
     provider: string;
     backupUsed: boolean;
     refusedProviders?: string[];
@@ -1896,7 +1941,7 @@ export class VmManager {
     const assignedHost = tunnel.publicHost;
     const newEndpoint = `${assignedHost}:${assignedPort}`;
     const isBackupRelay = Boolean(tunnel.isBackupProvider);
-    const providerLabel = tunnel.providerId || tunnel.providerLabel || 'bore.pub:7835';
+    const providerLabel = tunnel.providerId || tunnel.providerLabel || 'free.pinggy.io:443';
 
     let verified = false;
     if (vm.osId === 'debian-12') {
@@ -1948,16 +1993,14 @@ export class VmManager {
 
     return {
       success: true,
-      mode: isBackupRelay ? 'backup_relay' : 'public_relay',
+      mode: isBackupRelay ? 'backup_relay' : 'primary_relay',
       provider: providerLabel,
       backupUsed: isBackupRelay,
       refusedProviders: tunnel.refusedProviders,
       relayAvailable: true,
-      ...(isBackupRelay
-        ? {
-            relayNotice: `Nhà cung cấp chính từ chối kết nối; đã tự động chuyển sang Backup Relay (${providerLabel}): ${newEndpoint}.`,
-          }
-        : {}),
+      relayNotice: isBackupRelay
+        ? `Nhà cung cấp chính từ chối kết nối; đã tự động chuyển sang Backup Relay (${providerLabel}): ${newEndpoint}.`
+        : `Địa chỉ IP:PORT chính thức qua Primary TCP Relay (${providerLabel}): ${newEndpoint}. (Lưu ý: gói Pinggy miễn phí tự làm mới phiên mỗi 55 phút và có thể cấp IP:PORT mới khi kết nối lại.)`,
       vm,
       oldEndpoint,
       newEndpoint,
@@ -2319,6 +2362,8 @@ export class VmManager {
     osName: string;
     isVerified: boolean;
     directTcpBlocked: boolean;
+    tunnelStatus?: string;
+    autoCreatingTunnel?: boolean;
     ipProvider?: string;
     isBackupProvider?: boolean;
     refusedProviders?: string[];
@@ -2344,6 +2389,10 @@ export class VmManager {
     const tunnel = tunnelManager.getStatus(vm.id);
     const isStoppedOrFailed = vm.status === 'Stopped' || vm.status === 'Failed';
     const isTunnelActive = !isStoppedOrFailed && tunnel.active && Boolean(tunnel.publicPort) && Boolean(tunnel.publicHost);
+    const autoCreatingTunnel = !isProxyLocked && !isStoppedOrFailed && !isTunnelActive;
+    if (autoCreatingTunnel) {
+      this.triggerAutoTunnel(vm);
+    }
     const sensitiveIps = new Set(serverLogger.getSensitiveHostIps());
     const safeStoredIp =
       vm.ipAddress && !vm.ipAddress.includes('...') && !sensitiveIps.has(vm.ipAddress)
@@ -2386,9 +2435,13 @@ export class VmManager {
       : isProxyLocked
       ? `IP Mode: Direct Host Egress — Hệ thống đang khóa chuyển đổi IP (proxyon=false). Lưu lượng Internet từ máy ảo đi trực tiếp qua Host (${maskedHost || 'masked'}).`
       : isTunnelActive
-      ? `Đã kích hoạt chuyển tiếp TCP công khai (${tunnel.providerId || 'Pinggy TCP Relay'}) qua ${endpoint} — không cần token, dùng trực tiếp trên Windows App / mstsc!`
+      ? tunnel.isBackupProvider
+        ? `Đang dùng Relay dự phòng (${tunnel.providerId || 'Backup Relay'}) qua ${endpoint} — không cần token, dùng trực tiếp trên Windows App / mstsc!`
+        : `Cổng TCP chính thức (${tunnel.providerId || 'free.pinggy.io:443'}) qua ${endpoint} — miễn phí, không cần token, tự làm mới mỗi 55 phút!`
+      : autoCreatingTunnel
+      ? `Đang tự động tạo cổng TCP chính thức qua Pinggy (free.pinggy.io:443) cho máy ảo này — vui lòng chờ vài giây, không cần nhập token hay bấm đổi IP thủ công.`
       : vm.networkAssignment?.routingNotice ||
-        `VM đang chạy trên Private Subnet cô lập (${vm.networkAssignment?.privateIp || '10.200.0.2'}). Bấm "Tải lại IP (Reload IP)" để tạo cổng chuyển tiếp TCP qua Pinggy miễn phí hoặc dùng noVNC Web Console bên dưới.`;
+        `VM đang chạy trên Private Subnet cô lập (${vm.networkAssignment?.privateIp || '10.200.0.2'}).`;
 
     return {
       proxyon,
@@ -2414,10 +2467,12 @@ export class VmManager {
       osName: vm.osName,
       isVerified,
       directTcpBlocked: !isTunnelActive,
+      tunnelStatus: tunnel.status,
+      autoCreatingTunnel,
       ipProvider: isProxyLocked
         ? 'direct-host-egress'
         : isTunnelActive
-        ? (tunnel.providerId || 'bore.pub:7835')
+        ? (tunnel.providerId || 'free.pinggy.io:443')
         : (vm.networkAssignment?.provider || 'moon-private-subnet'),
       isBackupProvider: isTunnelActive ? Boolean(tunnel.isBackupProvider) : false,
       refusedProviders: tunnel.refusedProviders,
@@ -2438,9 +2493,14 @@ export class VmManager {
   private startBackgroundMonitoring(): void {
     if (this.healthCheckInterval) return;
     this.healthCheckInterval = setInterval(async () => {
-      const primary = this.getPrimaryVm();
-      if (primary && (primary.status === 'Running' || primary.status === 'Ready')) {
-        await this.syncTunnelEndpoint(primary.id);
+      for (const vm of this.vms.values()) {
+        if (vm.status === 'Stopped' || vm.status === 'Failed') continue;
+        const t = tunnelManager.getStatus(vm.id);
+        if (!t.active || !t.publicPort || !t.publicHost) {
+          this.triggerAutoTunnel(vm);
+        } else if (vm.status === 'Running' || vm.status === 'Ready') {
+          await this.syncTunnelEndpoint(vm.id);
+        }
       }
 
       // Monitor any actively installing Windows VMs until guest RDP comes online or QEMU exits

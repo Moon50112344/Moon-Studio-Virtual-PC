@@ -231,6 +231,8 @@ apiRouter.get('/connection', async (req: Request, res: Response) => {
     osName: info.osName,
     isVerified: info.isVerified,
     directTcpBlocked: info.directTcpBlocked,
+    tunnelStatus: info.tunnelStatus,
+    autoCreatingTunnel: Boolean(info.autoCreatingTunnel),
     ipProvider: info.ipProvider,
     isBackupProvider: info.isBackupProvider,
     refusedProviders: info.refusedProviders,

@@ -298,9 +298,12 @@ test('parseAllTunnelProviders includes zero-token Pinggy port 443 TCP relays and
 
   try {
     const all = parseAllTunnelProviders();
-    assert.ok(all.some((p) => p.id === 'bore.pub:7835' && p.kind === 'bore'));
-    assert.ok(all.some((p) => p.id === 'free.pinggy.io:443' && p.kind === 'ssh-pinggy' && p.username === 'tcp'));
-    assert.ok(all.some((p) => p.id === 'a.pinggy.io:443' && p.kind === 'ssh-pinggy' && p.username === 'tcp'));
+    assert.equal(all[0].id, 'free.pinggy.io:443');
+    assert.equal(all[0].isBackup, false);
+    assert.equal(all[0].kind, 'ssh-pinggy');
+    assert.equal(all[0].username, 'tcp');
+    assert.ok(all.some((p) => p.id === 'bore.pub:7835' && p.kind === 'bore' && p.isBackup === true));
+    assert.ok(all.some((p) => p.id === 'a.pinggy.io:443' && p.kind === 'ssh-pinggy' && p.username === 'tcp' && p.isBackup === true));
 
     const parsed1 = parsePinggyAllocatedEndpoint('\x1B[32mtcp://qmujc-1-2-3-4.run.pinggy-free.link:39239\x1B[0m\n');
     assert.deepEqual(parsed1, { host: 'qmujc-1-2-3-4.run.pinggy-free.link', port: 39239 });
@@ -323,3 +326,33 @@ test('parseAllTunnelProviders includes zero-token Pinggy port 443 TCP relays and
     }
   }
 });
+
+test('TunnelManager reuses defaultTunnel for primary vm-moon-win-01:3389 instead of opening a duplicate tunnel', async () => {
+  const mgr = new TunnelManager(3389);
+  const internalDefault = (mgr as unknown as { defaultTunnel: TunnelInstance }).defaultTunnel;
+  const internalMap = (mgr as unknown as { vmTunnels: Map<string, TunnelInstance> }).vmTunnels;
+  internalDefault.publicHost = '192.46.230.162';
+  internalDefault.publicPort = 43127;
+  internalDefault.status = 'CONNECTED';
+  internalDefault.activeProvider = {
+    id: 'free.pinggy.io:443',
+    label: 'Pinggy Primary TCP Relay',
+    host: 'free.pinggy.io',
+    port: 443,
+    kind: 'ssh-pinggy',
+    username: 'tcp',
+    isBackup: false,
+  };
+  internalDefault.sshClient = {} as TunnelInstance['sshClient'];
+
+  const status = await mgr.startTunnelForVm('vm-moon-win-01', 3389);
+  assert.equal(internalMap.has('vm-moon-win-01'), false);
+  assert.equal(status.publicHost, '192.46.230.162');
+  assert.equal(status.publicPort, 43127);
+  assert.equal(status.isBackupProvider, false);
+
+  // Clean up mock handle without leaving timers
+  internalDefault.sshClient = null;
+  internalDefault.stop();
+});
+

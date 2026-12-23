@@ -460,6 +460,38 @@ export function AppGameStore({ vmId }: { vmId?: string }) {
         return <Sparkles className={`${className} text-cyan-400`} />;
       case 'gnome-mines':
         return <Bomb className={`${className} text-emerald-400`} />;
+      case 'freeciv':
+        return <Trophy className={`${className} text-amber-400`} />;
+      case 'endless-sky':
+        return <Rocket className={`${className} text-sky-400`} />;
+      case 'openarena':
+        return <Crosshair className={`${className} text-red-400`} />;
+      case 'flare-game':
+        return <Zap className={`${className} text-amber-400`} />;
+      case 'xmoto':
+        return <CircleDot className={`${className} text-orange-400`} />;
+      case 'torcs':
+        return <Zap className={`${className} text-blue-400`} />;
+      case 'armagetronad':
+        return <Rocket className={`${className} text-cyan-300`} />;
+      case 'megaglest':
+        return <Cpu className={`${className} text-orange-400`} />;
+      case 'bzflag':
+        return <Crosshair className={`${className} text-emerald-400`} />;
+      case 'scorched3d':
+        return <Bomb className={`${className} text-amber-300`} />;
+      case 'pingus':
+        return <Snowflake className={`${className} text-cyan-400`} />;
+      case 'crawl-tiles':
+        return <Trophy className={`${className} text-purple-400`} />;
+      case 'quadrapassel':
+        return <Layers className={`${className} text-emerald-400`} />;
+      case 'gnome-mahjongg':
+        return <Package className={`${className} text-cyan-400`} />;
+      case '2048-qt':
+        return <Sparkles className={`${className} text-amber-400`} />;
+      case 'aisleriot':
+        return <Layers className={`${className} text-blue-400`} />;
       default:
         return <Gamepad2 className={`${className} text-[#2f8bff]`} />;
     }

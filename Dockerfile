@@ -15,7 +15,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG DOWNLOAD_WIN10=false
 ARG DOWNLOAD_WIN7=false
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
     ca-certificates \
     curl \
     p7zip-full \
@@ -94,7 +94,7 @@ ENV PORT=3000 \
     KVM=N \
     ACCEL=tcg
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
     ca-certificates \
     curl \
     genisoimage \
@@ -200,8 +200,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xfce4-goodies \
   && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
        dpkg --add-architecture i386 \
-       && apt-get update \
-       && apt-get install -y --no-install-recommends \
+       && apt-get update -o Acquire::Retries=3 \
+       && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             wine32:i386 \
             wine32-preloader:i386 \
             wine64-preloader \
